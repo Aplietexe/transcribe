@@ -29,8 +29,8 @@ fi
 Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Audio travels as one mono 16 kHz PCM stream with a 1 GiB transfer limit, about 9 hours of audio.
 
 1. In the checkout on WSL, run `uv sync --locked --extra host` and `uv build --wheel`. Export the exact dependency versions with `uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o constraints.txt`.
-2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.1-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.
-3. Copy the wheel and constraints to Windows and macOS. Run `uv tool install --python 3.12 -c constraints.txt transcribe_filter-0.1.1-py3-none-any.whl`.
+2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.2-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.
+3. Copy the wheel and constraints to Windows and macOS. Run `uv tool install --python 3.12 -c constraints.txt transcribe_filter-0.1.2-py3-none-any.whl`.
 4. On macOS, verify that `ssh -T -o BatchMode=yes wsl 'test -x ~/.local/bin/transcribe-host'` succeeds. On Windows, verify `wsl.exe --cd "~" --exec /usr/bin/test -x .local/bin/transcribe-host` in PowerShell. Windows uses the default WSL distribution directly because Windows OpenSSH can stall on interactive binary pipes.
 5. Configure the host and each client, then deploy the workers as described below. A cache hit requires the WSL helper but no provider connection.
 
@@ -49,7 +49,7 @@ grant = 30
 spend_limit = 0
 ```
 
-Use `uv run --locked --extra host python scripts/deploy.py my-profile --check` to check identity and credit. Remove `--check` to deploy the two L4 workers. Deployments and tests consume resources. Each class scales down to zero. This command never edits billing settings. Other applications share each account's limit. Usage estimates can lag, and storage can continue to accrue.
+Use `uv run --locked --extra host python scripts/deploy.py my-profile --check` to check identity and credit. Remove `--check` to deploy the two L4 workers. Deployments and tests consume resources. Each class scales down to zero. The model weights load offline. The worker needs network access to retrieve inputs from Modal's temporary blob storage. This command never edits billing settings. Other applications share each account's limit. Usage estimates can lag, and storage can continue to accrue.
 
 The Spanish aligner uses [VoxPopuli Spanish weights distributed by torchaudio under CC BY-NC 4.0](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
 
@@ -81,7 +81,7 @@ Each invocation pins new work to one eligible workspace. A follower waits for th
 | 75 | WSL, capacity, or credit unavailable | Restore access or wait for capacity. |
 | 77 | No verified and authorized workspace | Check project rules, profile, and dashboard enrollment. |
 
-After a terminal worker failure, a later invocation can submit a fresh request. When a submission may have succeeded but the ID is missing, the helper blocks that key. Inspect the reported workspace's call history. Keep the pending file until you establish what happened. Only after confirming rejection, with no clients using the key, move the corresponding JSON file out of the cache and retry. Never delete a live lock file. An accepted call may outlive a disconnected client.
+Callers already waiting for a failed request receive the same terminal error. A later invocation can submit a fresh request. When a submission may have succeeded but the ID is missing, the helper blocks that key. Inspect the reported workspace's call history. Keep the pending file until you establish what happened. Only after confirming rejection, with no clients using the key, move the corresponding JSON file out of the cache and retry. Never delete a live lock file. An accepted call may outlive a disconnected client.
 
 ## Verify a change
 

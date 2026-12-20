@@ -6,6 +6,7 @@ import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -24,10 +25,18 @@ class Complete(Record):
     result: Result
 
 
-state = TypeAdapter(Pending | Complete)
+class Failed(Record):
+    key: Digest
+    attempt: Token
+    message: str
+    code: int
 
 
-def read(path: Path, key: str) -> Pending | Complete | None:
+type Entry = Pending | Complete | Failed
+state = TypeAdapter(Entry)
+
+
+def read(path: Path, key: str) -> Entry | None:
     try:
         entry = state.validate_json(path.read_bytes())
     except FileNotFoundError:
@@ -39,7 +48,7 @@ def read(path: Path, key: str) -> Pending | Complete | None:
     return entry
 
 
-def publish(path: Path, entry: Complete | Pending) -> None:
+def publish(path: Path, entry: Entry) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
         try:
@@ -54,6 +63,10 @@ def publish(path: Path, entry: Complete | Pending) -> None:
                 os.close(fd)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def record_failure(path: Path, key: str, exc: Failure) -> None:
+    publish(path, Failed(key=key, attempt=uuid4().hex, message=str(exc), code=exc.code))
 
 
 @asynccontextmanager
@@ -88,8 +101,8 @@ async def submit(
     try:
         async with asyncio.timeout(300 + len(data) / 262144):
             call = await account.submit(request, data)
-    except NotSubmitted:
-        path.unlink()
+    except NotSubmitted as exc:
+        record_failure(path, pending.key, exc)
         raise
     except Exception as exc:
         raise Failure(
@@ -134,6 +147,10 @@ class Cache:
             entry = read(path, key)
             if isinstance(entry, Complete):
                 return validate(request, entry.result)
+            if isinstance(entry, Failed):
+                if entry != hit:
+                    raise Failure(entry.message, entry.code)
+                entry = None
             if entry is None:
                 if self.stopped:
                     raise self.stopped
@@ -170,16 +187,17 @@ class Cache:
                 raise Failure(f"missing provider call ID for {key}")
             try:
                 raw = await account.fetch(entry.call)
-            except TerminalFailure:
-                path.unlink()
+            except TerminalFailure as exc:
+                record_failure(path, key, exc)
                 raise
             except Exception as e:
                 raise Failure(
                     f"unable to retrieve {entry.call} on {entry.workspace}, rerun to resume"
                 ) from e
             if isinstance(raw, dict) and isinstance(raw.get("error"), str):
-                path.unlink()
-                raise Failure(raw["error"][:300])
+                rejected = Failure(raw["error"][:300])
+                record_failure(path, key, rejected)
+                raise rejected
             try:
                 result = (
                     Speech.model_validate(raw)
@@ -188,7 +206,8 @@ class Cache:
                 )
                 validate(request, result)
             except (ValidationError, Failure) as e:
-                path.unlink()
-                raise Failure(f"invalid worker result for {entry.call}") from e
+                invalid = Failure(f"invalid worker result for {entry.call}")
+                record_failure(path, key, invalid)
+                raise invalid from e
             publish(path, Complete(key=key, result=result))
             return result

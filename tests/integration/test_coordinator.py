@@ -271,3 +271,43 @@ def test_output_backpressure_does_not_block_another_caller(tmp_path):
         assert first.uploads == [] and second.uploads == [b"marker-2"]
 
     asyncio.run(scenario())
+
+
+def test_waiting_caller_shares_terminal_failure_and_fresh_invocation_can_retry(
+    tmp_path,
+):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class RefusingPeer(Peer):
+            async def fetch(self, handle):
+                entered.set()
+                await release.wait()
+                raise TerminalFailure("worker stopped")
+
+        peer = RefusingPeer()
+
+        async def caller():
+            return await Cache(tmp_path, Router([PRIMARY], peer.connect)).recognize(
+                BOOK, 1, payload
+            )
+
+        first = asyncio.create_task(caller())
+        await entered.wait()
+        second = asyncio.create_task(caller())
+        await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        assert all(
+            isinstance(exc, Failure) and "worker stopped" in str(exc) for exc in results
+        )
+        assert peer.uploads == [b"marker-1"]
+        fresh = Peer()
+        result = await Cache(tmp_path, Router([PRIMARY], fresh.connect)).recognize(
+            BOOK, 1, payload
+        )
+        assert result == Layout(html="marker-1", width=4, height=6)
+        assert fresh.uploads == [b"marker-1"]
+
+    asyncio.run(scenario())
