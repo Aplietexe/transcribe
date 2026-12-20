@@ -1,5 +1,6 @@
 import asyncio
 import tomllib
+from contextlib import AsyncExitStack
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,7 +17,9 @@ class ModalAccount:
         self.workspace = workspace
 
     @classmethod
-    async def connect(cls, route: Workspace) -> "ModalAccount":
+    async def connect(
+        cls, route: Workspace, lifetime: AsyncExitStack
+    ) -> "ModalAccount":
         try:
             with (Path.home() / ".modal.toml").open("rb") as f:
                 auth = tomllib.load(f)[route.profile]
@@ -24,6 +27,7 @@ class ModalAccount:
                 client = await modal.Client.from_credentials.aio(
                     auth["token_id"], auth["token_secret"]
                 )
+                lifetime.push_async_callback(client.close.aio)
                 workspace = modal.Workspace.from_context(client=client)
                 await workspace.hydrate.aio()
         except Exception as e:

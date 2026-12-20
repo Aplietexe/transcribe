@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import IO, Protocol
 
@@ -9,12 +10,6 @@ from .cache import Cache
 from .config import Workspace, settings
 from .model import Failure, Request
 from .wire import MAX_MEDIA, Done, Error, Need, receive, send
-
-
-async def connect(route: Workspace) -> Account:
-    from .provider import ModalAccount
-
-    return await ModalAccount.connect(route)
 
 
 class Endpoint(Protocol):
@@ -82,8 +77,15 @@ async def serve(reader: IO[bytes], writer: IO[bytes]) -> None:
             Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
             / "transcribe"
         )
-        router = Router(settings().workspace, connect)
-        await run(request, Cache(root, router), Channel(reader, writer))
+        async with AsyncExitStack() as lifetime:
+
+            async def connect(route: Workspace) -> Account:
+                from .provider import ModalAccount
+
+                return await ModalAccount.connect(route, lifetime)
+
+            router = Router(settings().workspace, connect)
+            await run(request, Cache(root, router), Channel(reader, writer))
         return
     except Failure as e:
         error = Error.model_validate({"message": str(e), "code": e.code})
