@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 from typing import IO
 
@@ -65,7 +66,13 @@ def exchange(
             if isinstance(event.result, Speech):
                 for warning in event.result.warnings:
                     print(f"transcribe: {warning}", file=sys.stderr)
-            output = render.render(request, page, event.result, jsonl).encode("utf-8")
+            output = render.render(
+                request,
+                page,
+                event.result,
+                jsonl,
+                is_white=partial(media.is_white, path, request, page),
+            ).encode("utf-8")
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
             send_to_host(writer, b"")
@@ -89,7 +96,15 @@ def transcribe(args: argparse.Namespace) -> None:
         if cfg.host == "local":
             command = [sys.executable, "-I", "-m", "transcribe.host"]
         elif sys.platform == "win32":
-            command = ["wsl.exe", "--cd", "~", "--exec", ".local/bin/transcribe-host"]
+            command = [
+                "wsl.exe",
+                "--distribution",
+                cfg.wsl_distribution,
+                "--cd",
+                "~",
+                "--exec",
+                ".local/bin/transcribe-host",
+            ]
         else:
             command = [
                 "ssh",

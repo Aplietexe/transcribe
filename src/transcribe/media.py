@@ -177,6 +177,11 @@ def fit(width: float, height: float) -> float:
     return min(1.0, math.sqrt(PIXELS / (width * height)))
 
 
+def is_white(path: Path, request: Request, page: int) -> bool:
+    image = render_page(path, page) if request.kind == "pdf" else load_image(path)
+    return image.convert("RGB").getextrema() == ((255, 255),) * 3
+
+
 def png(image: Image.Image) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, "PNG")

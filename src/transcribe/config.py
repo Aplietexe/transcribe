@@ -12,7 +12,7 @@ from .model import Failure, Record, Token
 
 
 def canonical(path: Path) -> Path:
-    if sys.platform in ("darwin", "win32"):
+    if sys.platform in ("darwin", "win32") or path.is_relative_to("/mnt/c"):
         return Path(unicodedata.normalize("NFC", str(path)).casefold())
     return path
 
@@ -34,6 +34,7 @@ class Settings(Record):
     host: Literal["local", "wsl"] = (
         "wsl" if sys.platform in ("win32", "darwin") else "local"
     )
+    wsl_distribution: Token = "Ubuntu"
     rule: list[Rule] = Field(default_factory=list)
     workspace: list[Workspace] = Field(default_factory=list)
 

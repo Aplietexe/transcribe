@@ -42,3 +42,11 @@ def test_remote_policy_is_required(tmp_path, monkeypatch):
     cfg = Settings(rule=[Rule(path=str(tmp_path / "School"), allow=[])])
     with pytest.raises(Failure, match="policy"):
         cfg.scope(tmp_path / "SCHOOL" / "book")
+
+
+def test_drive_mount_rules_are_case_insensitive():
+    from pathlib import Path
+
+    cfg = Settings(rule=[Rule(path="/mnt/c/Users/Example/code/ielts", allow=["owner"])])
+    assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS/book.pdf")) == ("owner",)
+    assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS-other/book.pdf")) is None

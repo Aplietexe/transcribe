@@ -1,5 +1,6 @@
 import html
 import re
+from collections.abc import Callable
 from typing import Literal
 
 from bs4 import BeautifulSoup
@@ -85,14 +86,34 @@ CONVERTER = Converter(
 )
 
 
-def render(request: Request, page: int, result: Result, jsonl: bool) -> str:
+def render(
+    request: Request,
+    page: int,
+    result: Result,
+    jsonl: bool,
+    *,
+    is_white: Callable[[], bool] | None = None,
+) -> str:
     if isinstance(result, Speech):
         return speech(request, result, jsonl)
-    return document(request, page, result, jsonl)
+    return document(request, page, result, jsonl, is_white)
 
 
-def document(request: Request, page: int, layout: Layout, jsonl: bool) -> str:
+def document(
+    request: Request,
+    page: int,
+    layout: Layout,
+    jsonl: bool,
+    is_white: Callable[[], bool] | None,
+) -> str:
     text = markdown(layout.html)
+    if (
+        is_white is not None
+        and text.startswith("> [Picture")
+        and all(not line or line.startswith(">") for line in text.splitlines())
+        and is_white()
+    ):
+        text = ""
     if jsonl:
         record = DocumentRecord(
             revision=request.revision,

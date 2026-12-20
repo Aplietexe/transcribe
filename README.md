@@ -29,9 +29,9 @@ fi
 Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Audio travels as one mono 16 kHz PCM stream with a 1 GiB transfer limit, about 9 hours of audio.
 
 1. In the checkout on WSL, run `uv sync --locked --extra host` and `uv build --wheel`. Export the exact dependency versions with `uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o constraints.txt`.
-2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.2-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.
-3. Copy the wheel and constraints to Windows and macOS. Run `uv tool install --python 3.12 -c constraints.txt transcribe_filter-0.1.2-py3-none-any.whl`.
-4. On macOS, verify that `ssh -T -o BatchMode=yes wsl 'test -x ~/.local/bin/transcribe-host'` succeeds. On Windows, verify `wsl.exe --cd "~" --exec /usr/bin/test -x .local/bin/transcribe-host` in PowerShell. Windows uses the default WSL distribution directly because Windows OpenSSH can stall on interactive binary pipes.
+2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.3-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.
+3. Copy the wheel and constraints to Windows and macOS. Run `uv tool install --python 3.12 -c constraints.txt transcribe_filter-0.1.3-py3-none-any.whl`.
+4. On macOS, verify that `ssh -T -o BatchMode=yes wsl 'test -x ~/.local/bin/transcribe-host'` succeeds. On Windows, verify `wsl.exe --distribution Ubuntu --cd "~" --exec /usr/bin/test -x .local/bin/transcribe-host` in PowerShell. Windows calls the Ubuntu distribution directly because Windows OpenSSH can stall on interactive binary pipes. Set `wsl_distribution` in the Windows client config if the helper lives in a differently named distribution.
 5. Configure the host and each client, then deploy the workers as described below. A cache hit requires the WSL helper but no provider connection.
 
 ## Enroll a workspace
@@ -71,7 +71,7 @@ allow = []
 
 WSL keeps raw transcripts under `~/.cache/transcribe`. Treat them as private. The config and cache respect `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`. There is no automatic eviction. Identical bytes share work within the same processing scope and recognition settings. Changing any PDF byte invalidates the entire document. Renaming a file, changing the selection, or choosing JSONL keeps completed pages reusable.
 
-Each invocation pins new work to one eligible workspace. A follower waits for the existing owner of a page. Independent pages can finish out of order. The CLI writes them in order. A saved provider call ID lets a later invocation fetch the result without submitting another call.
+The host checks workspace identity and remaining credits before dispatch. A missing credit adjustment or unexpected plan data blocks that route, even early in a new billing cycle. Each invocation pins new work to one eligible workspace. A follower waits for the existing owner of a page. Independent pages can finish out of order. The CLI writes them in order. A saved provider call ID lets a later invocation fetch the result without submitting another call.
 
 | Exit | Meaning | Action |
 |---|---|---|
@@ -80,6 +80,10 @@ Each invocation pins new work to one eligible workspace. A follower waits for th
 | 2 | Bad input or flags | Correct the source or options. |
 | 75 | WSL, capacity, or credit unavailable | Restore access or wait for capacity. |
 | 77 | No verified and authorized workspace | Check project rules, profile, and dashboard enrollment. |
+
+Chandra gets one more decoding attempt when it repeats text. The helper refuses looping or truncated results. A normally blank PDF page keeps its heading. If the model only reports a picture, the client checks the source pixels before suppressing a caption on a completely white page. JSONL retains the model's original HTML.
+
+The OCR execution limit is 1,500 seconds per batch. Speech allows 1,800 seconds per recording. The client waits up to 4,500 seconds for a call, including startup and queue time. A client timeout preserves the call ID when available.
 
 Callers already waiting for a failed request receive the same terminal error. A later invocation can submit a fresh request. When a submission may have succeeded but the ID is missing, the helper blocks that key. Inspect the reported workspace's call history. Keep the pending file until you establish what happened. Only after confirming rejection, with no clients using the key, move the corresponding JSON file out of the cache and retry. Never delete a live lock file. An accepted call may outlive a disconnected client.
 

@@ -164,3 +164,26 @@ def test_broken_pipe(executable, book, tmp_path, invoke):
         os.close(write)
     assert result.returncode != 0 and b"Traceback" not in result.stderr
     assert invoke(book).returncode == 0
+
+
+def test_blank_picture_caption_checked_against_real_pixels(invoke, book, tmp_path):
+    raw = '<div data-label="Image"><img alt="White page"/>A blank white page</div>'
+    request = Request(
+        protocol=1,
+        digest=hashlib.sha256(book.read_bytes()).hexdigest(),
+        kind="pdf",
+        pages=(1, 2),
+    )
+    for page in request.pages:
+        key = request.key(page)
+        path = tmp_path / ".cache" / "transcribe" / key[:2] / (key + ".json")
+        row = json.loads(path.read_bytes())
+        row["result"]["html"] = raw
+        path.write_text(json.dumps(row))
+    text = invoke("--pages", "1-2", book)
+    assert text.returncode == 0, text.stderr
+    left, right = text.stdout.decode().split("## Page 2")
+    assert "blank white page" in left and not right.strip()
+    structured = invoke("--pages", "2", "--jsonl", book)
+    record = json.loads(structured.stdout)
+    assert record["text"] == "" and record["html"] == raw

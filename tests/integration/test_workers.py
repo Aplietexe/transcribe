@@ -60,6 +60,13 @@ def sha(data: bytes) -> str:
 
 def test_app_deploys_two_l4_classes_with_one_recognize_method():
     assert workers.app.name == APP
+    assert workers.WORKER["min_containers"] == 0
+    assert workers.WORKER["max_containers"] == 1
+    assert workers.WORKER["retries"] == 0
+    assert workers.WORKER["scaledown_window"] == 60
+    assert not workers.WORKER.get("block_network", False)
+    assert workers.OFFLINE["HF_HUB_OFFLINE"] == "1"
+    assert workers.OFFLINE["TRANSFORMERS_OFFLINE"] == "1"
     for cls in (workers.OCR, workers.Speech):
         assert list(cls._get_method_names()) == ["recognize"]
         assert cls._get_class_service_function()._spec_.gpus == "L4"
