@@ -1,0 +1,168 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from transcribe.billing import Rejected, Router
+from transcribe.cache import Cache
+from transcribe.config import Workspace
+from transcribe.model import Failure, Layout, Request
+
+TODAY = datetime.now(UTC).date()
+PRIMARY = Workspace(
+    profile="primary", name="owner", verified_on=TODAY, grant=30, spend_limit=0
+)
+ALT = Workspace(profile="alt", name="alt", verified_on=TODAY, grant=30, spend_limit=0)
+BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="a" * 64)
+
+
+class Peer:
+    def __init__(self):
+        self.lookups = []
+        self.uploads = []
+        self.fetched = []
+        self.calls = {}
+        self.credits = Decimal(20)
+        self.fault = ""
+        self.checks = 0
+
+    async def connect(self, workspace):
+        self.lookups.append(workspace.name)
+        if self.fault == "identity":
+            raise Failure("wrong account", 77)
+        return self
+
+    async def remaining(self):
+        self.checks += 1
+        return self.credits
+
+    async def submit(self, request, data):
+        self.uploads.append(data)
+        if self.fault == "reject":
+            raise Rejected("no capacity", 75)
+        handle = "fc-" + str(len(self.uploads))
+        self.calls[handle] = data.decode()
+        if self.fault == "lost":
+            raise ConnectionError
+        return handle
+
+    async def fetch(self, handle):
+        self.fetched.append(handle)
+        if self.fault == "fetch":
+            raise TimeoutError
+        if self.fault == "malformed":
+            return {"html": "cut short"}
+        return {"html": self.calls[handle], "width": 4, "height": 6}
+
+
+async def payload(page: int) -> bytes:
+    return f"marker-{page}".encode()
+
+
+def request(root: Path, peer: Peer, page=1, book=BOOK, accounts=None):
+    cache = Cache(
+        root, Router([PRIMARY, ALT] if accounts is None else accounts, peer.connect)
+    )
+    return asyncio.run(cache.recognize(book, page, payload))
+
+
+@pytest.mark.parametrize(
+    "fault,code", [("reject", 75), ("lost", 1), ("fetch", 1), ("malformed", 1)]
+)
+def test_resume(tmp_path, fault, code):
+    peer = Peer()
+    peer.fault = fault
+    with pytest.raises(Failure) as err:
+        request(tmp_path, peer)
+    assert err.value.code == code
+    peer.fault = ""
+    if fault == "lost":
+        with pytest.raises(Failure, match="unresolved"):
+            request(tmp_path, peer)
+        assert peer.uploads == [b"marker-1"]
+        assert request(tmp_path, peer, page=2).html == "marker-2"
+    else:
+        assert request(tmp_path, peer).html == "marker-1"
+        assert len(peer.uploads) == (2 if fault == "reject" else 1)
+        assert request(tmp_path, peer, accounts=[]).html == "marker-1"
+        if fault in ("fetch", "malformed"):
+            assert peer.fetched == ["fc-1", "fc-1"]
+
+
+@pytest.mark.parametrize(
+    "reason,code", [("expired", 77), ("low", 75), ("identity", 77), ("scope", 77)]
+)
+def test_refusal_before_media(tmp_path, reason, code):
+    peer = Peer()
+    peer.fault = reason
+    if reason == "low":
+        peer.credits = Decimal("0.01")
+    workspace = (
+        PRIMARY
+        if reason != "expired"
+        else PRIMARY.model_copy(update={"verified_on": TODAY - timedelta(days=31)})
+    )
+    book = BOOK if reason != "scope" else BOOK.model_copy(update={"scope": ("alt",)})
+    with pytest.raises(Failure) as err:
+        request(tmp_path, peer, book=book, accounts=[workspace])
+    assert err.value.code == code
+    assert peer.uploads == []
+    peer.fault = ""
+    peer.credits = Decimal(10)
+    assert request(tmp_path, peer).html == "marker-1"
+    assert peer.uploads == [b"marker-1"]
+
+
+def test_scope_change_separates_cache(tmp_path):
+    peer = Peer()
+    request(tmp_path, peer)
+    narrowed = BOOK.model_copy(update={"scope": ("alt",)})
+    request(tmp_path, peer, book=narrowed)
+    assert peer.lookups == ["owner", "alt"]
+    assert len(peer.uploads) == 2
+
+
+def test_pin_and_check_on_next_window(tmp_path):
+    peer = Peer()
+    cache = Cache(tmp_path, Router([PRIMARY, ALT], peer.connect))
+    book = BOOK.model_copy(update={"pages": (1, 2, 3, 4, 5)})
+
+    async def run():
+        for n in book.pages[:4]:
+            await cache.recognize(book, n, payload)
+        peer.credits = Decimal(0)
+        with pytest.raises(Failure) as err:
+            await cache.recognize(book, 5, payload)
+        assert err.value.code == 75
+
+    asyncio.run(run())
+    assert len(peer.uploads) == 4 and peer.lookups == ["owner"] and peer.checks == 2
+
+
+def test_waiter_cancel_does_not_cancel_owner(tmp_path):
+    peer = Peer()
+
+    async def run():
+        held = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def paused(page):
+            held.set()
+            await resume.wait()
+            return await payload(page)
+
+        cache = Cache(tmp_path, Router([PRIMARY], peer.connect))
+        first = asyncio.create_task(cache.recognize(BOOK, 1, paused))
+        await held.wait()
+        second = asyncio.create_task(cache.recognize(BOOK, 1, payload))
+        await asyncio.sleep(0)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        resume.set()
+        assert await first == Layout(html="marker-1", width=4, height=6)
+
+    asyncio.run(run())
+    assert peer.uploads == [b"marker-1"]

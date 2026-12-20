@@ -1,0 +1,64 @@
+import asyncio
+import tomllib
+from decimal import Decimal
+from pathlib import Path
+
+import modal
+
+from .billing import Rejected, balance
+from .config import Workspace
+from .model import APP, Failure, Request
+
+
+class ModalAccount:
+    def __init__(self, client: modal.Client, workspace: modal.Workspace):
+        self.client = client
+        self.workspace = workspace
+
+    @classmethod
+    async def connect(cls, route: Workspace) -> "ModalAccount":
+        try:
+            with (Path.home() / ".modal.toml").open("rb") as f:
+                auth = tomllib.load(f)[route.profile]
+            async with asyncio.timeout(30):
+                client = await modal.Client.from_credentials.aio(
+                    auth["token_id"], auth["token_secret"]
+                )
+                workspace = modal.Workspace.from_context(client=client)
+                await workspace.hydrate.aio()
+        except Exception as e:
+            raise Failure(f"could not verify profile {route.profile}", 77) from e
+        if workspace.name != route.name:
+            raise Failure("authenticated workspace differs from enrollment", 77)
+        return cls(client, workspace)
+
+    async def remaining(self) -> Decimal:
+        try:
+            async with asyncio.timeout(30):
+                summary = await self.workspace.billing.summary.aio()
+                return balance(summary.billed_cost, summary.adjustments)
+        except Exception as e:
+            raise Failure("unable to verify billing", 77) from e
+
+    async def submit(self, request: Request, data: bytes) -> str:
+        name = "Speech" if request.kind == "speech" else "OCR"
+        try:
+            worker = modal.Cls.from_name(APP, name, client=self.client)
+            await worker.hydrate.aio()
+        except Exception as e:
+            raise Rejected(
+                f"{APP}/{name} unavailable in {self.workspace.name}", 75
+            ) from e
+        try:
+            call = await worker().recognize.spawn.aio(
+                {"data": data, "lang": request.lang}
+            )
+        except modal.exception.ResourceExhaustedError as e:
+            raise Rejected("Modal capacity or credit limit reached", 75) from e
+        except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as e:
+            raise Rejected("Modal rejected authorization", 77) from e
+        return call.object_id
+
+    async def fetch(self, call_id: str) -> object:
+        call = modal.FunctionCall.from_id(call_id, client=self.client)
+        return await call.get.aio(timeout=4500)

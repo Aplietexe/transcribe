@@ -1,0 +1,74 @@
+import os
+import sys
+import tomllib
+from datetime import date
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+
+from .model import Failure, Record, Token
+
+
+class Rule(Record):
+    path: str
+    allow: list[Token]
+
+
+class Workspace(Record):
+    profile: Token
+    name: Token
+    verified_on: date
+    spend_limit: Literal[0]
+    grant: Literal[30]
+
+
+class Settings(Record):
+    host: Literal["local", "wsl"] = (
+        "wsl" if sys.platform in ("win32", "darwin") else "local"
+    )
+    rule: list[Rule] = Field(default_factory=list)
+    workspace: list[Workspace] = Field(default_factory=list)
+
+    def scope(self, source: Path | None) -> tuple[str, ...] | None:
+        paths = [Path.cwd()]
+        if source is not None:
+            paths.extend((Path(os.path.abspath(source)), source.resolve()))
+        allowed = None
+        for rule in self.rule:
+            root = Path(rule.path).expanduser()
+            if not root.is_absolute():
+                raise Failure("policy paths must be absolute", 77)
+            if any(
+                p.is_relative_to(base) for p in paths for base in (root, root.resolve())
+            ):
+                allowed = (
+                    set(rule.allow)
+                    if allowed is None
+                    else allowed.intersection(rule.allow)
+                )
+        if allowed is None:
+            return None
+        if not allowed:
+            raise Failure("project policy forbids automatic transcription", 77)
+        return tuple(sorted(allowed))
+
+
+def settings() -> Settings:
+    path = (
+        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        / "transcribe/config.toml"
+    )
+    try:
+        with path.open("rb") as f:
+            config = Settings.model_validate(tomllib.load(f))
+        for field in ("name", "profile"):
+            if len({getattr(w, field) for w in config.workspace}) != len(
+                config.workspace
+            ):
+                raise Failure(f"duplicate workspace {field}", 77)
+        return config
+    except FileNotFoundError:
+        return Settings()
+    except (OSError, ValueError) as exc:
+        raise Failure(f"invalid configuration at {path}", 77) from exc
