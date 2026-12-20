@@ -1,6 +1,7 @@
 import os
 import sys
 import tomllib
+import unicodedata
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -8,6 +9,12 @@ from typing import Literal
 from pydantic import Field
 
 from .model import Failure, Record, Token
+
+
+def canonical(path: Path) -> Path:
+    if sys.platform in ("darwin", "win32"):
+        return Path(unicodedata.normalize("NFC", str(path)).casefold())
+    return path
 
 
 class Rule(Record):
@@ -40,7 +47,9 @@ class Settings(Record):
             if not root.is_absolute():
                 raise Failure("policy paths must be absolute", 77)
             if any(
-                p.is_relative_to(base) for p in paths for base in (root, root.resolve())
+                canonical(p).is_relative_to(canonical(base))
+                for p in paths
+                for base in (root, root.resolve())
             ):
                 allowed = (
                     set(rule.allow)
@@ -68,7 +77,9 @@ def settings() -> Settings:
             ):
                 raise Failure(f"duplicate workspace {field}", 77)
         return config
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if sys.platform in ("win32", "darwin"):
+            raise Failure(f"missing remote client policy at {path}", 77) from exc
         return Settings()
     except (OSError, ValueError) as exc:
         raise Failure(f"invalid configuration at {path}", 77) from exc

@@ -58,6 +58,8 @@ def main():
             "deploy",
             "--profile",
             route.profile,
+            "--env",
+            "main",
             "--name",
             APP,
             "workers/app.py",

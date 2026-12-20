@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.billing import NotSubmitted, Router
+from transcribe.billing import NotSubmitted, Router, TerminalFailure
 from transcribe.cache import Cache
 from transcribe.config import Workspace
 from transcribe.model import Failure, Layout, Request
@@ -52,6 +52,8 @@ class Peer:
         self.fetched.append(handle)
         if self.fault == "fetch":
             raise TimeoutError
+        if self.fault == "terminal":
+            raise TerminalFailure("worker timeout")
         if self.fault == "malformed":
             return {"html": "cut short"}
         return {"html": self.calls[handle], "width": 4, "height": 6}
@@ -69,7 +71,8 @@ def request(root: Path, peer: Peer, page=1, book=BOOK, accounts=None):
 
 
 @pytest.mark.parametrize(
-    "fault,code", [("reject", 75), ("lost", 1), ("fetch", 1), ("malformed", 1)]
+    "fault,code",
+    [("reject", 75), ("lost", 1), ("fetch", 1), ("malformed", 1), ("terminal", 1)],
 )
 def test_resume(tmp_path, fault, code):
     peer = Peer()
@@ -85,9 +88,11 @@ def test_resume(tmp_path, fault, code):
         assert request(tmp_path, peer, page=2).html == "marker-2"
     else:
         assert request(tmp_path, peer).html == "marker-1"
-        assert len(peer.uploads) == (2 if fault == "reject" else 1)
+        assert len(peer.uploads) == (
+            2 if fault in {"reject", "terminal", "malformed"} else 1
+        )
         assert request(tmp_path, peer, accounts=[]).html == "marker-1"
-        if fault in ("fetch", "malformed"):
+        if fault == "fetch":
             assert peer.fetched == ["fc-1", "fc-1"]
 
 
@@ -195,3 +200,74 @@ def test_no_submission_after_concurrent_limit(tmp_path):
 
     asyncio.run(run())
     assert peer.uploads == [b"marker-1"] and peer.lookups == ["owner"]
+
+
+def test_sibling_failure_preserves_accepted_call(tmp_path):
+    from transcribe.host import run
+
+    async def scenario():
+        accepted = asyncio.Event()
+        respond = asyncio.Event()
+        failed = asyncio.Event()
+
+        class PausingPeer(Peer):
+            async def submit(self, request, data):
+                handle = await super().submit(request, data)
+                if data == b"marker-2":
+                    accepted.set()
+                    await respond.wait()
+                return handle
+
+            async def fetch(self, handle):
+                if handle == "fc-1":
+                    await accepted.wait()
+                    failed.set()
+                    raise ConnectionError
+                return await super().fetch(handle)
+
+        class Caller:
+            async def media(self, page):
+                return await payload(page)
+
+            async def emit(self, done):
+                pytest.fail("first page should fail")
+
+        peer = PausingPeer()
+        work = asyncio.create_task(
+            run(BOOK, Cache(tmp_path, Router([PRIMARY], peer.connect)), Caller())
+        )
+        await failed.wait()
+        await asyncio.sleep(0)
+        respond.set()
+        with pytest.raises(Failure, match="retrieve"):
+            await work
+        result = await Cache(tmp_path, Router([PRIMARY], peer.connect)).recognize(
+            BOOK, 2, payload
+        )
+        assert result == Layout(html="marker-2", width=4, height=6)
+        assert peer.uploads == [b"marker-1", b"marker-2"]
+
+    asyncio.run(scenario())
+
+
+def test_output_backpressure_does_not_block_another_caller(tmp_path):
+    async def scenario():
+        stalled = asyncio.Lock()
+        first = Peer()
+        second = Peer()
+        a = Cache(tmp_path, Router([PRIMARY], first.connect), stalled)
+        b = Cache(tmp_path, Router([PRIMARY], second.connect))
+        started = asyncio.Event()
+
+        async def pending():
+            started.set()
+            return await a.recognize(BOOK, 2, payload)
+
+        async with stalled:
+            waiting = asyncio.create_task(pending())
+            await started.wait()
+            result = await asyncio.wait_for(b.recognize(BOOK, 2, payload), 10)
+        assert result == await waiting
+        assert first.uploads == [] and second.uploads == [b"marker-2"]
+
+    asyncio.run(scenario())

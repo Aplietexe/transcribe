@@ -1,5 +1,6 @@
 import asyncio
 import os
+import signal
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -24,12 +25,11 @@ class Channel:
         self.lock = asyncio.Lock()
 
     async def media(self, page: int) -> bytes:
-        async with self.lock:
-            send(self.writer, Need(page=page).model_dump_json().encode())
-            data = await asyncio.to_thread(receive, self.reader, MAX_MEDIA)
-            if not data:
-                raise Failure("missing input media", 2)
-            return data
+        send(self.writer, Need(page=page).model_dump_json().encode())
+        data = await asyncio.to_thread(receive, self.reader, MAX_MEDIA)
+        if not data:
+            raise Failure("missing input media", 2)
+        return data
 
     async def emit(self, done: Done) -> None:
         async with self.lock:
@@ -85,7 +85,8 @@ async def serve(reader: IO[bytes], writer: IO[bytes]) -> None:
                 return await ModalAccount.connect(route, lifetime)
 
             router = Router(settings().workspace, connect)
-            await run(request, Cache(root, router), Channel(reader, writer))
+            channel = Channel(reader, writer)
+            await run(request, Cache(root, router, channel.lock), channel)
         return
     except Failure as e:
         error = Error.model_validate({"message": str(e), "code": e.code})
@@ -94,11 +95,23 @@ async def serve(reader: IO[bytes], writer: IO[bytes]) -> None:
     send(writer, error.model_dump_json().encode())
 
 
+async def session() -> None:
+    task = asyncio.current_task()
+    assert task is not None
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
+    await serve(sys.stdin.buffer, sys.stdout.buffer)
+
+
 def main() -> int:
     os.umask(0o077)
+    for variable in tuple(os.environ):
+        if variable.startswith("MODAL_"):
+            del os.environ[variable]
+    os.environ["MODAL_MAX_THROTTLE_WAIT"] = "10"
     try:
-        asyncio.run(serve(sys.stdin.buffer, sys.stdout.buffer))
-    except (BrokenPipeError, KeyboardInterrupt):
+        asyncio.run(session())
+    except (BrokenPipeError, KeyboardInterrupt, asyncio.CancelledError):
         return 1
     return 0
 

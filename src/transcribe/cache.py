@@ -1,14 +1,15 @@
 import asyncio
 import fcntl
 import os
+import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
-from .billing import NotSubmitted, Router
+from .billing import Account, NotSubmitted, Router, TerminalFailure
 from .model import Digest, Failure, Layout, Record, Request, Result, Speech, Token
 
 
@@ -56,15 +57,47 @@ def publish(path: Path, entry: Complete | Pending) -> None:
 
 
 @asynccontextmanager
-async def claim(path: Path) -> AsyncGenerator[None]:
+async def claim(
+    path: Path, transfer: asyncio.Lock | None
+) -> AsyncGenerator[AsyncExitStack]:
+    reported = False
     with path.with_suffix(".lock").open("ab") as f:
         while True:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                await asyncio.sleep(0.1)
-        yield
+            async with AsyncExitStack() as turn:
+                if transfer is not None:
+                    await turn.enter_async_context(transfer)
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if not reported:
+                        print(
+                            "transcribe: waiting for another caller's result",
+                            file=sys.stderr,
+                        )
+                        reported = True
+                else:
+                    yield turn
+                    return
+            await asyncio.sleep(0.1)
+
+
+async def submit(
+    path: Path, pending: Pending, account: Account, request: Request, data: bytes
+) -> Pending:
+    publish(path, pending)
+    try:
+        async with asyncio.timeout(300 + len(data) / 262144):
+            call = await account.submit(request, data)
+    except NotSubmitted:
+        path.unlink()
+        raise
+    except Exception as exc:
+        raise Failure(
+            f"submission uncertain for {pending.key} on {pending.workspace}, will not resubmit"
+        ) from exc
+    entry = Pending(key=pending.key, workspace=pending.workspace, call=call)
+    publish(path, entry)
+    return entry
 
 
 def validate(request: Request, result: Result) -> Result:
@@ -79,10 +112,13 @@ def validate(request: Request, result: Result) -> Result:
 
 
 class Cache:
-    def __init__(self, root: Path, router: Router):
+    def __init__(
+        self, root: Path, router: Router, transfer: asyncio.Lock | None = None
+    ):
+        self.transfer = transfer
         self.root = root
         self.router = router
-        self.stopped: int | None = None
+        self.stopped: Failure | None = None
 
     async def recognize(
         self, request: Request, page: int, media: Callable[[int], Awaitable[bytes]]
@@ -94,40 +130,37 @@ class Cache:
         path = folder / (key + ".json")
         if isinstance(hit := read(path, key), Complete):
             return validate(request, hit.result)
-        async with claim(path):
+        async with claim(path, self.transfer) as turn:
             entry = read(path, key)
             if isinstance(entry, Complete):
                 return validate(request, entry.result)
             if entry is None:
                 if self.stopped:
-                    raise Failure("submission stopped", self.stopped)
+                    raise self.stopped
                 try:
                     name, account = await self.router.choose(request)
                     data = await media(page)
-                except Failure as exc:
-                    self.stopped = exc.code
-                    raise
-                if self.stopped:
-                    raise Failure("submission stopped", self.stopped)
-                entry = Pending(key=key, workspace=name)
-                publish(path, entry)
-                try:
-                    async with asyncio.timeout(300):
-                        call = await account.submit(request, data)
-                except NotSubmitted as exc:
-                    self.stopped = exc.code
-                    path.unlink()
-                    raise
-                except Exception as e:
-                    self.stopped = 1
-                    raise Failure(
-                        f"submission uncertain for {key} on {name}, will not resubmit"
-                    ) from e
-                finally:
+                    await turn.aclose()
+                    if self.stopped:
+                        raise self.stopped
+                    pending = Pending(key=key, workspace=name)
+                    saving = asyncio.create_task(
+                        submit(path, pending, account, request, data)
+                    )
                     del data
-                entry = Pending(key=key, workspace=name, call=call)
-                publish(path, entry)
+                    try:
+                        entry = await asyncio.shield(saving)
+                    except asyncio.CancelledError:
+                        await asyncio.gather(saving, return_exceptions=True)
+                        raise
+                except Failure as exc:
+                    if self.stopped is None:
+                        self.stopped = Failure(
+                            f"submission stopped by unit {page}: {exc}", exc.code
+                        )
+                    raise
             else:
+                await turn.aclose()
                 if not entry.call:
                     raise Failure(
                         f"unresolved submission for {key} on {entry.workspace}, inspect before retrying"
@@ -137,6 +170,9 @@ class Cache:
                 raise Failure(f"missing provider call ID for {key}")
             try:
                 raw = await account.fetch(entry.call)
+            except TerminalFailure:
+                path.unlink()
+                raise
             except Exception as e:
                 raise Failure(
                     f"unable to retrieve {entry.call} on {entry.workspace}, rerun to resume"
@@ -150,8 +186,9 @@ class Cache:
                     if request.kind == "speech"
                     else Layout.model_validate(raw)
                 )
-            except ValidationError as e:
+                validate(request, result)
+            except (ValidationError, Failure) as e:
+                path.unlink()
                 raise Failure(f"invalid worker result for {entry.call}") from e
-            validate(request, result)
             publish(path, Complete(key=key, result=result))
             return result

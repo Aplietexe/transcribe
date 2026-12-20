@@ -1,12 +1,13 @@
 import asyncio
 import tomllib
+import traceback
 from contextlib import AsyncExitStack
 from decimal import Decimal
 from pathlib import Path
 
 import modal
 
-from .billing import NotSubmitted, balance
+from .billing import NotSubmitted, TerminalFailure, balance
 from .config import Workspace
 from .model import APP, Failure, Request
 
@@ -47,7 +48,9 @@ class ModalAccount:
     async def submit(self, request: Request, data: bytes) -> str:
         name = "Speech" if request.kind == "speech" else "OCR"
         try:
-            worker = modal.Cls.from_name(APP, name, client=self.client)
+            worker = modal.Cls.from_name(
+                APP, name, environment_name="main", client=self.client
+            )
             await worker.hydrate.aio()
         except Exception as e:
             raise NotSubmitted(
@@ -61,8 +64,35 @@ class ModalAccount:
             raise NotSubmitted("Modal capacity or credit limit reached", 75) from e
         except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as e:
             raise NotSubmitted("Modal rejected authorization", 77) from e
+        except Exception as e:
+            if (
+                str(e)
+                == "Could not create function call - the input queue seems to be full"
+            ):
+                raise NotSubmitted("Modal input queue is full", 75) from e
+            raise
         return call.object_id
 
     async def fetch(self, call_id: str) -> object:
         call = modal.FunctionCall.from_id(call_id, client=self.client)
-        return await call.get.aio(timeout=4500)
+        try:
+            return await call.get.aio(timeout=4500)
+        except (
+            modal.exception.FunctionTimeoutError,
+            modal.exception.OutputExpiredError,
+            modal.exception.RemoteError,
+            modal.exception.InternalFailure,
+            modal.exception.ExecutionError,
+        ) as exc:
+            raise TerminalFailure(
+                f"call {call_id} ended with {type(exc).__name__}"
+            ) from exc
+        except Exception as exc:
+            if hasattr(exc, "__line_cache__") or any(
+                frame.filename.startswith("<ta-")
+                for frame in traceback.extract_tb(exc.__traceback__)
+            ):
+                raise TerminalFailure(
+                    f"worker failed in {call_id} ({type(exc).__name__})"
+                ) from exc
+            raise

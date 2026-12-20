@@ -30,3 +30,15 @@ def test_bad_config_fails_closed(tmp_path, monkeypatch, text):
     with pytest.raises(Failure) as failure:
         settings()
     assert failure.value.code == 77
+
+
+def test_remote_policy_is_required(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    with pytest.raises(Failure, match="remote client policy"):
+        settings()
+    cfg = Settings(rule=[Rule(path=str(tmp_path / "School"), allow=[])])
+    with pytest.raises(Failure, match="policy"):
+        cfg.scope(tmp_path / "SCHOOL" / "book")
