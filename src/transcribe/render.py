@@ -1,0 +1,183 @@
+import html
+import re
+from typing import Literal
+
+from bs4 import BeautifulSoup
+from markdownify import MarkdownConverter
+
+from transcribe.model import Layout, Record, Request, Result, Speech, Word
+
+PICTURES = {"Image", "Figure", "Diagram", "Chemical-Block"}
+SYMBOLS = {
+    "^{\\circ}": "°",
+    "^\\circ": "°",
+    "\\%": "%",
+    "\\times": "×",
+    "\\pm": "±",
+    "\\approx": "≈",
+    "\\leq": "≤",
+    "\\geq": "≥",
+    "\\le": "≤",
+    "\\ge": "≥",
+    "\\,": " ",
+    "\\ ": " ",
+    "~": " ",
+}
+COMMANDS = re.compile(
+    "|".join(
+        re.escape(c) + ("(?![A-Za-z])" if c[-1].isalpha() else "") for c in SYMBOLS
+    )
+)
+
+
+class DocumentRecord(Record):
+    schema_version: Literal[1] = 1
+    revision: str
+    page: int
+    text: str
+    html: str
+    width: int
+    height: int
+    warnings: list[str]
+
+
+class SpeechRecord(Record):
+    schema_version: Literal[1] = 1
+    revision: str
+    language: Literal["en", "es"]
+    start: float
+    end: float
+    text: str
+    words: list[Word]
+    warnings: list[str]
+
+
+class Converter(MarkdownConverter):
+    def convert_math(self, el, text, parent_tags):
+        tex = text.strip()
+        plain = re.sub(r"\\text(?:rm)?\{([^{}]*)\}", r"\1", tex)
+        plain = COMMANDS.sub(lambda command: SYMBOLS[command[0]], plain)
+        if not re.search(r"[\\^_{}]", plain):
+            return plain
+        if el.get("display") == "block":
+            return f"\n\n$${tex}$$\n\n"
+        return f"${tex}$"
+
+    def convert_table(self, el, text, parent_tags):
+        for tag in [el, *el.find_all(True)]:
+            tag.attrs = {
+                k: v for k, v in tag.attrs.items() if k in ("colspan", "rowspan")
+            }
+        return f"\n\n{el}\n\n"
+
+    def convert_input(self, el, text, parent_tags):
+        return "☑" if el.has_attr("checked") else "☐"
+
+
+CONVERTER = Converter(
+    heading_style="ATX",
+    bullets="-",
+    escape_misc=False,
+    escape_underscores=False,
+    escape_asterisks=False,
+    sub_symbol="<sub>",
+    sup_symbol="<sup>",
+)
+
+
+def render(request: Request, page: int, result: Result, jsonl: bool) -> str:
+    if isinstance(result, Speech):
+        return speech(request, result, jsonl)
+    return document(request, page, result, jsonl)
+
+
+def document(request: Request, page: int, layout: Layout, jsonl: bool) -> str:
+    text = markdown(layout.html)
+    if jsonl:
+        record = DocumentRecord(
+            revision=request.revision,
+            page=page,
+            text=text,
+            html=layout.html,
+            width=layout.width,
+            height=layout.height,
+            warnings=layout.warnings,
+        )
+        return record.model_dump_json() + "\n"
+    blocks = [f"> [{' '.join(warning.split())}]" for warning in layout.warnings]
+    blocks += [text] if text else []
+    if request.kind == "pdf":
+        gap = "" if page == request.pages[0] else "\n"
+        return gap + "\n\n".join([f"## Page {page}", *blocks]) + "\n"
+    return "\n\n".join(blocks) + "\n" if blocks else ""
+
+
+def speech(request: Request, result: Speech, jsonl: bool) -> str:
+    if result.language is None:
+        return ""
+
+    def shift(seconds: float) -> float:
+        return round(seconds + request.offset, 3)
+
+    lines = []
+    for segment in result.segments:
+        start, text = shift(segment.start), " ".join(segment.text.split())
+        if jsonl:
+            record = SpeechRecord(
+                revision=request.revision,
+                language=result.language,
+                start=start,
+                end=shift(segment.end),
+                text=text,
+                words=[
+                    Word(word=w.word, start=shift(w.start), end=shift(w.end))
+                    for w in segment.words
+                ],
+                warnings=result.warnings,
+            )
+            lines.append(record.model_dump_json())
+        elif text:
+            lines.append(f"{stamp(start)} {text}")
+    return "".join(f"{line}\n" for line in lines)
+
+
+def stamp(seconds: float) -> str:
+    whole = int(seconds)
+    return f"[{whole // 3600:02d}:{whole % 3600 // 60:02d}:{whole % 60:02d}]"
+
+
+def markdown(layout: str) -> str:
+    soup = BeautifulSoup(layout, "html.parser")
+    for link in soup.find_all("a"):
+        link.unwrap()
+    blocks = []
+    for block in soup.find_all("div", recursive=False) or [soup]:
+        label = block.get("data-label", "")
+        if label == "Blank-Page":
+            continue
+        images = block.find_all("img")
+        alts = [" ".join(str(image.get("alt", "")).split()) for image in images]
+        for image in images:
+            image.decompose()
+        body = CONVERTER.convert_soup(block).strip()
+        if label in PICTURES:
+            alt = "; ".join(a for a in alts if a)
+            named = set(re.findall(r"\w+", alt.lower()))
+            if named and len(
+                named & set(re.findall(r"\w+", body.lower()))
+            ) >= 0.7 * len(named):
+                alt = ""
+            note = "[Picture" + (f": {alt}" if alt else "") + "]"
+            blocks.append(quote(note + (f"\n\n{body}" if body else "")))
+        elif body:
+            blocks.append(body)
+    return tidy(html.unescape("\n\n".join(blocks)))
+
+
+def quote(text: str) -> str:
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+
+
+def tidy(text: str) -> str:
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
