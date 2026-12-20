@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.billing import Rejected, Router
+from transcribe.billing import NotSubmitted, Router
 from transcribe.cache import Cache
 from transcribe.config import Workspace
 from transcribe.model import Failure, Layout, Request
@@ -41,7 +41,7 @@ class Peer:
     async def submit(self, request, data):
         self.uploads.append(data)
         if self.fault == "reject":
-            raise Rejected("no capacity", 75)
+            raise NotSubmitted("no capacity", 75)
         handle = "fc-" + str(len(self.uploads))
         self.calls[handle] = data.decode()
         if self.fault == "lost":
@@ -166,3 +166,32 @@ def test_waiter_cancel_does_not_cancel_owner(tmp_path):
 
     asyncio.run(run())
     assert peer.uploads == [b"marker-1"]
+
+
+def test_no_submission_after_concurrent_limit(tmp_path):
+    peer = Peer()
+    cache = Cache(tmp_path, Router([PRIMARY, ALT], peer.connect))
+
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def prepare(n):
+            started.set()
+            await release.wait()
+            return await payload(n)
+
+        slow = asyncio.create_task(cache.recognize(BOOK, 2, prepare))
+        await started.wait()
+        peer.fault = "reject"
+        with pytest.raises(Failure) as err:
+            await cache.recognize(BOOK, 1, payload)
+        assert err.value.code == 75
+        peer.fault = ""
+        release.set()
+        with pytest.raises(Failure) as err:
+            await slow
+        assert err.value.code == 75
+
+    asyncio.run(run())
+    assert peer.uploads == [b"marker-1"] and peer.lookups == ["owner"]

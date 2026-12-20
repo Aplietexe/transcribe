@@ -8,8 +8,7 @@ from .config import Workspace
 from .model import Failure, Request
 
 
-class Rejected(Failure):
-    """The provider confirmed it rejected this submission."""
+class NotSubmitted(Failure): ...
 
 
 class Account(Protocol):

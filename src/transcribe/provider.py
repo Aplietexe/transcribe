@@ -6,7 +6,7 @@ from pathlib import Path
 
 import modal
 
-from .billing import Rejected, balance
+from .billing import NotSubmitted, balance
 from .config import Workspace
 from .model import APP, Failure, Request
 
@@ -50,7 +50,7 @@ class ModalAccount:
             worker = modal.Cls.from_name(APP, name, client=self.client)
             await worker.hydrate.aio()
         except Exception as e:
-            raise Rejected(
+            raise NotSubmitted(
                 f"{APP}/{name} unavailable in {self.workspace.name}", 75
             ) from e
         try:
@@ -58,9 +58,9 @@ class ModalAccount:
                 {"data": data, "lang": request.lang}
             )
         except modal.exception.ResourceExhaustedError as e:
-            raise Rejected("Modal capacity or credit limit reached", 75) from e
+            raise NotSubmitted("Modal capacity or credit limit reached", 75) from e
         except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as e:
-            raise Rejected("Modal rejected authorization", 77) from e
+            raise NotSubmitted("Modal rejected authorization", 77) from e
         return call.object_id
 
     async def fetch(self, call_id: str) -> object:

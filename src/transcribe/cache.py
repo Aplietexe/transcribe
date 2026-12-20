@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
-from .billing import Rejected, Router
+from .billing import NotSubmitted, Router
 from .model import Digest, Failure, Layout, Record, Request, Result, Speech, Token
 
 
@@ -82,6 +82,7 @@ class Cache:
     def __init__(self, root: Path, router: Router):
         self.root = root
         self.router = router
+        self.stopped: int | None = None
 
     async def recognize(
         self, request: Request, page: int, media: Callable[[int], Awaitable[bytes]]
@@ -98,17 +99,27 @@ class Cache:
             if isinstance(entry, Complete):
                 return validate(request, entry.result)
             if entry is None:
-                name, account = await self.router.choose(request)
-                data = await media(page)
+                if self.stopped:
+                    raise Failure("submission stopped", self.stopped)
+                try:
+                    name, account = await self.router.choose(request)
+                    data = await media(page)
+                except Failure as exc:
+                    self.stopped = exc.code
+                    raise
+                if self.stopped:
+                    raise Failure("submission stopped", self.stopped)
                 entry = Pending(key=key, workspace=name)
                 publish(path, entry)
                 try:
                     async with asyncio.timeout(300):
                         call = await account.submit(request, data)
-                except Rejected:
+                except NotSubmitted as exc:
+                    self.stopped = exc.code
                     path.unlink()
                     raise
                 except Exception as e:
+                    self.stopped = 1
                     raise Failure(
                         f"submission uncertain for {key} on {name}, will not resubmit"
                     ) from e
