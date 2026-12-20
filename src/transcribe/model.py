@@ -6,7 +6,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 APP = "transcribe-v1"
 OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
-ASR = "Systran/faster-whisper-large-v3"
+ASR = "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478"
+SPEECH_SETTINGS = (
+    "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
+)
+OCR_SETTINGS = "pdfium-300dpi/rgb/chandra0.2.0/layout/vllm0.25.1/bf16/12384"
 Kind = Literal["pdf", "image", "speech"]
 Language = Literal["auto", "es", "en"]
 Token = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
@@ -65,6 +69,7 @@ class Request(Record):
             page,
             self.lang,
             self.revision,
+            SPEECH_SETTINGS if self.kind == "speech" else OCR_SETTINGS,
             self.scope,
         ]
         return hashlib.sha256(json.dumps(signature).encode()).hexdigest()
@@ -98,9 +103,15 @@ class Segment(Interval):
 
 
 class Speech(Record):
-    language: Literal["en", "es"]
+    language: Literal["en", "es"] | None
     segments: list[Segment]
     warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def language_required(self) -> Self:
+        if self.segments and self.language is None:
+            raise ValueError("recognized speech requires a language")
+        return self
 
 
 type Result = Layout | Speech

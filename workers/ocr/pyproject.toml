@@ -1,0 +1,39 @@
+[project]
+name = "transcribe-ocr-worker"
+version = "1.0.0"
+description = "Chandra OCR 2 on vLLM for the transcribe-v1 OCR worker"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Explicit so its CUDA 12.9 source applies; PyPI TorchCodec links CUDA 13.
+    "torchcodec==0.16.0",
+    "chandra-ocr==0.2.0",
+    # vLLM 0.25.1 needs Transformers >= 5.5.3 and pins Torch 2.11.0, TorchVision 0.26.0, TorchAudio 2.11.0.
+    "vllm==0.25.1",
+    # PyPI Torch 2.11.0 is a CUDA 13 build; the cu129 index serves the CUDA 12.9 one.
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "torchaudio==2.11.0",
+    "pillow>=10.4",
+    "huggingface-hub>=0.34",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cu129"
+url = "https://download.pytorch.org/whl/cu129"
+explicit = true
+
+[[tool.uv.index]]
+name = "vllm-0.25.1-cu129"
+url = "https://wheels.vllm.ai/0.25.1/cu129"
+explicit = true
+
+[tool.uv.sources]
+torchcodec = { index = "pytorch-cu129", marker = "sys_platform == 'linux'" }
+vllm = [{ index = "vllm-0.25.1-cu129", marker = "sys_platform == 'linux'" }]
+torch = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cu129", marker = "sys_platform == 'linux'" }]
