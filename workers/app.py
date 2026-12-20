@@ -311,7 +311,6 @@ WORKER = {
     "max_containers": 1,
     "scaledown_window": 60,
     "retries": 0,
-    "block_network": True,
 }
 app = modal.App(APP)
 
