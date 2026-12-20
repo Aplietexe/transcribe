@@ -1,0 +1,22 @@
+name: Check transcribe
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg jq ripgrep
+      - run: uv sync --locked --extra host
+      - run: uv lock --check --project workers/ocr && uv lock --check --project workers/speech
+      - run: .venv/bin/ruff check . && .venv/bin/ruff format --check .
+      - run: .venv/bin/ty check
+      - run: uv build --wheel
+      - name: Exercise the installed package and host without network access
+        run: |
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env HOME="$HOME" PATH="$PATH" UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 .venv/bin/pytest --cov=transcribe --cov-report=term-missing
