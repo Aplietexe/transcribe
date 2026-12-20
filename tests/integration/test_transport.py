@@ -68,3 +68,81 @@ def test_unavailable_route_never_requests_media(private):
     out.seek(0)
     assert json.loads(receive(out))["code"] == 77
     assert out.read() == b""
+
+
+def test_cold_handshake_and_verified_reuse(private, monkeypatch):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from transcribe.provider import ModalAccount
+
+    folder = private / "transcribe"
+    folder.mkdir()
+    (folder / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    media = b"unique synthetic payload"
+    calls = []
+
+    class Peer:
+        async def remaining(self):
+            return Decimal(9)
+
+        async def submit(self, request, data):
+            assert data == media
+            calls.append(data)
+            return "fc-test"
+
+        async def fetch(self, handle):
+            assert handle == "fc-test"
+            return {"width": 40, "height": 50, "html": "<p>marker</p>"}
+
+    async def connect(route, lifetime):
+        assert route.name == "owner"
+        return Peer()
+
+    monkeypatch.setattr(ModalAccount, "connect", connect)
+    req = Request(protocol=1, kind="image", digest="d" * 64, pages=(1,))
+    for first in (True, False):
+        frames = io.BytesIO()
+        out = io.BytesIO()
+        send(frames, req.model_dump_json().encode())
+        if first:
+            send(frames, media)
+        else:
+            (folder / "config.toml").unlink()
+        send(frames, b"")
+        frames.seek(0)
+        asyncio.run(serve(frames, out))
+        out.seek(0)
+        if first:
+            assert json.loads(receive(out)) == {"kind": "need", "page": 1}
+        done = json.loads(receive(out))
+        assert done["result"]["html"] == "<p>marker</p>"
+        assert out.read() == b""
+        assert calls == [media]
+
+
+@pytest.mark.parametrize("damage", ["truncated", "wrongkey"])
+def test_damaged_cache_cannot_trigger_replacement_upload(private, damage):
+    req = Request(protocol=1, kind="image", digest="b" * 64, pages=(1,))
+    key = req.key(1)
+    folder = private / "transcribe" / key[:2]
+    folder.mkdir(parents=True)
+    path = folder / (key + ".json")
+    bad = (
+        b"{"
+        if damage == "truncated"
+        else json.dumps({"key": "a" * 64, "workspace": "w"}).encode()
+    )
+    path.write_bytes(bad)
+    frames = io.BytesIO()
+    out = io.BytesIO()
+    send(frames, req.model_dump_json().encode())
+    frames.seek(0)
+    asyncio.run(serve(frames, out))
+    out.seek(0)
+    response = json.loads(receive(out))
+    assert response["code"] == 1 and key in response["message"]
+    assert path.read_bytes() == bad
