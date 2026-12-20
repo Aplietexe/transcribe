@@ -1,0 +1,106 @@
+import hashlib
+import json
+from typing import Annotated, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+APP = "transcribe-v1"
+OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
+ASR = "Systran/faster-whisper-large-v3"
+Kind = Literal["pdf", "image", "speech"]
+Language = Literal["auto", "es", "en"]
+Token = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
+Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class Failure(Exception):
+    def __init__(self, message: str, code: int = 1):
+        super().__init__(message)
+        self.code = code
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+        hide_input_in_errors=True,
+    )
+
+
+class Request(Record):
+    protocol: Literal[1]
+    digest: Digest
+    kind: Kind
+    pages: tuple[Annotated[int, Field(gt=0)], ...] = Field(
+        min_length=1, max_length=100000
+    )
+    lang: Language = "auto"
+    scope: tuple[Token, ...] | None = None
+    offset: float = 0
+    duration: float = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        if tuple(sorted(set(self.pages))) != self.pages or (
+            self.kind != "pdf" and self.pages != (1,)
+        ):
+            raise ValueError("invalid page selection")
+        if self.kind != "speech" and (
+            self.lang != "auto" or self.offset or self.duration
+        ):
+            raise ValueError("incompatible media options")
+        return self
+
+    @property
+    def revision(self) -> str:
+        return ASR if self.kind == "speech" else OCR
+
+    def key(self, page: int) -> str:
+        signature = [
+            APP,
+            self.kind,
+            self.digest,
+            page,
+            self.lang,
+            self.revision,
+            self.scope,
+        ]
+        return hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+
+
+class Layout(Record):
+    html: str
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class Interval(Record):
+    start: float = Field(ge=0)
+    end: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def ordered(self) -> Self:
+        if self.start > self.end:
+            raise ValueError("invalid time interval")
+        return self
+
+
+class Word(Interval):
+    word: str
+
+
+class Segment(Interval):
+    text: str
+    words: list[Word]
+
+
+class Speech(Record):
+    language: Literal["en", "es"]
+    segments: list[Segment]
+    warnings: list[str] = Field(default_factory=list)
+
+
+type Result = Layout | Speech
