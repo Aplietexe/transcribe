@@ -1,6 +1,6 @@
 [project]
 name = "transcribe-filter"
-version = "0.1.0"
+version = "0.1.1"
 description = "Searchable text for PDFs, images, and recordings"
 requires-python = ">=3.12,<3.13"
 dependencies = ["pydantic>=2.11,<3", "pillow>=11", "pypdfium2>=5", "beautifulsoup4>=4.13", "markdownify>=1.1,<2"]

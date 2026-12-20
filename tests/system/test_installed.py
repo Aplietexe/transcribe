@@ -15,7 +15,13 @@ pytestmark = pytest.mark.timeout(180)
 
 @pytest.fixture(scope="session")
 def executable(tmp_path_factory):
-    (wheel,) = Path("dist").glob("*.whl")
+    from importlib.metadata import version
+
+    wheel = (
+        Path("dist")
+        / f"transcribe_filter-{version('transcribe-filter')}-py3-none-any.whl"
+    )
+    assert wheel.is_file(), "Run uv build --wheel first"
     prefix = tmp_path_factory.mktemp("installation")
     subprocess.run(
         ["uv", "venv", "--no-project", "--python", sys.executable, str(prefix)],

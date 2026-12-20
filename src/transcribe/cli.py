@@ -86,20 +86,23 @@ def transcribe(args: argparse.Namespace) -> None:
             with source.open("rb") as f:
                 digest = snapshot(f, path)
         request = media.prepare(path, digest, args.pages, args.lang, scope)
-        command = (
-            [sys.executable, "-I", "-m", "transcribe.host"]
-            if cfg.host == "local"
-            else [
+        if cfg.host == "local":
+            command = [sys.executable, "-I", "-m", "transcribe.host"]
+        elif sys.platform == "win32":
+            command = ["wsl.exe", "--cd", "~", "--exec", ".local/bin/transcribe-host"]
+        else:
+            command = [
                 "ssh",
                 "-T",
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=20",
                 "wsl",
                 "~/.local/bin/transcribe-host",
             ]
-        )
         try:
             p = subprocess.Popen(
                 command,
