@@ -1,20 +1,32 @@
+"""Offline installed-wheel system tests (client-only + full host with loopback Modal gRPC)."""
+
 import hashlib
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
+import threading
+import time
+import wave
+import zipfile
+from array import array
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from transcribe.model import Request
+from tests.fakes.modal_grpc import FakeModalServer
+from transcribe.model import APP, OCR, Request
+from transcribe.wire import receive, receive_hello, send
 
-pytestmark = pytest.mark.timeout(180)
+pytestmark = pytest.mark.timeout(240)
 
 
-@pytest.fixture(scope="session")
-def executable(tmp_path_factory):
+def _built_wheel() -> Path:
     from importlib.metadata import version
 
     wheel = (
@@ -22,12 +34,28 @@ def executable(tmp_path_factory):
         / f"transcribe_filter-{version('transcribe-filter')}-py3-none-any.whl"
     )
     assert wheel.is_file(), "Run uv build --wheel first"
-    prefix = tmp_path_factory.mktemp("installation")
+    return wheel.resolve()
+
+
+@pytest.fixture(scope="session")
+def installed_envs(tmp_path_factory):
+    """Build two isolated offline venvs from the wheel: client-only (no modal) and host (with modal)."""
+    wheel = _built_wheel()
+
+    # Audit wheel RECORD contents: never ship tests/, probes/, or .audit/
+    with zipfile.ZipFile(wheel) as zf:
+        names = zf.namelist()
+    assert not any(
+        n.startswith(("tests/", "probes/", ".audit/", "workers/")) for n in names
+    ), f"unexpected files in wheel: {names}"
+
+    # 1. Client-only venv (matches macOS/Windows installation without modal)
+    client_prefix = tmp_path_factory.mktemp("client-install")
     subprocess.run(
-        ["uv", "venv", "--no-project", "--python", sys.executable, str(prefix)],
+        ["uv", "venv", "--no-project", "--python", sys.executable, str(client_prefix)],
         check=True,
     )
-    python = prefix / "bin/python"
+    client_py = client_prefix / "bin/python"
     subprocess.run(
         [
             "uv",
@@ -35,34 +63,76 @@ def executable(tmp_path_factory):
             "install",
             "--offline",
             "--python",
-            str(python),
-            str(wheel.absolute()),
+            str(client_py),
+            str(wheel),
         ],
         check=True,
     )
-    module = subprocess.check_output(
-        [python, "-I", "-c", "import transcribe; print(transcribe.__file__)"],
+    mod = subprocess.check_output(
+        [client_py, "-I", "-c", "import transcribe; print(transcribe.__file__)"],
         text=True,
-        cwd=prefix,
+        cwd=client_prefix,
     )
-    assert Path(module.strip()).is_relative_to(prefix)
-    return prefix / "bin/transcribe"
+    assert Path(mod.strip()).is_relative_to(client_prefix)
+    # Prove modal is genuinely absent from the client-only venv
+    has_modal = subprocess.run(
+        [client_py, "-I", "-c", "import modal"], capture_output=True, check=False
+    )
+    assert has_modal.returncode != 0
+
+    # 2. Host venv (matches WSL installation with modal==1.7.1)
+    host_prefix = tmp_path_factory.mktemp("host-install")
+    subprocess.run(
+        ["uv", "venv", "--no-project", "--python", sys.executable, str(host_prefix)],
+        check=True,
+    )
+    host_py = host_prefix / "bin/python"
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--offline",
+            "--python",
+            str(host_py),
+            f"{wheel}[host]",
+        ],
+        check=True,
+    )
+    host_mod = subprocess.check_output(
+        [host_py, "-I", "-c", "import transcribe, modal; print(transcribe.__file__)"],
+        text=True,
+        cwd=host_prefix,
+    )
+    assert Path(host_mod.strip()).is_relative_to(host_prefix)
+
+    return {
+        "client": client_prefix / "bin/transcribe",
+        "host_cli": host_prefix / "bin/transcribe",
+        "host_bin": host_prefix / "bin/transcribe-host",
+    }
+
+
+@pytest.fixture(scope="session")
+def executable(installed_envs):
+    return installed_envs["client"]
 
 
 @pytest.fixture
 def invoke(executable, tmp_path):
-    def call(*args, data=None):
+    def call(*args, data=None, binary=None, extra_env=None, cwd=None):
         env = {
             "HOME": str(tmp_path),
             "PATH": os.environ["PATH"],
-            "LANG": "C",
-            "PYTHONUTF8": "1",
+            "LANG": "C.UTF-8",
         }
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
-            [executable, *args],
+            [binary or executable, *args],
             input=data,
             capture_output=True,
-            cwd=tmp_path,
+            cwd=cwd or tmp_path,
             env=env,
             timeout=90,
             check=False,
@@ -71,11 +141,41 @@ def invoke(executable, tmp_path):
     return call
 
 
+def _write_host_config(
+    home: Path, *, verified_on: str | None = None, rules: str = ""
+) -> None:
+    day = verified_on or str(datetime.now(UTC).date())
+    cfg_dir = home / ".config/transcribe"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        f'[[workspace]]\nprofile = "primary"\nname = "owner"\n'
+        f"verified_on = {day}\ngrant = 30\nspend_limit = 0\n\n"
+        f'[[workspace]]\nprofile = "alt"\nname = "alt"\n'
+        f"verified_on = {day}\ngrant = 30\nspend_limit = 0\n\n" + rules
+    )
+
+
+def _make_pdf(path: Path, colors: tuple[str, ...] = ("red", "white", "green")) -> Path:
+    images = [Image.new("RGB", (100, 90), color) for color in colors]
+    images[0].save(path, format="PDF", save_all=True, append_images=images[1:])
+    return path
+
+
+def _make_wav(path: Path, seconds: int = 2) -> Path:
+    samples = array("h", [0] * (16000 * seconds))
+    for i in range(4000, 8000):
+        samples[i] = 8000 if (i % 40) < 20 else -8000
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(samples.tobytes())
+    return path
+
+
 @pytest.fixture
 def book(tmp_path):
-    pdf = tmp_path / "á course"
-    images = [Image.new("RGB", (100, 90), color) for color in ("red", "white", "green")]
-    images[0].save(pdf, format="PDF", save_all=True, append_images=images[1:])
+    pdf = _make_pdf(tmp_path / "á course")
     req = Request(
         protocol=1,
         digest=hashlib.sha256(pdf.read_bytes()).hexdigest(),
@@ -103,8 +203,9 @@ def book(tmp_path):
     return pdf
 
 
-def test_pipes_and_format_change(invoke, book):
-    out = invoke("--pages", "3,1-2,2", book)
+def test_pipes_and_format_change_without_modal_installed(invoke, book):
+    # Runs under client-only venv (no modal!) and without PYTHONUTF8=1
+    out = invoke("--pages", "3,1-2,2", book, extra_env={"LANG": "C"})
     assert out.returncode == 0, out.stderr
     headers = subprocess.check_output(["rg", "^## Page"], input=out.stdout)
     assert headers.splitlines() == [b"## Page 1", b"## Page 2", b"## Page 3"]
@@ -116,7 +217,330 @@ def test_pipes_and_format_change(invoke, book):
     assert len(records.stdout.splitlines()) == 2
 
 
-def test_partial_and_missing_grant(invoke, book, tmp_path):
+def test_version_flag_and_host_entry_point_direct(installed_envs, tmp_path):
+    ver = subprocess.run(
+        [installed_envs["client"], "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ver.returncode == 0 and "transcribe" in ver.stdout
+
+    # Invoke installed transcribe-host console script directly
+    proc = subprocess.Popen(
+        [installed_envs["host_bin"]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+    )
+    assert proc.stdin and proc.stdout
+    hello = receive_hello(proc.stdout)
+    assert hello.protocol == 1
+    assert hello.cache_root == str(tmp_path / ".cache/transcribe")
+    req = Request(protocol=1, digest="a" * 64, kind="image", pages=(1,))
+    key = req.key(1)
+    shard = tmp_path / ".cache/transcribe" / key[:2]
+    shard.mkdir(parents=True, exist_ok=True)
+    (shard / f"{key}.json").write_text(
+        json.dumps(
+            {"key": key, "result": {"html": "<p>v013</p>", "width": 8, "height": 8}}
+        )
+    )
+    send(proc.stdin, req.model_dump_json().encode())
+    done = json.loads(receive(proc.stdout))
+    assert done["result"]["html"] == "<p>v013</p>"
+    send(proc.stdin, b"")
+    proc.stdin.close()
+    assert proc.wait(timeout=15) == 0
+
+
+def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
+    installed_envs, invoke, tmp_path
+):
+    """Full cold-miss end-to-end journey through the UNMODIFIED installed wheel and
+    UNMODIFIED Modal 1.7.1 SDK talking to our local loopback gRPC server."""
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
+    pdf = _make_pdf(tmp_path / "cold.pdf")
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (32, 24), "blue").save(photo, format="PNG")
+
+    # Build a delayed-audio MKV (+2.0s offset) and a silent WAV
+    wav = _make_wav(tmp_path / "voice.wav", seconds=2)
+    mkv = tmp_path / "delayed.mkv"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=5:d=4",
+            "-itsoffset",
+            "2",
+            "-i",
+            str(wav),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "flac",
+            str(mkv),
+        ],
+        check=True,
+    )
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+
+        # 1. Cold 3-page PDF -> Markdown
+        md = invoke(pdf, binary=host_cli)
+        assert md.returncode == 0, md.stderr
+        assert len(srv.service.accepted) == 3
+        headers = subprocess.check_output(["rg", "^## Page"], input=md.stdout)
+        assert headers.splitlines() == [b"## Page 1", b"## Page 2", b"## Page 3"]
+        # Verify private permissions on created cache entries
+        cache_files = list((tmp_path / ".cache/transcribe").rglob("*.json"))
+        assert len(cache_files) == 3
+        assert all(stat.S_IMODE(f.stat().st_mode) & 0o077 == 0 for f in cache_files)
+
+        # 2. Rename PDF + stdin + JSONL with ZERO credentials -> 0 new Modal calls!
+        renamed = tmp_path / "renamed.pdf"
+        shutil.copy2(pdf, renamed)
+        (tmp_path / ".config/transcribe/config.toml").unlink()
+        replay = invoke(
+            "--jsonl", "--pages", "1,3", "-", data=renamed.read_bytes(), binary=host_cli
+        )
+        assert replay.returncode == 0, replay.stderr
+        assert len(srv.service.accepted) == 3
+        jq_pages = subprocess.check_output(["jq", "-c", ".page"], input=replay.stdout)
+        assert jq_pages.splitlines() == [b"1", b"3"]
+
+        # 3. Cold image + cold delayed-offset video (+2.0s shifted timestamps!)
+        _write_host_config(tmp_path)
+        im_res = invoke(photo, binary=host_cli)
+        assert im_res.returncode == 0, im_res.stderr
+        assert b"## Page" not in im_res.stdout and b"page " in im_res.stdout
+
+        vid_res = invoke("--jsonl", "--lang", "es", mkv, binary=host_cli)
+        assert vid_res.returncode == 0, vid_res.stderr
+        rec = json.loads(vid_res.stdout)
+        assert rec["language"] == "es"
+        assert rec["start"] == pytest.approx(2.0, abs=0.01)
+        assert rec["words"][0]["start"] == pytest.approx(2.0, abs=0.01)
+        assert len(srv.service.accepted) == 5
+
+        # 4. Silent recording returns exit 0, empty stdout, warning on stderr
+        silent_wav = tmp_path / "silent.wav"
+        with wave.open(str(silent_wav), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(bytes(16000 * 2))
+
+        def silent_handler(call):
+            return {
+                "language": None,
+                "segments": [],
+                "warnings": ["no speech detected"],
+                "provenance": {
+                    "app": APP,
+                    "settings": "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1",
+                    "revision": "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478",
+                    "sha256": call.sha256,
+                },
+            }
+
+        srv.service.handler = silent_handler
+        sil = invoke(silent_wav, binary=host_cli)
+        assert sil.returncode == 0 and sil.stdout == b""
+        assert b"no speech detected" in sil.stderr
+
+
+def test_concurrent_installed_clients_deduplicate_overlapping_page(
+    installed_envs, tmp_path
+):
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
+    pdf = _make_pdf(tmp_path / "overlap.pdf")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        gate_hit = threading.Event()
+        release = threading.Event()
+
+        def on_submit(rec):
+            # Gate the second submitted call (page 2) so the second client contends on it
+            if rec.call_id == "fc-2":
+                srv.service.fetch_gate_events[rec.call_id] = release
+                gate_hit.set()
+
+        srv.service.on_submit = on_submit
+        env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
+
+        p1 = subprocess.Popen(
+            [host_cli, "--jsonl", "--pages", "1-2", str(pdf)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        assert gate_hit.wait(timeout=20), "page 2 was never submitted"
+        p2 = subprocess.Popen(
+            [host_cli, "--jsonl", "--pages", "2-3", str(pdf)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        time.sleep(0.5)
+        release.set()
+        out1, err1 = p1.communicate(timeout=45)
+        out2, err2 = p2.communicate(timeout=45)
+        assert p1.returncode == 0, err1
+        assert p2.returncode == 0, err2
+        assert len(srv.service.accepted) == 3
+        recs1 = [json.loads(line) for line in out1.splitlines()]
+        recs2 = [json.loads(line) for line in out2.splitlines()]
+        assert [r["page"] for r in recs1] == [1, 2]
+        assert [r["page"] for r in recs2] == [2, 3]
+        assert recs1[1] == recs2[0]
+
+
+def test_installed_spend_policy_provenance_and_lost_reply_recovery(
+    installed_envs, invoke, tmp_path
+):
+    host_cli = installed_envs["host_cli"]
+    restricted = tmp_path / "private-course"
+    restricted.mkdir()
+    _write_host_config(
+        tmp_path,
+        rules=f'[[rule]]\npath = "{restricted}"\nallow = ["alt"]\n',
+    )
+    img = restricted / "page.png"
+    Image.new("RGB", (20, 20), "green").save(img, format="PNG")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+
+        # 1. Restricted folder routes exclusively to 'alt' workspace (even though 'owner' is first!)
+        ok = invoke(img, binary=host_cli)
+        assert ok.returncode == 0, ok.stderr
+        assert [c.workspace for c in srv.service.accepted] == ["alt"]
+
+        # 2. Depleted credit on both workspaces -> exit 75 with zero uploads
+        img2 = tmp_path / "p2.png"
+        Image.new("RGB", (20, 20), "yellow").save(img2, format="PNG")
+        srv.set_credit("owner", Decimal("0.10"))
+        srv.set_credit("alt", Decimal("0.10"))
+        low = invoke(img2, binary=host_cli)
+        assert low.returncode == 75 and low.stdout == b""
+        assert len(srv.service.accepted) == 1
+        srv.set_credit("owner", Decimal("25.00"))
+        srv.set_credit("alt", Decimal("25.00"))
+
+        # 3. Bad worker provenance -> exit 75 and no Complete entry persisted
+        orig_handler = srv.service.handler
+        srv.service.handler = lambda call: {
+            "html": "<p>stale</p>",
+            "width": 20,
+            "height": 20,
+            "warnings": [],
+            "provenance": {
+                "app": APP,
+                "settings": "outdated-settings",
+                "revision": OCR,
+                "sha256": call.sha256,
+            },
+        }
+        mismatch = invoke(img2, binary=host_cli)
+        assert mismatch.returncode == 75 and b"redeploy" in mismatch.stderr
+        srv.service.handler = orig_handler
+
+        # 4. Accept-then-drop-reply -> exit 1 "uncertain", rerun "unresolved" (0 extra calls),
+        #    then README manual recovery (move .json out, keep .lock) -> succeeds!
+        img3 = tmp_path / "p3.png"
+        Image.new("RGB", (20, 20), "purple").save(img3, format="PNG")
+        srv.service.workspaces["owner"].accept_then_drop = True
+        before = len(srv.service.accepted)
+        lost = invoke(img3, binary=host_cli)
+        assert lost.returncode == 1 and b"uncertain" in lost.stderr
+        assert len(srv.service.accepted) == before + 1
+
+        srv.service.workspaces["owner"].accept_then_drop = False
+        blocked = invoke(img3, binary=host_cli)
+        assert blocked.returncode == 1 and b"unresolved" in blocked.stderr
+        assert len(srv.service.accepted) == before + 1
+
+        # README manual recovery step: move only the .json file out, keep .lock
+        req3 = Request(
+            protocol=1,
+            digest=hashlib.sha256(img3.read_bytes()).hexdigest(),
+            kind="image",
+            pages=(1,),
+        )
+        key3 = req3.key(1)
+        json_file = tmp_path / ".cache/transcribe" / key3[:2] / f"{key3}.json"
+        lock_file = json_file.with_suffix(".lock")
+        assert json_file.is_file() and lock_file.is_file()
+        json_file.unlink()
+        recovered = invoke(img3, binary=host_cli)
+        assert recovered.returncode == 0, recovered.stderr
+        assert len(srv.service.accepted) == before + 2
+
+
+def test_simulated_remote_ssh_host_and_banner_error(installed_envs, invoke, tmp_path):
+    """Test host = 'wsl' with a PATH ssh shim forwarding to installed transcribe-host."""
+    shim_dir = tmp_path / "shims"
+    shim_dir.mkdir()
+    ssh_shim = shim_dir / "ssh"
+    ssh_shim.write_text(f'#!/bin/sh\nexec "{installed_envs["host_bin"]}"\n')
+    ssh_shim.chmod(0o755)
+    (tmp_path / ".config/transcribe").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".config/transcribe/config.toml").write_text('host = "wsl"\n')
+
+    photo = tmp_path / "remote.png"
+    Image.new("RGB", (12, 12), "red").save(photo, format="PNG")
+    req = Request(
+        protocol=1,
+        digest=hashlib.sha256(photo.read_bytes()).hexdigest(),
+        kind="image",
+        pages=(1,),
+    )
+    key = req.key(1)
+    shard = tmp_path / ".cache/transcribe" / key[:2]
+    shard.mkdir(parents=True, exist_ok=True)
+    (shard / f"{key}.json").write_text(
+        json.dumps(
+            {
+                "key": key,
+                "result": {"html": "<p>remote hit</p>", "width": 12, "height": 12},
+            }
+        )
+    )
+    res = invoke(
+        photo,
+        binary=installed_envs["client"],
+        extra_env={"PATH": f"{shim_dir}:{os.environ['PATH']}"},
+    )
+    assert res.returncode == 0 and res.stdout == b"remote hit\n"
+
+    # Now make ssh emit a login banner -> client exits 75 with banner text!
+    ssh_shim.write_text("#!/bin/sh\necho 'MOTD banner noise'\nexit 255\n")
+    bad = invoke(
+        photo,
+        binary=installed_envs["client"],
+        extra_env={"PATH": f"{shim_dir}:{os.environ['PATH']}"},
+    )
+    assert bad.returncode == 75 and bad.stdout == b"" and b"MOTD banner" in bad.stderr
+
+
+def test_partial_and_missing_grant_and_safe_atomic_replace(invoke, book, tmp_path):
     req = Request(
         protocol=1,
         digest=hashlib.sha256(book.read_bytes()).hexdigest(),
@@ -131,14 +555,37 @@ def test_partial_and_missing_grant(invoke, book, tmp_path):
     assert b"## Page 1" in result.stdout and b"## Page 3" not in result.stdout
     assert b"unit 2" in result.stderr
 
+    # README safe replace pattern preserves existing transcript on partial failure
+    existing = tmp_path / "notes.md"
+    existing.write_text("KEEP ME\n")
+    tmp_out = tmp_path / "notes.md.tmp"
+    with tmp_out.open("wb") as f:
+        r = subprocess.run(
+            [invoke.__closure__[0].cell_contents, book],
+            stdout=f,
+            stderr=subprocess.PIPE,
+            cwd=tmp_path,
+            env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+            check=False,
+        )
+    if r.returncode == 0:
+        tmp_out.replace(existing)
+    else:
+        tmp_out.unlink()
+    assert existing.read_text() == "KEEP ME\n"
 
-def test_denied_even_on_hit(invoke, book, tmp_path):
+
+def test_denied_even_on_hit_and_empty_xdg_config_home(invoke, book, tmp_path):
     folder = tmp_path / ".config" / "transcribe"
     folder.mkdir(parents=True)
     (folder / "config.toml").write_text('[[rule]]\npath = "~"\nallow = []\n')
     result = invoke(book)
     assert result.returncode == 77 and result.stdout == b""
     assert b"policy" in result.stderr
+
+    # Empty XDG_CONFIG_HOME="" must STILL enforce ~/.config/transcribe/config.toml!
+    empty_xdg = invoke(book, extra_env={"XDG_CONFIG_HOME": ""})
+    assert empty_xdg.returncode == 77 and empty_xdg.stdout == b""
 
 
 @pytest.mark.parametrize("args", [["--lang", "es"], ["--pages", "0"], ["--pages", "4"]])
@@ -148,12 +595,12 @@ def test_bad_options(invoke, book, args):
 
 
 def test_broken_pipe(executable, book, tmp_path, invoke):
-    read, write = os.pipe()
-    os.close(read)
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
     try:
         result = subprocess.run(
             [executable, book],
-            stdout=write,
+            stdout=write_fd,
             stderr=subprocess.PIPE,
             cwd=tmp_path,
             env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
@@ -161,7 +608,7 @@ def test_broken_pipe(executable, book, tmp_path, invoke):
             check=False,
         )
     finally:
-        os.close(write)
+        os.close(write_fd)
     assert result.returncode != 0 and b"Traceback" not in result.stderr
     assert invoke(book).returncode == 0
 

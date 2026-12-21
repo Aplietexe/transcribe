@@ -47,9 +47,14 @@ class Router:
         self,
         workspaces: list[Workspace],
         connect: Callable[[Workspace], Awaitable[Account]],
+        *,
+        today: Callable[[], date] | None = None,
+        clock: Callable[[], float] | None = None,
     ):
         self.workspaces = workspaces
         self.connect = connect
+        self._today = today or (lambda: datetime.now(UTC).date())
+        self._clock = clock or (lambda: asyncio.get_running_loop().time())
         self.lock = asyncio.Lock()
         self.accounts: dict[str, Account] = {}
         self.pinned: str | None = None
@@ -65,8 +70,8 @@ class Router:
         self, request: Request, recover: str | None = None
     ) -> tuple[str, Account]:
         async with self.lock:
-            today = datetime.now(UTC).date()
-            low = False
+            today = self._today()
+            low_reason: str | None = None
             for w in self.workspaces:
                 if request.scope is not None and w.name not in request.scope:
                     continue
@@ -80,10 +85,10 @@ class Router:
                     continue
                 try:
                     account = await self.account(w)
-                    now = asyncio.get_running_loop().time()
+                    now = self._clock()
                     if not self.left or now - self.checked >= 60:
                         if await account.remaining() < required(request):
-                            low = True
+                            low_reason = f"insufficient credit in {w.name}"
                             continue
                         self.pinned = w.name
                         self.left = 4 if request.kind == "pdf" else 1
@@ -92,10 +97,17 @@ class Router:
                     return w.name, account
                 except Failure as error:
                     if error.code == 75:
-                        low = True
+                        low_reason = str(error)
                     continue
-            if low:
-                raise Failure("insufficient credit or unavailable capacity", 75)
+            if recover:
+                raise Failure(
+                    f"workspace {recover} is not authorized or enrolled to recover pending call",
+                    77,
+                )
+            if low_reason:
+                raise Failure(
+                    f"insufficient credit or unavailable capacity: {low_reason}", 75
+                )
             raise Failure(
                 "no authorized workspace with verified spending protection", 77
             )

@@ -3,7 +3,7 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  offline:
+  offline-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -12,11 +12,49 @@ jobs:
           enable-cache: true
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg jq ripgrep
       - run: uv sync --locked --extra host
-      - run: uv lock --check --project workers/ocr && uv lock --check --project workers/speech
+      - run: uv lock --check && uv lock --check --project workers/ocr && uv lock --check --project workers/speech
       - run: .venv/bin/ruff check . && .venv/bin/ruff format --check .
       - run: .venv/bin/ty check
       - run: uv build --wheel
-      - name: Exercise the installed package and host without network access
+      - name: Exercise installed package, loopback Modal gRPC fake, and mutation gate offline
         run: |
-          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
-            env HOME="$HOME" PATH="$PATH" UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 .venv/bin/pytest --cov=transcribe --cov-report=term-missing
+          sudo unshare --net -- bash -euo pipefail -c '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups \
+              env HOME="$HOME" PATH="$PATH" UV_CACHE_DIR="$3" UV_OFFLINE=1 \
+              bash -euo pipefail -c "
+                .venv/bin/python - <<\"PY\"
+          import socket, sys
+          s = socket.socket()
+          s.settimeout(1.0)
+          rc = s.connect_ex((\"1.1.1.1\", 443))
+          s.close()
+          assert rc != 0, \"expected outbound network to be blocked in unshare --net\"
+          PY
+                .venv/bin/pytest --cov=transcribe --cov-report=term-missing
+                .venv/bin/python scripts/check_mutants.py
+              "
+          ' _ "$(id -u)" "$(id -g)" "$(uv cache dir)"
+
+  offline-client-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install ffmpeg on macOS
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install client-only dependencies and verify modal is absent
+        run: |
+          uv sync --locked
+          uv build --wheel
+      - name: Run client-only unit, eval, and media tests
+        run: |
+          uv run --no-sync python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('modal') is None else 1)"
+          uv run --no-sync pytest tests/unit tests/eval tests/integration/test_media.py -q

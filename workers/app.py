@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
 
 import modal
 
@@ -31,6 +31,11 @@ ASR_MODEL = "Systran/faster-whisper-large-v3"
 ASR_REVISION = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
 OCR_ID = f"{OCR_MODEL}@{OCR_REVISION}"
 ASR_ID = f"{ASR_MODEL}@{ASR_REVISION}"
+OCR_SETTINGS = "pdfium-300dpi/rgb/chandra0.2.0/layout/vllm0.25.1/bf16/12384"
+SPEECH_SETTINGS = (
+    "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
+)
+SPEECH_BATCH = 16
 
 
 class Aligner(NamedTuple):
@@ -130,14 +135,28 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
         try:
             data, _ = checked(unit, ("auto",))
             image = decode_png(data)
-        except Rejected as error:
+            prepared = prepare(image)
+        except (Rejected, ValueError) as error:
             replies.append({"error": str(error)})
             notes[i]["error"] = str(error)
             continue
         size = {"width": image.width, "height": image.height}
-        replies.append({"html": "", **size, "warnings": []})
+        replies.append(
+            {
+                "html": "",
+                **size,
+                "warnings": [],
+                "provenance": {
+                    "app": APP,
+                    "settings": OCR_SETTINGS,
+                    "revision": OCR_ID,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "input_id": str(context.get("first_input") or ""),
+                },
+            }
+        )
         notes[i] |= size
-        pages[i] = prepare(image)
+        pages[i] = prepared
     order = list(pages)
     done = (
         dict(zip(order, generate([pages[i] for i in order], 0), strict=True))
@@ -197,6 +216,13 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
                 raise Rejected(f"unsupported language: {language}")
         segments = transcribe(pcm, language) if pcm and language else []
         reply = speech_reply(language, segments)
+        reply["provenance"] = {
+            "app": APP,
+            "settings": SPEECH_SETTINGS,
+            "revision": ASR_ID,
+            "sha256": hashlib.sha256(pcm).hexdigest(),
+            "input_id": str(context.get("input") or ""),
+        }
         note |= {
             "lang": lang,
             "language": reply["language"],
@@ -213,20 +239,25 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
 
 def speech_reply(language: str | None, segments: list[dict]) -> dict:
     """Shape aligned WhisperX segments as a Speech dict of builtin types only."""
-    result, untimed = [], 0
+    result, untimed, dropped = [], 0, 0
     for segment in segments:
-        text = str(segment["text"]).strip()
+        text = str(segment.get("text", "")).strip()
         if not text:
             continue
+        if not (finite(segment.get("start")) and finite(segment.get("end"))):
+            dropped += 1
+            continue
         words = []
-        for word in segment["words"]:
+        for word in segment.get("words") or []:
             if finite(word.get("start")) and finite(word.get("end")):
                 timed = interval(word["start"], word["end"])
                 words.append(timed | {"word": str(word["word"])})
             else:
                 untimed += 1
+        words.sort(key=lambda w: (w["start"], w["end"]))
         timed = interval(segment["start"], segment["end"])
         result.append(timed | {"text": text, "words": words})
+    result.sort(key=lambda s: (s["start"], s["end"]))
     warnings = []
     if not result:
         warnings.append("no speech detected")
@@ -234,16 +265,23 @@ def speech_reply(language: str | None, segments: list[dict]) -> dict:
         warnings.append(
             f"words without aligned times left out of the word list: {untimed}"
         )
+    if dropped:
+        warnings.append(f"segments without valid times omitted: {dropped}")
     return {"language": language, "segments": result, "warnings": warnings}
 
 
 def finite(value) -> bool:
-    return value is not None and math.isfinite(value)
+    return (
+        value is not None
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
 
 
 def interval(start, end) -> dict:
     # Word times are interpolated separately, so an untimed word can end before it starts.
-    start = round(float(start), 3)
+    start = max(0.0, round(float(start), 3))
     return {"start": start, "end": max(start, round(float(end), 3))}
 
 
@@ -259,14 +297,14 @@ def fetch(url: str, path: Path, sha256: str) -> None:
 
 
 def bake_ocr() -> None:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import snapshot_download  # ty: ignore[import-not-found]
 
     snapshot_download(OCR_MODEL, revision=OCR_REVISION, local_dir=OCR_DIR)
 
 
 def bake_speech() -> None:
-    import nltk
-    from huggingface_hub import snapshot_download
+    import nltk  # ty: ignore[import-not-found]
+    from huggingface_hub import snapshot_download  # ty: ignore[import-not-found]
 
     snapshot_download(ASR_MODEL, revision=ASR_REVISION, local_dir=ASR_DIR)
     for aligner in ALIGNERS.values():
@@ -281,8 +319,11 @@ def bake_speech() -> None:
         nltk.data.find(f"tokenizers/punkt_tab/{aligner.punkt}/")
 
 
-BAKE_ENV = {"HF_HUB_DISABLE_PROGRESS_BARS": "1", "HF_XET_HIGH_PERFORMANCE": "1"}
-OFFLINE = {
+BAKE_ENV: dict[str, str | None] = {
+    "HF_HUB_DISABLE_PROGRESS_BARS": "1",
+    "HF_XET_HIGH_PERFORMANCE": "1",
+}
+OFFLINE: dict[str, str] = {
     "HF_HUB_OFFLINE": "1",
     "TRANSFORMERS_OFFLINE": "1",
     "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -304,7 +345,18 @@ speech_image = (
     .run_function(bake_speech, env=BAKE_ENV)
     .env(OFFLINE)
 )
-WORKER = {
+
+
+class _WorkerConfig(TypedDict):
+    gpu: str
+    cpu: int
+    min_containers: int
+    max_containers: int
+    scaledown_window: int
+    retries: int
+
+
+WORKER: _WorkerConfig = {
     "gpu": "L4",
     "cpu": 4,
     "min_containers": 0,
@@ -320,13 +372,16 @@ class OCR:
     @modal.enter()
     def load(self):
         started = time.monotonic()
-        import torch
-        from chandra.model.util import detect_repeat_token, scale_to_fit
-        from chandra.prompts import PROMPT_MAPPING
-        from chandra.settings import settings
+        import torch  # ty: ignore[import-not-found]
+        from chandra.model.util import (  # ty: ignore[import-not-found]
+            detect_repeat_token,
+            scale_to_fit,
+        )
+        from chandra.prompts import PROMPT_MAPPING  # ty: ignore[import-not-found]
+        from chandra.settings import settings  # ty: ignore[import-not-found]
         from PIL import Image
-        from transformers import AutoProcessor
-        from vllm import LLM, SamplingParams
+        from transformers import AutoProcessor  # ty: ignore[import-not-found]
+        from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
 
         llm = LLM(
             model=str(OCR_DIR),
@@ -414,9 +469,9 @@ class Speech:
     @modal.enter()
     def load(self):
         started = time.monotonic()
-        import numpy as np
-        import torch
-        import whisperx
+        import numpy as np  # ty: ignore[import-not-found]
+        import torch  # ty: ignore[import-not-found]
+        import whisperx  # ty: ignore[import-not-found]
 
         asr = whisperx.load_model(
             str(ASR_DIR), device="cuda", compute_type="float16", local_files_only=True
@@ -450,7 +505,7 @@ class Speech:
 
         def transcribe(pcm, language):
             audio = samples(pcm)
-            result = asr.transcribe(audio, batch_size=16, language=language)
+            result = asr.transcribe(audio, batch_size=SPEECH_BATCH, language=language)
             segments = result["segments"]
             if not segments:
                 return []

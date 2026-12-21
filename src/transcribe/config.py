@@ -1,20 +1,34 @@
 import os
+import re
 import sys
 import tomllib
 import unicodedata
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
-from .model import Failure, Record, Token
+from .model import Distro, Failure, Record, Token, exact_int
+
+_WSL_DRIVE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
 
 
 def canonical(path: Path) -> Path:
-    if sys.platform in ("darwin", "win32") or path.is_relative_to("/mnt/c"):
-        return Path(unicodedata.normalize("NFC", str(path)).casefold())
-    return path
+    text = unicodedata.normalize("NFC", str(path))
+    if sys.platform in ("darwin", "win32") or _WSL_DRIVE.match(text):
+        text = text.casefold()
+    return Path(text)
+
+
+def config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "transcribe/config.toml"
+
+
+def cache_root() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "transcribe"
 
 
 class Rule(Record):
@@ -26,15 +40,15 @@ class Workspace(Record):
     profile: Token
     name: Token
     verified_on: date
-    spend_limit: Literal[0]
-    grant: Literal[30]
+    spend_limit: Annotated[Literal[0], BeforeValidator(exact_int)]
+    grant: Annotated[Literal[30], BeforeValidator(exact_int)]
 
 
 class Settings(Record):
     host: Literal["local", "wsl"] = (
         "wsl" if sys.platform in ("win32", "darwin") else "local"
     )
-    wsl_distribution: Token = "Ubuntu"
+    wsl_distribution: Distro = "Ubuntu"
     rule: list[Rule] = Field(default_factory=list)
     workspace: list[Workspace] = Field(default_factory=list)
 
@@ -65,10 +79,7 @@ class Settings(Record):
 
 
 def settings() -> Settings:
-    path = (
-        Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-        / "transcribe/config.toml"
-    )
+    path = config_path()
     try:
         with path.open("rb") as f:
             config = Settings.model_validate(tomllib.load(f))

@@ -2,7 +2,7 @@ import hashlib
 import json
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 APP = "transcribe-v1"
 OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
@@ -14,7 +14,18 @@ OCR_SETTINGS = "pdfium-300dpi/rgb/chandra0.2.0/layout/vllm0.25.1/bf16/12384"
 Kind = Literal["pdf", "image", "speech"]
 Language = Literal["auto", "es", "en"]
 Token = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
+Distro = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+def exact_int(value: object) -> object:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("expected an exact integer")  # noqa: TRY004
+    return value
+
+
+ExactProtocol = Annotated[Literal[1], BeforeValidator(exact_int)]
+ExitCode = Annotated[Literal[1, 2, 75, 77], BeforeValidator(exact_int)]
 
 
 class Failure(Exception):
@@ -34,7 +45,7 @@ class Record(BaseModel):
 
 
 class Request(Record):
-    protocol: Literal[1]
+    protocol: ExactProtocol
     digest: Digest
     kind: Kind
     pages: tuple[Annotated[int, Field(gt=0)], ...] = Field(
@@ -61,6 +72,10 @@ class Request(Record):
     def revision(self) -> str:
         return ASR if self.kind == "speech" else OCR
 
+    @property
+    def settings(self) -> str:
+        return SPEECH_SETTINGS if self.kind == "speech" else OCR_SETTINGS
+
     def key(self, page: int) -> str:
         signature = [
             APP,
@@ -69,10 +84,18 @@ class Request(Record):
             page,
             self.lang,
             self.revision,
-            SPEECH_SETTINGS if self.kind == "speech" else OCR_SETTINGS,
+            self.settings,
             self.scope,
         ]
         return hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+
+
+class Provenance(Record):
+    app: Token
+    settings: str
+    revision: str
+    sha256: Digest
+    input_id: str = ""
 
 
 class Layout(Record):
@@ -115,3 +138,26 @@ class Speech(Record):
 
 
 type Result = Layout | Speech
+
+
+def validate_result(request: Request, result: Result) -> Result:
+    if isinstance(result, Speech):
+        if request.kind != "speech" or request.lang not in ("auto", result.language):
+            raise Failure("unexpected speech result or language")
+        if any(b.start < a.start for a, b in zip(result.segments, result.segments[1:])):
+            raise Failure("speech segments are out of order")
+        limit = (
+            max(request.duration + 10.0, request.duration * 1.15)
+            if request.duration > 0
+            else None
+        )
+        for segment in result.segments:
+            if any(b.start < a.start for a, b in zip(segment.words, segment.words[1:])):
+                raise Failure("speech words are out of order")
+            if limit is not None and (
+                segment.end > limit or any(word.end > limit for word in segment.words)
+            ):
+                raise Failure("speech timestamps exceed recording duration")
+    elif request.kind == "speech":
+        raise Failure("expected speech result")
+    return result

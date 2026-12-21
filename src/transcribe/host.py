@@ -2,15 +2,16 @@ import asyncio
 import os
 import signal
 import sys
-from contextlib import AsyncExitStack
-from pathlib import Path
-from typing import IO, Protocol
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, suppress
+from importlib.metadata import PackageNotFoundError, version
+from typing import IO, Literal, Protocol
 
 from .billing import Account, Router
 from .cache import Cache
-from .config import Workspace, settings
+from .config import Workspace, cache_root, config_path, settings
 from .model import Failure, Request
-from .wire import MAX_MEDIA, Done, Error, Need, receive, send
+from .wire import MAX_MEDIA, Done, Error, Hello, Need, receive, send, send_hello
 
 
 class Endpoint(Protocol):
@@ -36,6 +37,19 @@ class Channel:
             send(self.writer, done.model_dump_json().encode())
             if await asyncio.to_thread(receive, self.reader, 0) != b"":
                 raise Failure("invalid acknowledgement")
+
+
+def _package_version() -> str:
+    try:
+        return version("transcribe-filter")
+    except PackageNotFoundError:
+        return "0.0.0"
+
+
+def _error_code(code: int) -> Literal[1, 2, 75, 77]:
+    if code in (1, 2, 75, 77):
+        return code
+    return 1
 
 
 async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
@@ -68,18 +82,33 @@ async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
         await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
-async def serve(reader: IO[bytes], writer: IO[bytes]) -> None:
+async def serve(
+    reader: IO[bytes],
+    writer: IO[bytes],
+    *,
+    connect_factory: Callable[[Workspace, AsyncExitStack], Awaitable[Account]]
+    | None = None,
+) -> None:
+    root = cache_root()
+    hello = Hello(
+        version=_package_version(),
+        cache_root=str(root),
+        config_path=str(config_path()),
+    )
+    send_hello(writer, hello)
+    channel: Channel | None = None
+    completed = False
     try:
         request = Request.model_validate_json(receive(reader, 1024**2))
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
-        root = (
-            Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-            / "transcribe"
-        )
-        async with AsyncExitStack() as lifetime:
+        lifetime = AsyncExitStack()
+        await lifetime.__aenter__()
+        try:
 
             async def connect(route: Workspace) -> Account:
+                if connect_factory is not None:
+                    return await connect_factory(route, lifetime)
                 from .provider import ModalAccount
 
                 return await ModalAccount.connect(route, lifetime)
@@ -87,12 +116,29 @@ async def serve(reader: IO[bytes], writer: IO[bytes]) -> None:
             router = Router(settings().workspace, connect)
             channel = Channel(reader, writer)
             await run(request, Cache(root, router, channel.lock), channel)
+            completed = True
+        finally:
+            try:
+                await lifetime.aclose()
+            except Exception as exc:
+                if completed:
+                    print(
+                        f"transcribe: helper teardown warning ({type(exc).__name__})",
+                        file=sys.stderr,
+                    )
+                else:
+                    raise
         return
     except Failure as e:
-        error = Error.model_validate({"message": str(e), "code": e.code})
-    except (ValueError, OSError, ImportError) as e:
+        error = Error(message=str(e), code=_error_code(e.code))
+    except Exception as e:  # noqa: BLE001
         error = Error(message=f"helper failure ({type(e).__name__})", code=1)
-    send(writer, error.model_dump_json().encode())
+    with suppress(BrokenPipeError, OSError):
+        if channel is not None:
+            async with channel.lock:
+                send(writer, error.model_dump_json().encode())
+        else:
+            send(writer, error.model_dump_json().encode())
 
 
 async def session() -> None:

@@ -1,23 +1,39 @@
 import asyncio
 import fcntl
+import hashlib
 import os
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
 from .billing import Account, NotSubmitted, Router, TerminalFailure
-from .model import Digest, Failure, Layout, Record, Request, Result, Speech, Token
+from .model import (
+    APP,
+    Digest,
+    ExitCode,
+    Failure,
+    Layout,
+    Provenance,
+    Record,
+    Request,
+    Result,
+    Speech,
+    Token,
+    validate_result,
+)
 
 
 class Pending(Record):
     key: Digest
     workspace: Token
     call: Token | None = None
+    payload: Digest | None = None
 
 
 class Complete(Record):
@@ -29,7 +45,7 @@ class Failed(Record):
     key: Digest
     attempt: Token
     message: str
-    code: int
+    code: ExitCode
 
 
 type Entry = Pending | Complete | Failed
@@ -65,8 +81,22 @@ def publish(path: Path, entry: Entry) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _safe_code(code: int) -> Literal[1, 2, 75, 77]:
+    if code in (1, 2, 75, 77):
+        return code
+    return 1
+
+
 def record_failure(path: Path, key: str, exc: Failure) -> None:
-    publish(path, Failed(key=key, attempt=uuid4().hex, message=str(exc), code=exc.code))
+    publish(
+        path,
+        Failed(
+            key=key,
+            attempt=uuid4().hex,
+            message=str(exc),
+            code=_safe_code(exc.code),
+        ),
+    )
 
 
 @asynccontextmanager
@@ -108,20 +138,53 @@ async def submit(
         raise Failure(
             f"submission uncertain for {pending.key} on {pending.workspace}, will not resubmit"
         ) from exc
-    entry = Pending(key=pending.key, workspace=pending.workspace, call=call)
-    publish(path, entry)
+    entry = Pending(
+        key=pending.key,
+        workspace=pending.workspace,
+        call=call,
+        payload=pending.payload,
+    )
+    try:
+        publish(path, entry)
+    except OSError as exc:
+        print(
+            f"transcribe: accepted call {call} on {pending.workspace} could not be saved: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise Failure(
+            f"unable to save receipt {call} for {pending.key} on {pending.workspace}"
+        ) from exc
     return entry
 
 
 def validate(request: Request, result: Result) -> Result:
-    if isinstance(result, Speech):
-        if request.kind != "speech" or request.lang not in ("auto", result.language):
-            raise Failure("unexpected speech result or language")
-        if any(b.start < a.start for a, b in zip(result.segments, result.segments[1:])):
-            raise Failure("speech segments are out of order")
-    elif request.kind == "speech":
-        raise Failure("expected speech result")
-    return result
+    return validate_result(request, result)
+
+
+def _check_provenance(
+    request: Request, entry: Pending, raw: dict[object, object]
+) -> dict[object, object]:
+    body = dict(raw)
+    meta = body.pop("provenance", None)
+    try:
+        provenance = Provenance.model_validate(meta)
+    except ValidationError as exc:
+        raise Failure(
+            f"worker response missing valid provenance for {entry.call}, redeploy workers",
+            75,
+        ) from exc
+    if (
+        provenance.app != APP
+        or provenance.settings != request.settings
+        or provenance.revision != request.revision
+        or (entry.payload is not None and provenance.sha256 != entry.payload)
+    ):
+        raise Failure(
+            f"deployed worker build or payload mismatch for {entry.call}, redeploy workers",
+            75,
+        )
+    return body
 
 
 class Cache:
@@ -160,7 +223,11 @@ class Cache:
                     await turn.aclose()
                     if self.stopped:
                         raise self.stopped
-                    pending = Pending(key=key, workspace=name)
+                    pending = Pending(
+                        key=key,
+                        workspace=name,
+                        payload=hashlib.sha256(data).hexdigest(),
+                    )
                     saving = asyncio.create_task(
                         submit(path, pending, account, request, data)
                     )
@@ -168,7 +235,11 @@ class Cache:
                     try:
                         entry = await asyncio.shield(saving)
                     except asyncio.CancelledError:
-                        await asyncio.gather(saving, return_exceptions=True)
+                        while not saving.done():
+                            try:
+                                await asyncio.gather(saving, return_exceptions=True)
+                            except asyncio.CancelledError:
+                                pass
                         raise
                 except Failure as exc:
                     if self.stopped is None:
@@ -198,11 +269,20 @@ class Cache:
                 rejected = Failure(raw["error"][:300])
                 record_failure(path, key, rejected)
                 raise rejected
+            if not isinstance(raw, dict):
+                invalid = Failure(f"invalid worker result for {entry.call}")
+                record_failure(path, key, invalid)
+                raise invalid
+            try:
+                body = _check_provenance(request, entry, raw)
+            except Failure as mismatch:
+                record_failure(path, key, mismatch)
+                raise
             try:
                 result = (
-                    Speech.model_validate(raw)
+                    Speech.model_validate(body)
                     if request.kind == "speech"
-                    else Layout.model_validate(raw)
+                    else Layout.model_validate(body)
                 )
                 validate(request, result)
             except (ValidationError, Failure) as e:

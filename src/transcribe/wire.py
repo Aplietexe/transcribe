@@ -1,9 +1,20 @@
 import struct
 from typing import IO, Literal
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, ValidationError
 
-from .model import Failure, Record, Result
+from .model import ExactProtocol, ExitCode, Failure, Record, Result
+
+MAGIC = b"TR01"
+MAX_MEDIA = 1024**3
+
+
+class Hello(Record):
+    kind: Literal["hello"] = "hello"
+    protocol: ExactProtocol = 1
+    version: str
+    cache_root: str
+    config_path: str
 
 
 class Need(Record):
@@ -18,11 +29,56 @@ class Done(Record):
 
 class Error(Record):
     message: str
-    code: Literal[1, 2, 75, 77]
+    code: ExitCode
 
 
 message = TypeAdapter(Need | Done | Error)
-MAX_MEDIA = 1024**3
+
+
+def read_exact(stream: IO[bytes], size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def decode_banner(data: bytes) -> str:
+    if len(data) >= 4 and data[1::2].count(0) >= len(data) // 4:
+        text = data.decode("utf-16-le", errors="replace")
+    else:
+        text = data.decode("utf-8", errors="replace")
+    cleaned = " ".join(text.replace("\x00", "").split())
+    return cleaned[:200]
+
+
+def send_hello(stream: IO[bytes], hello: Hello) -> None:
+    stream.write(MAGIC)
+    send(stream, hello.model_dump_json().encode())
+
+
+def receive_hello(stream: IO[bytes]) -> Hello:
+    head = read_exact(stream, len(MAGIC))
+    if not head:
+        raise Failure("WSL helper closed before handshake", 75)
+    if head != MAGIC:
+        extra = stream.read(512) or b""
+        snippet = decode_banner(head + extra)
+        detail = f": {snippet}" if snippet else ""
+        raise Failure(
+            f"WSL helper unavailable or emitted unexpected output{detail}", 75
+        )
+    raw = receive(stream, 65536)
+    try:
+        return Hello.model_validate_json(raw)
+    except ValidationError as exc:
+        raise Failure(
+            "WSL helper protocol mismatch, update client and helper", 75
+        ) from exc
 
 
 def send(stream: IO[bytes], data: bytes) -> None:
@@ -32,13 +88,13 @@ def send(stream: IO[bytes], data: bytes) -> None:
 
 
 def receive(stream: IO[bytes], limit: int = 64 * 1024**2) -> bytes:
-    head = stream.read(4)
+    head = read_exact(stream, 4)
     if len(head) != 4:
         raise Failure("helper connection closed", 75)
     (size,) = struct.unpack(">I", head)
     if size > limit:
         raise Failure("frame exceeds size limit")
-    data = stream.read(size)
+    data = read_exact(stream, size)
     if len(data) != size:
         raise Failure("interrupted transfer", 75)
     return data

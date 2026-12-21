@@ -14,7 +14,7 @@ from transcribe.config import settings
 from transcribe.model import APP, Failure
 
 
-def main():
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile")
     parser.add_argument(
@@ -22,7 +22,12 @@ def main():
         action="store_true",
         help="check identity and billing without deploying",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--app",
+        default=APP,
+        help=f"Modal application name to deploy (default: {APP})",
+    )
+    args = parser.parse_args(argv)
     for variable in tuple(os.environ):
         if variable.startswith("MODAL_"):
             del os.environ[variable]
@@ -35,7 +40,7 @@ def main():
 
     async def check():
         async with AsyncExitStack() as lifetime:
-            account = await ModalAccount.connect(route, lifetime)
+            account = await ModalAccount.connect(route, lifetime, app_name=args.app)
             return await account.remaining()
 
     credit = asyncio.run(check())
@@ -61,7 +66,7 @@ def main():
             "--env",
             "main",
             "--name",
-            APP,
+            args.app,
             "workers/app.py",
         ],
         cwd=root,

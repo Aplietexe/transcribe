@@ -3,11 +3,11 @@ import math
 import re
 import subprocess
 from pathlib import Path
-from typing import NamedTuple
+from typing import Annotated, NamedTuple
 
 import pypdfium2 as pdfium
 from PIL import Image, ImageOps, UnidentifiedImageError
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from transcribe.model import Failure, Language, Request
 
@@ -22,17 +22,26 @@ PAGES_ONLY = "--pages applies only to PDF input"
 LANG_ONLY = "--lang applies only to audio and video input"
 
 
+def _probe_float(value: object) -> object:
+    if isinstance(value, str) and value.strip().upper() in ("", "N/A"):
+        return None
+    return value
+
+
+ProbeFloat = Annotated[float | None, BeforeValidator(_probe_float)]
+
+
 class Stream(BaseModel):
     index: int
     codec_type: str = ""
-    start_time: float | None = None
-    duration: float | None = None
+    start_time: ProbeFloat = None
+    duration: ProbeFloat = None
     disposition: dict[str, int] = Field(default_factory=dict)
 
 
 class Container(BaseModel):
-    start_time: float | None = None
-    duration: float | None = None
+    start_time: ProbeFloat = None
+    duration: ProbeFloat = None
 
 
 class Probe(BaseModel):
@@ -55,6 +64,12 @@ def prepare(
 ) -> Request:
     if lang is not None and lang not in LANGUAGES:
         raise Failure(f"unsupported language {lang!r}: use auto, es or en", 2)
+    if is_image(path):
+        if pages is not None:
+            raise Failure(PAGES_ONLY, 2)
+        if lang is not None:
+            raise Failure(LANG_ONLY, 2)
+        return Request(protocol=1, digest=digest, kind="image", pages=(1,), scope=scope)
     with path.open("rb") as source:
         head = source.read(1024)
     if b"%PDF-" in head:
@@ -69,12 +84,6 @@ def prepare(
             pages=select(pages, count),
             scope=scope,
         )
-    if is_image(path):
-        if pages is not None:
-            raise Failure(PAGES_ONLY, 2)
-        if lang is not None:
-            raise Failure(LANG_ONLY, 2)
-        return Request(protocol=1, digest=digest, kind="image", pages=(1,), scope=scope)
     track = default_track(path)
     if pages is not None:
         raise Failure(PAGES_ONLY, 2)
@@ -159,11 +168,26 @@ def load_image(path: Path) -> Image.Image:
     try:
         with Image.open(path, formats=IMAGES) as image:
             scale = fit(image.width, image.height)
-            image.thumbnail((round(image.width * scale), round(image.height * scale)))
+            image.thumbnail(
+                (
+                    max(1, round(image.width * scale)),
+                    max(1, round(image.height * scale)),
+                )
+            )
             picture = ImageOps.exif_transpose(image)
-    except OSError as error:
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise Failure(f"cannot decode the image: {error}", 2) from None
-    if picture.mode.startswith("I"):
+    if picture.mode == "F":
+        lo, hi = picture.getextrema()
+        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+            if hi <= 1.0 and lo >= 0.0:
+                picture = picture.point(lambda v: v * 255.0).convert("L")
+            elif hi > lo:
+                span = hi - lo
+                picture = picture.point(lambda v: (v - lo) * 255.0 / span).convert("L")
+            else:
+                picture = picture.convert("L")
+    elif picture.mode.startswith("I"):
         picture = picture.convert("I").point(lambda v: v * (1 / 256)).convert("L")
     if picture.has_transparency_data:
         white = Image.new("RGBA", picture.size, "white")

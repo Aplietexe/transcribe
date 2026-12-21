@@ -340,3 +340,166 @@ def test_path_that_looks_like_a_url_is_read_as_a_local_file(tmp_path, monkeypatc
     assert onsets(payload(Path("http:example"), request, 1)) == [
         pytest.approx(1.0, abs=0.005)
     ]
+
+
+def test_png_with_embedded_pdf_magic_is_detected_as_image(tmp_path):
+    from PIL.PngImagePlugin import PngInfo
+
+    meta = PngInfo()
+    meta.add_text("Comment", "%PDF-1.7 embedded in metadata")
+    path = tmp_path / "photo_with_pdf_text"
+    Image.new("RGB", (16, 16), RED).save(path, format="PNG", pnginfo=meta)
+    assert b"%PDF-" in path.read_bytes()[:1024]
+    req = prepare(path, DIGEST, None, None, None)
+    assert req.kind == "image"
+    assert near(decoded(payload(path, req, 1)), (8, 8), RED)
+
+
+def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path):
+    # CMYK JPEG
+    cmyk = tmp_path / "cmyk.jpg"
+    Image.new("CMYK", (20, 20), (0, 255, 255, 0)).save(cmyk, format="JPEG")
+    req = prepare(cmyk, DIGEST, None, None, None)
+    assert decoded(payload(cmyk, req, 1)).size == (20, 20)
+
+    # Palette P with tRNS transparency
+    pal = tmp_path / "pal.png"
+    im_p = Image.new("P", (10, 10), 0)
+    im_p.putpalette([0, 0, 0, 255, 0, 0] + [0] * (254 * 3))
+    im_p.paste(1, (5, 0, 10, 10))
+    im_p.save(pal, format="PNG", transparency=0)
+    req_p = prepare(pal, DIGEST, None, None, None)
+    flat_p = decoded(payload(pal, req_p, 1))
+    assert flat_p.getpixel((2, 5)) == (255, 255, 255)
+    assert flat_p.getpixel((7, 5)) == (255, 0, 0)
+
+    # LA grayscale + alpha
+    la = tmp_path / "la.png"
+    im_la = Image.new("LA", (10, 10), (0, 0))
+    im_la.paste((100, 255), (5, 0, 10, 10))
+    im_la.save(la, format="PNG")
+    flat_la = decoded(payload(la, prepare(la, DIGEST, None, None, None), 1))
+    assert flat_la.getpixel((2, 5)) == (255, 255, 255)
+    assert flat_la.getpixel((7, 5)) == (100, 100, 100)
+
+    # 32-bit float grayscale TIFF in [0.0, 1.0] preserves mid-gray (not black!)
+    ftiff = tmp_path / "float.tiff"
+    Image.new("F", (10, 10), 0.5).save(ftiff, format="TIFF")
+    flat_f = decoded(payload(ftiff, prepare(ftiff, DIGEST, None, None, None), 1))
+    assert near(flat_f, (5, 5), (127, 127, 127))
+
+    # Animated WebP refused
+    anim = tmp_path / "anim.webp"
+    Image.new("RGB", (8, 8), RED).save(
+        anim,
+        format="WEBP",
+        save_all=True,
+        append_images=[Image.new("RGB", (8, 8), BLUE)],
+    )
+    with pytest.raises(Failure) as err:
+        prepare(anim, DIGEST, None, None, None)
+    assert err.value.code == 2
+
+    # Truncated PNG passes lazy header open in prepare(), fails decode cleanly with exit 2
+    good_png = tmp_path / "good.png"
+    Image.new("RGB", (64, 64), RED).save(good_png, format="PNG")
+    raw_png = good_png.read_bytes()
+    trunc = tmp_path / "trunc.png"
+    trunc.write_bytes(raw_png[: len(raw_png) // 2])
+    req_t = prepare(trunc, DIGEST, None, None, None)
+    with pytest.raises(Failure) as err:
+        payload(trunc, req_t, 1)
+    assert err.value.code == 2
+
+
+def test_select_and_fit_extreme_boundaries():
+    from transcribe.media import fit, select
+
+    with pytest.raises(Failure) as err:
+        select(None, 0)
+    assert err.value.code == 2
+    with pytest.raises(Failure) as err:
+        select(None, 100_001)
+    assert err.value.code == 2
+    with pytest.raises(Failure) as err:
+        select("1-100001", 200_000)
+    assert err.value.code == 2
+    with pytest.raises(Failure) as err:
+        select("1-60000,60001-100001", 200_000)
+    assert err.value.code == 2
+    assert len(select("1-100000", 100_000)) == 100_000
+
+    for w, h in [(0, 10), (-1, 10), (float("nan"), 10), (float("inf"), 10)]:
+        with pytest.raises(Failure) as err:
+            fit(w, h)
+        assert err.value.code == 2
+
+
+def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monkeypatch):
+    from transcribe.media import Probe
+
+    # ffprobe N/A duration/start_time must parse cleanly as None
+    parsed = Probe.model_validate_json(
+        '{"format": {"start_time": "N/A", "duration": "N/A"}, '
+        '"streams": [{"index": 0, "codec_type": "audio", "start_time": "N/A", "duration": "N/A"}]}'
+    )
+    assert parsed.format.duration is None and parsed.streams[0].start_time is None
+
+    # MP3 with embedded cover art (stream 0 video, stream 1 audio) & WebM/Opus & MP4/AAC
+    wav = tone(tmp_path / "src.wav", 1.0, 44100, 2)
+    cover = tmp_path / "cover.png"
+    Image.new("RGB", (16, 16), RED).save(cover, format="PNG")
+    mp3 = tmp_path / "album.mp3"
+    ffmpeg(
+        "-i",
+        wav,
+        "-i",
+        cover,
+        "-map",
+        "0:a",
+        "-map",
+        "1:v",
+        "-c:a",
+        "libmp3lame",
+        "-c:v",
+        "mjpeg",
+        "-disposition:v:0",
+        "attached_pic",
+        mp3,
+    )
+    req_mp3 = prepare(mp3, DIGEST, None, None, None)
+    assert req_mp3.kind == "speech"
+    assert onsets(payload(mp3, req_mp3, 1)) == [pytest.approx(1.0, abs=0.05)]
+
+    webm = tmp_path / "meet.webm"
+    ffmpeg("-i", wav, "-c:a", "libopus", "-f", "webm", webm)
+    req_webm = prepare(webm, DIGEST, None, None, None)
+    assert onsets(payload(webm, req_webm, 1)) == [pytest.approx(1.0, abs=0.02)]
+
+    # Multi-audio container with NO default disposition picks first audio track
+    no_def = tmp_path / "nodefault.mkv"
+    ffmpeg(
+        "-i",
+        tone(tmp_path / "t1.wav", 0.5),
+        "-i",
+        tone(tmp_path / "t2.wav", 1.5),
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-c:a",
+        "flac",
+        "-disposition:a:0",
+        "0",
+        "-disposition:a:1",
+        "0",
+        no_def,
+    )
+    req_nd = prepare(no_def, DIGEST, None, None, None)
+    assert onsets(payload(no_def, req_nd, 1)) == [pytest.approx(0.5, abs=0.01)]
+
+    # Missing ffprobe on isolated PATH -> exit 1 (tool not installed)
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(Failure, match="not installed") as err:
+        prepare(webm, DIGEST, None, None, None)
+    assert err.value.code == 1

@@ -1,12 +1,19 @@
-import html
 import re
 from collections.abc import Callable
 from typing import Literal
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, Doctype, NavigableString, Tag
 from markdownify import MarkdownConverter
 
-from transcribe.model import Layout, Record, Request, Result, Speech, Word
+from transcribe.model import (
+    ExactProtocol,
+    Layout,
+    Record,
+    Request,
+    Result,
+    Speech,
+    Word,
+)
 
 PICTURES = {"Image", "Figure", "Diagram", "Chemical-Block"}
 SYMBOLS = {
@@ -29,10 +36,11 @@ COMMANDS = re.compile(
         re.escape(c) + ("(?![A-Za-z])" if c[-1].isalpha() else "") for c in SYMBOLS
     )
 )
+_MATH_RAW = re.compile(r"(<math\b[^>]*>)(.*?)(</math>)", re.DOTALL | re.IGNORECASE)
 
 
 class DocumentRecord(Record):
-    schema_version: Literal[1] = 1
+    schema_version: ExactProtocol = 1
     revision: str
     page: int
     text: str
@@ -43,7 +51,7 @@ class DocumentRecord(Record):
 
 
 class SpeechRecord(Record):
-    schema_version: Literal[1] = 1
+    schema_version: ExactProtocol = 1
     revision: str
     language: Literal["en", "es"]
     start: float
@@ -65,6 +73,10 @@ class Converter(MarkdownConverter):
         return f"${tex}$"
 
     def convert_table(self, el, text, parent_tags):
+        for math_el in el.find_all("math"):
+            math_el.replace_with(
+                self.convert_math(math_el, math_el.get_text(), set()).strip()
+            )
         for tag in [el, *el.find_all(True)]:
             tag.attrs = {
                 k: v for k, v in tag.attrs.items() if k in ("colspan", "rowspan")
@@ -167,20 +179,36 @@ def stamp(seconds: float) -> str:
     return f"[{whole // 3600:02d}:{whole % 3600 // 60:02d}:{whole % 60:02d}]"
 
 
+def _protect_math(layout: str) -> str:
+    return _MATH_RAW.sub(
+        lambda m: m.group(1) + m.group(2).replace("<", "&lt;") + m.group(3),
+        layout,
+    )
+
+
 def markdown(layout: str) -> str:
-    soup = BeautifulSoup(layout, "html.parser")
+    soup = BeautifulSoup(_protect_math(layout), "html.parser")
     for link in soup.find_all("a"):
         link.unwrap()
-    blocks = []
-    for block in soup.find_all("div", recursive=False) or [soup]:
-        label = block.get("data-label", "")
+    blocks: list[str] = []
+    for child in list(soup.contents):
+        if isinstance(child, (Comment, Doctype)):
+            continue
+        if isinstance(child, NavigableString):
+            text = str(child).strip()
+            if text:
+                blocks.append(text)
+            continue
+        if not isinstance(child, Tag):
+            continue
+        label = child.get("data-label", "") if child.name == "div" else ""
         if label == "Blank-Page":
             continue
-        images = block.find_all("img")
+        images = child.find_all("img")
         alts = [" ".join(str(image.get("alt", "")).split()) for image in images]
         for image in images:
             image.decompose()
-        body = CONVERTER.convert_soup(block).strip()
+        body = CONVERTER.convert_soup(child).strip()
         if label in PICTURES:
             alt = "; ".join(a for a in alts if a)
             named = set(re.findall(r"\w+", alt.lower()))
@@ -192,7 +220,7 @@ def markdown(layout: str) -> str:
             blocks.append(quote(note + (f"\n\n{body}" if body else "")))
         elif body:
             blocks.append(body)
-    return tidy(html.unescape("\n\n".join(blocks)))
+    return tidy("\n\n".join(blocks))
 
 
 def quote(text: str) -> str:

@@ -15,7 +15,18 @@ import pytest
 from modal._utils.async_utils import synchronizer
 from PIL import Image
 
-from transcribe.model import APP, ASR, OCR, Layout, Speech
+from transcribe.model import (
+    APP,
+    ASR,
+    OCR,
+    OCR_SETTINGS,
+    SPEECH_SETTINGS,
+    Layout,
+    Provenance,
+    Request,
+    Speech,
+    validate_result,
+)
 
 APP_FILE = Path(__file__).resolve().parents[2] / "workers" / "app.py"
 GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "chandra", "transformers"}
@@ -135,11 +146,20 @@ def test_ocr_batch_replies_per_unit_in_order_with_one_engine_call(capsys):
     ]
     engine = Pages()
     replies = engine.read(units)
+    prov0 = Provenance.model_validate(replies[0].pop("provenance"))
+    assert prov0 == Provenance(
+        app=APP,
+        settings=OCR_SETTINGS,
+        revision=OCR,
+        sha256=hashlib.sha256(first).hexdigest(),
+    )
     assert Layout.model_validate(replies[0]) == Layout(
         html="<p>30x40</p>", width=30, height=40
     )
     assert set(replies[1]) == {"error"} and "PNG" in replies[1]["error"]
     assert replies[2] == {"error": "lang must be one of: auto"}
+    prov3 = Provenance.model_validate(replies[3].pop("provenance"))
+    assert prov3.sha256 == hashlib.sha256(second).hexdigest()
     assert Layout.model_validate(replies[3]).html == "<p>50x60</p>"
     assert engine.calls == [(2, 0)]
     assert all(builtin_only(reply) for reply in replies)
@@ -231,6 +251,15 @@ def test_speech_detects_language_and_returns_aligned_relative_times(capsys):
     listener = Listener("es", SPANISH)
     pcm = b"\x01\x00" * 16000
     reply = listener.hear({"data": pcm, "lang": "auto"})
+    assert builtin_only(reply)
+    prov = Provenance.model_validate(reply.pop("provenance"))
+    assert prov == Provenance(
+        app=APP,
+        settings=SPEECH_SETTINGS,
+        revision=ASR,
+        sha256=hashlib.sha256(pcm).hexdigest(),
+        input_id="in-1",
+    )
     speech = Speech.model_validate(reply)
     assert speech.language == "es"
     assert [s.text for s in speech.segments] == ["Hola mundo.", "Son las 10."]
@@ -241,7 +270,6 @@ def test_speech_detects_language_and_returns_aligned_relative_times(capsys):
     assert speech.warnings == [
         "words without aligned times left out of the word list: 1"
     ]
-    assert builtin_only(reply)
     assert listener.transcribed == [(pcm, "es")]
     [event] = logged(capsys)
     assert event["sha256"] == sha(pcm) and event["audio_seconds"] == 1.0
@@ -252,6 +280,7 @@ def test_speech_detects_language_and_returns_aligned_relative_times(capsys):
 def test_speech_with_explicit_language_skips_detection():
     listener = Listener("fr", SPANISH[:1])
     reply = listener.hear({"data": b"\x00\x00" * 8, "lang": "en"})
+    reply.pop("provenance")
     assert Speech.model_validate(reply).language == "en"
     assert listener.detected == []
 
@@ -275,10 +304,81 @@ def test_speech_refuses_an_unsupported_detected_language():
 def test_speech_without_speech_is_an_empty_result(unit, language):
     listener = Listener(None, SPANISH)
     reply = listener.hear(unit)
+    assert "provenance" in reply
+    reply.pop("provenance")
     assert Speech.model_validate(reply) == Speech(
         language=language, segments=[], warnings=["no speech detected"]
     )
     assert listener.transcribed == []
+
+
+def test_ocr_prepare_error_is_isolated_to_single_unit():
+    good = png(30, 40)
+    bad = png(10, 10)
+    engine = Pages()
+
+    def selective_prepare(image):
+        if image.size == (10, 10):
+            raise ValueError("extreme aspect ratio")
+        return image
+
+    replies = workers.read_pages(
+        [
+            {"data": good, "lang": "auto"},
+            {"data": bad, "lang": "auto"},
+            {"data": good, "lang": "auto"},
+        ],
+        selective_prepare,
+        engine.generate,
+        engine.looping,
+        {"worker": "w1", "batch": 1},
+    )
+    assert replies[0]["html"] == "<p>30x40</p>"
+    assert replies[1] == {"error": "extreme aspect ratio"}
+    assert replies[2]["html"] == "<p>30x40</p>"
+    assert engine.calls == [(2, 0)]
+
+
+def test_speech_reply_clamps_negative_sorts_and_drops_nonfinite_segments():
+    messy = [
+        {
+            "start": 2.0,
+            "end": 3.0,
+            "text": "second",
+            "words": [
+                {"word": "b", "start": 2.5, "end": 2.9},
+                {"word": "a", "start": 2.0, "end": 2.4},
+            ],
+        },
+        {
+            "start": -0.004,
+            "end": 1.0,
+            "text": "first",
+            "words": [{"word": "first", "start": -0.004, "end": 0.9}],
+        },
+        {"start": float("nan"), "end": 4.0, "text": "broken", "words": []},
+    ]
+    shaped = workers.speech_reply("es", messy)
+    speech = Speech.model_validate(shaped)
+    req = Request(
+        protocol=1, digest="a" * 64, kind="speech", pages=(1,), lang="es", duration=5.0
+    )
+    validate_result(req, speech)
+    assert [s.text for s in speech.segments] == ["first", "second"]
+    assert speech.segments[0].start == 0.0
+    assert [w.word for w in speech.segments[1].words] == ["a", "b"]
+    assert any("omitted: 1" in w for w in speech.warnings)
+
+
+def test_fetch_verifies_sha256(tmp_path):
+    source = tmp_path / "asset.bin"
+    source.write_bytes(b"pinned-weights")
+    good_sha = hashlib.sha256(b"pinned-weights").hexdigest()
+    dest = tmp_path / "out/asset.bin"
+    workers.fetch(source.as_uri(), dest, good_sha)
+    assert dest.read_bytes() == b"pinned-weights"
+    with pytest.raises(RuntimeError, match="has sha256"):
+        workers.fetch(source.as_uri(), tmp_path / "bad.bin", "0" * 64)
 
 
 @pytest.mark.parametrize(

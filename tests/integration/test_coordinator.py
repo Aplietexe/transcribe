@@ -1,14 +1,23 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from transcribe import cache as cache_mod
 from transcribe.billing import NotSubmitted, Router, TerminalFailure
-from transcribe.cache import Cache
+from transcribe.cache import Cache, Failed, Pending, read
 from transcribe.config import Workspace
-from transcribe.model import Failure, Layout, Request
+from transcribe.host import run
+from transcribe.model import (
+    APP,
+    Failure,
+    Layout,
+    Request,
+    Speech,
+)
 
 TODAY = datetime.now(UTC).date()
 PRIMARY = Workspace(
@@ -18,12 +27,22 @@ ALT = Workspace(profile="alt", name="alt", verified_on=TODAY, grant=30, spend_li
 BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="a" * 64)
 
 
+def _prov(request: Request, data: bytes, *, app: str = APP) -> dict[str, str]:
+    return {
+        "app": app,
+        "settings": request.settings,
+        "revision": request.revision,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "input_id": "in-1",
+    }
+
+
 class Peer:
     def __init__(self):
         self.lookups = []
         self.uploads = []
         self.fetched = []
-        self.calls = {}
+        self.calls: dict[str, tuple[Request, bytes]] = {}
         self.credits = Decimal(20)
         self.fault = ""
         self.checks = 0
@@ -43,20 +62,46 @@ class Peer:
         if self.fault == "reject":
             raise NotSubmitted("no capacity", 75)
         handle = "fc-" + str(len(self.uploads))
-        self.calls[handle] = data.decode()
+        self.calls[handle] = (request, data)
         if self.fault == "lost":
             raise ConnectionError
         return handle
 
     async def fetch(self, handle):
         self.fetched.append(handle)
+        req, data = self.calls[handle]
         if self.fault == "fetch":
             raise TimeoutError
         if self.fault == "terminal":
             raise TerminalFailure("worker timeout")
         if self.fault == "malformed":
-            return {"html": "cut short"}
-        return {"html": self.calls[handle], "width": 4, "height": 6}
+            return {"html": "cut short", "provenance": _prov(req, data)}
+        if self.fault == "worker_error":
+            return {"error": "X" * 400}
+        if self.fault == "bad_provenance":
+            return {
+                "html": data.decode(),
+                "width": 4,
+                "height": 6,
+                "provenance": _prov(req, data, app="wrong-app"),
+            }
+        if self.fault == "missing_provenance":
+            return {"html": data.decode(), "width": 4, "height": 6}
+        if req.kind == "speech":
+            return {
+                "language": "es" if req.lang == "es" else "en",
+                "segments": [
+                    {"start": 0.0, "end": 1.0, "text": data.decode(), "words": []}
+                ],
+                "warnings": [],
+                "provenance": _prov(req, data),
+            }
+        return {
+            "html": data.decode(),
+            "width": 4,
+            "height": 6,
+            "provenance": _prov(req, data),
+        }
 
 
 async def payload(page: int) -> bytes:
@@ -72,7 +117,16 @@ def request(root: Path, peer: Peer, page=1, book=BOOK, accounts=None):
 
 @pytest.mark.parametrize(
     "fault,code",
-    [("reject", 75), ("lost", 1), ("fetch", 1), ("malformed", 1), ("terminal", 1)],
+    [
+        ("reject", 75),
+        ("lost", 1),
+        ("fetch", 1),
+        ("malformed", 1),
+        ("terminal", 1),
+        ("worker_error", 1),
+        ("bad_provenance", 75),
+        ("missing_provenance", 75),
+    ],
 )
 def test_resume(tmp_path, fault, code):
     peer = Peer()
@@ -80,6 +134,8 @@ def test_resume(tmp_path, fault, code):
     with pytest.raises(Failure) as err:
         request(tmp_path, peer)
     assert err.value.code == code
+    if fault == "worker_error":
+        assert len(str(err.value)) == 300
     peer.fault = ""
     if fault == "lost":
         with pytest.raises(Failure, match="unresolved"):
@@ -88,9 +144,15 @@ def test_resume(tmp_path, fault, code):
         assert request(tmp_path, peer, page=2).html == "marker-2"
     else:
         assert request(tmp_path, peer).html == "marker-1"
-        assert len(peer.uploads) == (
-            2 if fault in {"reject", "terminal", "malformed"} else 1
-        )
+        retryable = {
+            "reject",
+            "terminal",
+            "malformed",
+            "worker_error",
+            "bad_provenance",
+            "missing_provenance",
+        }
+        assert len(peer.uploads) == (2 if fault in retryable else 1)
         assert request(tmp_path, peer, accounts=[]).html == "marker-1"
         if fault == "fetch":
             assert peer.fetched == ["fc-1", "fc-1"]
@@ -134,7 +196,7 @@ def test_pin_and_check_on_next_window(tmp_path):
     cache = Cache(tmp_path, Router([PRIMARY, ALT], peer.connect))
     book = BOOK.model_copy(update={"pages": (1, 2, 3, 4, 5)})
 
-    async def run():
+    async def scenario():
         for n in book.pages[:4]:
             await cache.recognize(book, n, payload)
         peer.credits = Decimal(0)
@@ -142,14 +204,194 @@ def test_pin_and_check_on_next_window(tmp_path):
             await cache.recognize(book, 5, payload)
         assert err.value.code == 75
 
-    asyncio.run(run())
+    asyncio.run(scenario())
     assert len(peer.uploads) == 4 and peer.lookups == ["owner"] and peer.checks == 2
+
+
+def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_path):
+    ten_pages = Request(
+        protocol=1, kind="pdf", pages=tuple(range(1, 11)), digest="c" * 64
+    )
+
+    async def scenario():
+        active = 0
+        peak = 0
+        four_active = asyncio.Event()
+        release_2_to_4 = asyncio.Event()
+        page1_release = asyncio.Event()
+        pages_2_to_4_done = asyncio.Event()
+        finished_2_to_4: set[int] = set()
+        emitted: list[int] = []
+
+        class GatedPeer(Peer):
+            async def fetch(self, handle):
+                nonlocal active, peak
+                _, data = self.calls[handle]
+                page = int(data.decode().split("-")[1])
+                active += 1
+                peak = max(peak, active)
+                if active == 4:
+                    four_active.set()
+                try:
+                    if page == 1:
+                        await page1_release.wait()
+                    elif page in (2, 3, 4):
+                        await release_2_to_4.wait()
+                    res = await super().fetch(handle)
+                finally:
+                    active -= 1
+                if page in (2, 3, 4):
+                    finished_2_to_4.add(page)
+                    if finished_2_to_4 == {2, 3, 4}:
+                        pages_2_to_4_done.set()
+                return res
+
+        class Collector:
+            async def media(self, page):
+                return await payload(page)
+
+            async def emit(self, done):
+                emitted.append(done.page)
+
+        peer = GatedPeer()
+        task = asyncio.create_task(
+            run(
+                ten_pages, Cache(tmp_path, Router([PRIMARY], peer.connect)), Collector()
+            )
+        )
+        await asyncio.wait_for(four_active.wait(), 5)
+        assert len(peer.uploads) == 4
+        release_2_to_4.set()
+        await asyncio.wait_for(pages_2_to_4_done.wait(), 5)
+        # Pages 2-4 are already committed on disk before page 1 emits!
+        await asyncio.sleep(0.05)
+        for p in (2, 3, 4):
+            key = ten_pages.key(p)
+            assert read(tmp_path / key[:2] / f"{key}.json", key) is not None
+        assert emitted == []
+        assert len(peer.uploads) == 4
+        page1_release.set()
+        await task
+        assert peak == 4
+        assert emitted == list(range(1, 11))
+
+    asyncio.run(scenario())
+
+    # Sibling failure on page 3 while pages 1 and 2 are running halts launching page 5
+    # after page 1 emits (even while page 2 is still completing!)
+    async def stop_scenario():
+        page3_failed = asyncio.Event()
+        page1_emitted = asyncio.Event()
+        emitted: list[int] = []
+        requested_pages: list[int] = []
+
+        class FailingPeer(Peer):
+            async def fetch(self, handle):
+                _, data = self.calls[handle]
+                page = int(data.decode().split("-")[1])
+                if page == 3:
+                    page3_failed.set()
+                    raise TerminalFailure("page 3 boom")
+                if page == 1:
+                    await page3_failed.wait()
+                if page == 2:
+                    await page1_emitted.wait()
+                    await asyncio.sleep(0.05)
+                return await super().fetch(handle)
+
+        class Collector:
+            async def media(self, page):
+                requested_pages.append(page)
+                return await payload(page)
+
+            async def emit(self, done):
+                emitted.append(done.page)
+                if done.page == 1:
+                    page1_emitted.set()
+
+        peer = FailingPeer()
+        sub = tmp_path / "stop"
+        with pytest.raises(Failure, match="unit 3"):
+            await run(
+                ten_pages, Cache(sub, Router([PRIMARY], peer.connect)), Collector()
+            )
+        assert emitted == [1, 2]
+        assert 5 not in requested_pages
+        assert b"marker-5" not in peer.uploads
+
+    asyncio.run(stop_scenario())
+
+
+def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
+    sp_req = Request(
+        protocol=1, kind="speech", pages=(1,), digest="5" * 64, lang="es", duration=5.0
+    )
+    bad_payloads = [
+        {"html": "wrong-kind", "width": 10, "height": 10},
+        {
+            "language": "en",
+            "segments": [{"start": 0.0, "end": 1.0, "text": "hi", "words": []}],
+        },
+        {
+            "language": "es",
+            "segments": [
+                {"start": 2.0, "end": 3.0, "text": "b", "words": []},
+                {"start": 1.0, "end": 2.0, "text": "a", "words": []},
+            ],
+        },
+        {
+            "language": "es",
+            "segments": [{"start": 0.0, "end": 90.0, "text": "too late", "words": []}],
+        },
+    ]
+    for idx, bad in enumerate(bad_payloads):
+        sub = tmp_path / f"sp-{idx}"
+
+        class BadSpeechPeer(Peer):
+            payload = bad
+
+            async def fetch(self, handle):
+                req, data = self.calls[handle]
+                return dict(self.payload, provenance=_prov(req, data))
+
+        peer = BadSpeechPeer()
+        with pytest.raises(Failure, match="invalid worker result"):
+            request(sub, peer, book=sp_req)
+        key = sp_req.key(1)
+        entry = read(sub / key[:2] / f"{key}.json", key)
+        assert isinstance(entry, Failed)
+
+    # Valid speech succeeds
+    ok_peer = Peer()
+    res = request(tmp_path / "sp-ok", ok_peer, book=sp_req)
+    assert isinstance(res, Speech) and res.language == "es"
+
+
+def test_publish_enospc_preserves_state_and_logs_call_id(tmp_path, monkeypatch, capsys):
+    # Failure at second publish (after Modal accepted call) logs call ID to stderr
+    peer = Peer()
+    real_publish = cache_mod.publish
+    calls = 0
+
+    def fail_on_second(path, entry):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(28, "No space left on device")
+        return real_publish(path, entry)
+
+    monkeypatch.setattr(cache_mod, "publish", fail_on_second)
+    with pytest.raises(Failure, match="unable to save receipt fc-1"):
+        request(tmp_path, peer)
+    assert "accepted call fc-1 on owner could not be saved" in capsys.readouterr().err
+    key = BOOK.key(1)
+    assert isinstance(read(tmp_path / key[:2] / f"{key}.json", key), Pending)
 
 
 def test_waiter_cancel_does_not_cancel_owner(tmp_path):
     peer = Peer()
 
-    async def run():
+    async def scenario():
         held = asyncio.Event()
         resume = asyncio.Event()
 
@@ -169,7 +411,7 @@ def test_waiter_cancel_does_not_cancel_owner(tmp_path):
         resume.set()
         assert await first == Layout(html="marker-1", width=4, height=6)
 
-    asyncio.run(run())
+    asyncio.run(scenario())
     assert peer.uploads == [b"marker-1"]
 
 
@@ -177,7 +419,7 @@ def test_no_submission_after_concurrent_limit(tmp_path):
     peer = Peer()
     cache = Cache(tmp_path, Router([PRIMARY, ALT], peer.connect))
 
-    async def run():
+    async def scenario():
         started = asyncio.Event()
         release = asyncio.Event()
 
@@ -198,13 +440,11 @@ def test_no_submission_after_concurrent_limit(tmp_path):
             await slow
         assert err.value.code == 75
 
-    asyncio.run(run())
+    asyncio.run(scenario())
     assert peer.uploads == [b"marker-1"] and peer.lookups == ["owner"]
 
 
-def test_sibling_failure_preserves_accepted_call(tmp_path):
-    from transcribe.host import run
-
+def test_sibling_failure_and_double_cancel_preserve_accepted_call(tmp_path):
     async def scenario():
         accepted = asyncio.Event()
         respond = asyncio.Event()
@@ -238,8 +478,11 @@ def test_sibling_failure_preserves_accepted_call(tmp_path):
         )
         await failed.wait()
         await asyncio.sleep(0)
+        # Trigger a second cancel (like SIGTERM arriving while shield is draining)
+        work.cancel()
+        await asyncio.sleep(0)
         respond.set()
-        with pytest.raises(Failure, match="retrieve"):
+        with pytest.raises((Failure, asyncio.CancelledError)):
             await work
         result = await Cache(tmp_path, Router([PRIMARY], peer.connect)).recognize(
             BOOK, 2, payload

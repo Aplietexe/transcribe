@@ -1,12 +1,28 @@
-"""Requires a dedicated invocation with synthetic English and Spanish fixtures."""
+"""Opt-in live Modal deployment test (gated behind TRANSCRIBE_LIVE=synthetic-l4)."""
 
+import asyncio
 import json
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
+
+from tests.eval.test_quality_replay import detect_internal_speech_omissions
+from transcribe.config import Settings, settings
+from transcribe.provider import ModalAccount
+
+
+async def _snapshot_credits(cfg: Settings) -> dict[str, Decimal]:
+    credits: dict[str, Decimal] = {}
+    async with AsyncExitStack() as stack:
+        for ws in cfg.workspace:
+            acct = await ModalAccount.connect(ws, stack)
+            credits[ws.name] = await acct.remaining()
+    return credits
 
 
 @pytest.mark.timeout(2000)
@@ -17,7 +33,12 @@ def test_deployed_workers(tmp_path):
         )
     fixtures = Path(os.environ["TRANSCRIBE_FIXTURES"]).resolve()
     binary = Path(os.environ["TRANSCRIBE_BIN"]).resolve(strict=True)
+    budget = Decimal(os.environ.get("TRANSCRIBE_LIVE_BUDGET", "2.00"))
     assert all((fixtures / name).is_file() for name in ["book.pdf", "en.wav", "es.wav"])
+
+    cfg = settings()
+    before = asyncio.run(_snapshot_credits(cfg))
+
     env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path / "cache"))
 
     def invoke(*args):
@@ -56,6 +77,20 @@ def test_deployed_workers(tmp_path):
         text = " ".join(s["text"] for s in transcript).lower()
         assert all(word in text for word in words)
         assert sum(len(s["words"]) for s in transcript) > 10
+        assert (
+            detect_internal_speech_omissions(
+                max(s["end"] for s in transcript), transcript
+            )
+            == []
+        )
+
+    # Pure cache hit must work with zero credentials
     env["XDG_CONFIG_HOME"] = str(tmp_path / "no-credentials")
     assert check("1-4", [1, 2, 3, 4]) == a + b[1:]
     assert a[1] == b[0]
+
+    # Budget guard: credit delta stays strictly inside approved allowance
+    after = asyncio.run(_snapshot_credits(cfg))
+    for name, start_credit in before.items():
+        spent = start_credit - after[name]
+        assert spent <= budget, f"workspace {name} spent ${spent} > budget ${budget}"
