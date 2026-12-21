@@ -82,7 +82,7 @@ jobs:
           sudo unshare --net -- bash -euo pipefail -c '
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --init-groups \
-              env HOME="$HOME" PATH="$PATH" UV_CACHE_DIR="$3" UV_OFFLINE=1 \
+              env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" UV_OFFLINE=1 \
               bash -euo pipefail -c "
                 .venv/bin/python - <<\"PY\"
           import socket
@@ -107,7 +107,7 @@ jobs:
           PY
                 .venv/bin/python scripts/check_mutants.py
               "
-          ' _ "$(id -u)" "$(id -g)" "$(uv cache dir)"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)"
 
   offline-client-matrix:
     name: Client-only (${{ matrix.os }})
@@ -126,6 +126,13 @@ jobs:
       - name: Install ffmpeg on macOS
         if: runner.os == 'macOS'
         run: brew install ffmpeg
+      - name: Ensure ffmpeg on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            choco install -y ffmpeg
+          fi
       - name: Install client-only dependencies and prove modal is absent
         run: |
           uv sync --locked

@@ -3,6 +3,7 @@ import json
 import math
 import struct
 import subprocess
+import sys
 import wave
 import zlib
 from array import array
@@ -310,12 +311,21 @@ def test_media_without_audio_and_unknown_inputs_are_refused(tmp_path):
         ("script", "ffconcat version 1.0\nfile clip.wav\n"),
         (
             "list.m3u8",
-            "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nclip.wav\n#EXT-X-ENDLIST\n",
+            "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nclip.ts\n#EXT-X-ENDLIST\n",
         ),
     ],
 )
 def test_ffmpeg_does_not_follow_playlists(tmp_path, name, text):
     tone(tmp_path / "clip.wav", 1.0)
+    ffmpeg(
+        "-i",
+        tmp_path / "clip.wav",
+        "-c:a",
+        "aac",
+        "-f",
+        "mpegts",
+        tmp_path / "clip.ts",
+    )
     (tmp_path / name).write_text(text)
     unguarded = subprocess.run(
         ["ffprobe", "-v", "error", "-show_streams", "-of", "json", tmp_path / name],
@@ -335,9 +345,10 @@ def test_ffmpeg_does_not_follow_playlists(tmp_path, name, text):
 
 def test_path_that_looks_like_a_url_is_read_as_a_local_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    tone(tmp_path / "http:example", 1.0)
-    request = prepare(Path("http:example"), DIGEST, None, None, None)
-    assert onsets(payload(Path("http:example"), request, 1)) == [
+    filename = "-option-like.wav" if sys.platform == "win32" else "http:example"
+    tone(tmp_path / filename, 1.0)
+    request = prepare(Path(filename), DIGEST, None, None, None)
+    assert onsets(payload(Path(filename), request, 1)) == [
         pytest.approx(1.0, abs=0.005)
     ]
 

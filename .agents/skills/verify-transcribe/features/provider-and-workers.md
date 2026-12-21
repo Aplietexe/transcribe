@@ -20,7 +20,7 @@ Preconditions:
 
 - `verify.sh --doctor` passes with `.venv` (including `modal==1.7.1`) and `unshare -Urn` (`lo` up).
 
-- **Run full provider-and-workers feature suite.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature provider-and-workers`. Runs `test_contracts.py`, `test_provider.py`, `test_workers.py`, and `test_deploy.py` inside `unshare -Urn` with `skipped == 0`.
+- **Run full provider-and-workers feature suite.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature provider-and-workers`. Runs `tests/unit/test_contracts.py`, `tests/integration/test_contracts.py`, `test_provider.py`, `test_workers.py`, and `test_deploy.py` inside `unshare -Urn` with `skipped == 0`.
 - **Verify blob upload + accept-then-drop ambiguity.** Inspect `test_provider.py` (`test_submit_inline_blob_speech_and_refusals`): >8 KiB audio uploads through `_BlobStore` with MD5 `ETag`, failed PUT yields `NotSubmitted(75)` with 0 accepted calls, and accept-then-drop raises an ambiguous error (not `NotSubmitted`) with exactly 1 deduplicated accepted call.
 - **Verify zero drift across lockfiles.** Confirm `test_contracts.py` passes across `model.py`, `workers/app.py`, `workers/ocr/uv.lock`, and `workers/speech/uv.lock`.
 
