@@ -290,7 +290,7 @@ run_feature() {
                 ;;
             provider-and-workers)
                 run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/unit/test_contracts.py tests/integration/test_contracts.py \
+                    tests/unit/test_contracts.py tests/integration/test_worker_contracts.py \
                     tests/integration/test_provider.py tests/integration/test_workers.py \
                     tests/integration/test_deploy.py
                 ;;
