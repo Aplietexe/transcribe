@@ -4,6 +4,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import modal
 import pytest
@@ -296,10 +297,9 @@ def test_process_result_remote_exception_without_traceback_classified_terminal()
         data=serialize(ValueError("bad worker state")),
         exception="ValueError: bad worker state",
     )
+    stub: Any = None
     with pytest.raises(ValueError) as caught:
-        asyncio.run(
-            _process_result(res, api_pb2.DATA_FORMAT_PICKLE, stub=None)  # type: ignore[arg-type]
-        )
+        asyncio.run(_process_result(res, api_pb2.DATA_FORMAT_PICKLE, stub=stub))
     classified = classify_fetch("fc-proc", caught.value)
     assert isinstance(classified, TerminalFailure)
 

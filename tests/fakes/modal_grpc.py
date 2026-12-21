@@ -21,8 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Self
 
-from google.protobuf.empty_pb2 import Empty  # ty: ignore[missing-module-member]
-from google.protobuf.timestamp_pb2 import Timestamp  # ty: ignore[missing-module-member]
+from google.protobuf import empty_pb2, timestamp_pb2
 from grpclib.const import Cardinality, Handler, Status
 from grpclib.exceptions import GRPCError
 from grpclib.server import Server, Stream
@@ -31,6 +30,11 @@ from modal_proto import api_pb2
 from PIL import Image
 
 from transcribe.model import APP, ASR, OCR, OCR_SETTINGS, SPEECH_SETTINGS
+
+_empty_mod: Any = empty_pb2
+_timestamp_mod: Any = timestamp_pb2
+Empty: Any = _empty_mod.Empty
+Timestamp: Any = _timestamp_mod.Timestamp
 
 
 @dataclass
@@ -802,7 +806,7 @@ class FakeModalServer:
             self._server = server
             try:
                 loop.run_until_complete(server.start(path=str(self.socket_path)))
-            except BaseException as exc:  # noqa: BLE001
+            except (OSError, RuntimeError, ValueError) as exc:
                 self._error = exc
                 self._ready.set()
                 return

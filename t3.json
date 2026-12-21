@@ -1,0 +1,16 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Setup Worktree",
+      "command": "bash scripts/setup-worktree.sh",
+      "icon": "configure",
+      "runOnWorktreeCreate": true
+    },
+    {
+      "name": "Check Fast",
+      "command": "bash .agents/skills/verify-transcribe/scripts/verify.sh --fast",
+      "icon": "test"
+    }
+  ]
+}
