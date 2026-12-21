@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup
 from transcribe.model import Layout, Segment, Speech, Word
 from transcribe.render import COMMANDS, SYMBOLS, markdown
 
-PROBES_RESULTS = Path(__file__).resolve().parents[2] / "probes" / "results"
+PROBES_RESULTS = Path(__file__).resolve().parent / "fixtures"
 
 
 def normalize_words(text: str) -> list[str]:

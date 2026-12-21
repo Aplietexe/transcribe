@@ -1,0 +1,4 @@
+interface:
+  display_name: "Transcribe"
+  short_description: "Transcribe PDFs, images, audio, and video with transcribe"
+  default_prompt: "Use $transcribe to turn PDFs, scans, images, audio, or video into searchable Markdown or JSONL."
