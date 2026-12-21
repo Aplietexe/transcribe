@@ -21,7 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Self
 
-from google.protobuf import empty_pb2, timestamp_pb2
+from google.protobuf import symbol_database
+from google.protobuf.message import Message
 from grpclib.const import Cardinality, Handler, Status
 from grpclib.exceptions import GRPCError
 from grpclib.server import Server, Stream
@@ -31,10 +32,7 @@ from PIL import Image
 
 from transcribe.model import APP, ASR, OCR, OCR_SETTINGS, SPEECH_SETTINGS
 
-_empty_mod: Any = empty_pb2
-_timestamp_mod: Any = timestamp_pb2
-Empty: Any = _empty_mod.Empty
-Timestamp: Any = _timestamp_mod.Timestamp
+Empty: type[Message] = symbol_database.Default().GetSymbol("google.protobuf.Empty")
 
 
 @dataclass
@@ -366,23 +364,20 @@ class FakeModalService:
             self.billing_reads.append(ws.name)
         if ws.billing_error is not None:
             raise GRPCError(*ws.billing_error)
-        start = req.start_timestamp if req is not None else Timestamp()
-        if start.seconds == 0:
+        resp = api_pb2.WorkspaceBillingSummaryResponse(
+            metered_cost=ws.metered_cost,
+            billed_cost=ws.billed_cost,
+            adjustments=ws.adjustments,
+        )
+        if req is not None and req.start_timestamp.seconds != 0:
+            resp.start_timestamp.CopyFrom(req.start_timestamp)
+        else:
             now = datetime.now(UTC).replace(
                 day=1, hour=0, minute=0, second=0, microsecond=0
             )
-            start.FromDatetime(now)
-        end = Timestamp()
-        end.FromDatetime(datetime.now(UTC))
-        await stream.send_message(
-            api_pb2.WorkspaceBillingSummaryResponse(
-                start_timestamp=start,
-                end_timestamp=end,
-                metered_cost=ws.metered_cost,
-                billed_cost=ws.billed_cost,
-                adjustments=ws.adjustments,
-            )
-        )
+            resp.start_timestamp.FromDatetime(now)
+        resp.end_timestamp.FromDatetime(datetime.now(UTC))
+        await stream.send_message(resp)
 
     async def ClassGet(self, stream: Stream[Any, Any]) -> None:
         req = await stream.recv_message()
@@ -806,11 +801,12 @@ class FakeModalServer:
             self._server = server
             try:
                 loop.run_until_complete(server.start(path=str(self.socket_path)))
-            except (OSError, RuntimeError, ValueError) as exc:
+            except BaseException as exc:
                 self._error = exc
+                loop.close()
+                raise
+            finally:
                 self._ready.set()
-                return
-            self._ready.set()
             try:
                 loop.run_forever()
             finally:

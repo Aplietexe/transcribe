@@ -133,6 +133,8 @@ def test_scorer_catches_deleted_paragraph_and_math_sign_corruption():
     damaged_para = "Theorem 1. Let x < y."
     assert cer(ref, ok) == 0.0
     assert cer(ref, damaged_para) > 0.40
+    assert wer(ref, ok) == 0.0
+    assert wer(ref, damaged_para) > 0.40
 
     # Broken HTML math where `<` gets swallowed as a tag loses `< y`
     layout = Layout(

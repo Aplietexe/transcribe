@@ -142,10 +142,32 @@ jobs:
           if ! command -v ffmpeg >/dev/null 2>&1; then
             choco install -y ffmpeg
           fi
-      - name: Install client-only dependencies and prove modal is absent
+      - uses: actions/download-artifact@v4
+        with:
+          name: transcribe-wheel
+          path: dist
+      - name: Install client-only dependencies, verify built wheel, and prove modal is absent
+        shell: bash
         run: |
+          set -euo pipefail
           uv sync --locked
           uv run --no-sync python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('modal') is None else 1)"
+          trap 'rm -rf .client-wheel-smoke' EXIT
+          rm -rf .client-wheel-smoke
+          mkdir -p .client-wheel-smoke
+          wheel=$(ls dist/transcribe_filter-*.whl)
+          uv export --locked --no-dev --no-emit-project --no-hashes -o .client-wheel-smoke/constraints.txt
+          uv venv --no-project --python 3.12 .client-wheel-smoke/venv
+          if [[ -f ".client-wheel-smoke/venv/Scripts/python.exe" ]]; then
+            py=".client-wheel-smoke/venv/Scripts/python.exe"
+            bin=".client-wheel-smoke/venv/Scripts/transcribe.exe"
+          else
+            py=".client-wheel-smoke/venv/bin/python"
+            bin=".client-wheel-smoke/venv/bin/transcribe"
+          fi
+          uv pip install --python "$py" -c .client-wheel-smoke/constraints.txt "$wheel"
+          "$py" -I -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('modal') is None else 1)"
+          "$bin" --version
       - name: Run client-only unit, eval, and media tests
         shell: bash
         run: |

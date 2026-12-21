@@ -68,7 +68,7 @@ For a bug fix or bespoke repro, install the built wheel into a disposable `mktem
 
 Store proof artifacts in `.audit/proof-<slug>/` (gitignored, preserved across cleanup). Every verification report must include:
 
-1. **Commit SHA & wheel digest:** `git rev-parse HEAD` plus `sha256sum dist/transcribe_filter-*.whl`.
+1. **Commit SHA, clean tree, & wheel digest:** `git rev-parse HEAD`, `tree: clean` from `verify.sh` (never attribute dirty-tree proof to a commit SHA), plus `sha256sum dist/transcribe_filter-*.whl`.
 2. **Feature IDs & exact commands run:** literal commands and exit codes.
 3. **Observed product + external outputs:** CLI stdout/stderr/exit codes alongside independent verification (accepted call counts on `FakeModalServer`, on-disk cache entries, outbound-blocked canary, JUnit `tests > 0` with `skipped == 0`, and 14/14 mutants killed on `--extended`).
 4. **Limits & unverified paths:** explicitly report any unmet host precondition (e.g., missing `unshare -Urn`, `ffmpeg`, `jq`, or `rg`) and note that live Modal GPU tests (`tests/live/`) were not run during offline verification. Never report a skipped test as verified.

@@ -23,7 +23,7 @@ Read [README.md](README.md) for installation, enrollment, project rules, and exi
 - Validate disk, configuration, wire, and worker data at entry. Reject malformed data instead of silently repairing it.
 - Always use `uv` (never `pip`) and keep all three lockfiles current (`uv.lock`, `workers/ocr/uv.lock`, `workers/speech/uv.lock`).
 - Keep `src/transcribe/` client dependencies lightweight: `modal` lives strictly in the `[host]` optional extra so `pc` and `mac` install without `modal`, PyTorch, or CUDA.
-- Never add lint or type suppressions (`# noqa`, `# type: ignore`, `# ty: ignore`, `# pyright: ignore`) in `src/`, `scripts/`, or `tests/`. Fix diagnostics at their cause. (Only GPU-container-only lazy imports inside `workers/app.py` may carry `# ty: ignore[import-not-found]`.)
+- Never add lint or type suppressions (`# noqa`, `# isort: skip*`, `# fmt: off/skip`, `# type: ignore`, `# ty: ignore`, `# pyright: ignore`, or `[tool.ruff.lint]`/`[tool.ty.rules]` ignores in `pyproject.toml`) in `src/`, `scripts/`, or `tests/`. Fix diagnostics at their cause. (Only GPU-container-only lazy imports inside `workers/app.py` may carry `# ty: ignore[import-not-found]`.)
 
 ## Parallel-agent safety
 
@@ -36,7 +36,7 @@ Read [README.md](README.md) for installation, enrollment, project rules, and exi
 - Pick the cheapest test that can catch the defect: unit tests for local rules/billing/rendering/contracts, integration tests against real FFmpeg/PDFium/locks and the loopback `modal_proto` gRPC fake (`tests/fakes/modal_grpc.py`), Hypothesis stateful histories + spawned race tests for cache/dedup/crash recovery, installed-wheel system tests (client-only + host venvs) inside `unshare -Urn`, offline quality replay (`tests/eval/`), and the 14-mutant standing gate (`scripts/check_mutants.py`).
 - Separate ephemeral proof from permanent tests. Every PR needs real proof (exact commands, built wheel SHA-256, observed outputs, and `skipped == 0` JUnit counts). Add a permanent test only when it guards a realistic regression in a real invariant.
 - Ordinary development and CI must consume **$0 Modal credits** and pass with outbound network traffic blocked (`unshare --net` / `unshare -Urn` with `lo` up).
-- Run `bash .agents/skills/verify-transcribe/scripts/verify.sh --fast` during development and `--full` / `--extended` (or affected `--feature <id>`) before opening a PR. Report what ran and what remains unverified.
+- Run `bash .agents/skills/verify-transcribe/scripts/verify.sh --fast` during development. Before opening a PR manually, run `--full` / `--extended` (or affected `--feature <id>`). Inside `transcribe-factory`, the author runs `--fast` before opening the PR because the factory immediately runs the independent verifier at `--feature` / `--full` / `--extended` on the pushed `HEAD`. Always report what ran and what remains unverified.
 
 ## Pull requests
 
@@ -52,4 +52,4 @@ Operator skill (installed globally for daily CLI use):
 Repo-local development skills live in `.agents/skills/` (symlinked under `.claude/skills/`, never installed globally):
 - `verify-transcribe`: build the wheel, doctor the environment, drive feature-map journeys against the installed wheel and loopback Modal gRPC fake, capture proof under `.audit/`, and clean up safely.
 - `cross-review`: run a read-only cross-model review loop or 3-family council audit via `delegate_task` using a model family different from the author.
-- `transcribe-ship`: risk-tiered shipping workflow (`full-stop` default, `full-send` opt-in) combining `t3-pstack` audits, independent artifact verification, hard-stop triggers, and atomic `--match-head-commit` merges.
+- `transcribe-ship`: risk-tiered shipping workflow (`full-stop` default, `full-send` opt-in) combining `t3-pstack` audits, independent artifact verification, hard-stop triggers, and atomic `--match-head-commit` CLI merges.

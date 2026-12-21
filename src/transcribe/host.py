@@ -100,6 +100,7 @@ async def serve(
 
     async def handle() -> None:
         completed = False
+        cancelled = False
         request = Request.model_validate_json(receive(reader, 1024**2))
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
@@ -117,11 +118,14 @@ async def serve(
             router = Router(settings().workspace, connect)
             await run(request, Cache(root, router, channel.lock), channel)
             completed = True
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             try:
                 await lifetime.aclose()
             except Exception as exc:
-                if completed:
+                if completed or cancelled:
                     print(
                         f"transcribe: helper teardown warning ({type(exc).__name__})",
                         file=sys.stderr,
@@ -131,11 +135,12 @@ async def serve(
 
     inner = asyncio.create_task(handle())
     try:
-        outcome = (await asyncio.gather(inner, return_exceptions=True))[0]
-    finally:
-        if not inner.done():
-            inner.cancel()
-            await asyncio.gather(inner, return_exceptions=True)
+        await asyncio.wait((inner,))
+    except asyncio.CancelledError:
+        inner.cancel()
+        await asyncio.wait((inner,))
+        raise
+    outcome = inner.exception()
     if outcome is None:
         return
     if isinstance(outcome, Failure):

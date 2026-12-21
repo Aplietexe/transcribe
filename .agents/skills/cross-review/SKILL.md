@@ -16,7 +16,7 @@ Get an independent audit from at least one model family other than the author be
    - **Codex:** `codex` / `gpt-6.3-astra` (`reasoningEffort: "xhigh"`)
    - **Claude:** `claudeAgent` / `claude-fable-5-2` (`effort: "xhigh"`)
    - **Gemini:** `antigravity` / `gemini-4-neon` (`thought_level: "xhigh"`)
-5. **Hard gate:** Never review with the same model family that wrote the code. If no other model family is available in `orchestrator_capabilities`, stop immediately and return `BLOCKED: independent review`.
+5. **Hard gate:** Every review must include at least one model family different from the author's, and an author-family review never counts as independent approval. If no non-author model family is available in `orchestrator_capabilities`, stop immediately and return `BLOCKED: independent review`.
 
 ## Modes
 
@@ -24,7 +24,7 @@ Get an independent audit from at least one model family other than the author be
 
 Use for Tier 1–2 changes, or after fixing findings from `/thermos` or `/interrogate`.
 
-- **Round budget:** Max **3 rounds** for Tier 1–2 changes; max **5 rounds** for Tier 3 high-consequence changes (`billing.py`, `cache.py`, `provider.py`, `config.py`, `model.py`, `wire.py`, `host.py`, `workers/**`, `scripts/deploy.py`, `scripts/check_mutants.py`, `scripts/check-suppressions.py`, `.github/**`, `.agents/skills/**`, `scripts/t3-workflows/**`, `AGENTS.md`).
+- **Round budget:** Max **3 rounds** for Tier 1–2 changes; max **5 rounds** for manual Tier 3 high-consequence changes (`billing.py`, `cache.py`, `provider.py`, `config.py`, `model.py`, `wire.py`, `host.py`, `workers/**`, `pyproject.toml`, `uv.lock`, `scripts/deploy.py`, `scripts/check_mutants.py`, `scripts/check-suppressions.py`, `scripts/setup-worktree.sh`, `scripts/t3-workflows/**`, `.github/**`, `.agents/skills/**`, `.claude/skills/**`, `AGENTS.md`, `CLAUDE.md`, `t3.json`). *(Automated `scripts/t3-workflows/transcribe-factory.ts` caps at `MAX_REVIEW_ROUNDS = 3` before escalating to a human.)*
 - **Fresh delegate per round:** Every round is a **new** `delegate_task` (`role: "review"`, read-only — reviewer must not edit files). Never reuse an old reviewer thread with `t3_thread_send`.
 - **Brief contents:** Include:
   1. Target commit SHA (`git rev-parse HEAD`) and base branch (`origin/main`).
@@ -46,7 +46,7 @@ Use for Tier 1–2 changes, or after fixing findings from `/thermos` or `/interr
 
 Use for architectural proposals, protocol/cache/worker redesigns, or high-consequence Tier 3 PRs.
 
-1. Launch up to 3 read-only `delegate_task` reviewers in parallel (`mode: "async"`, `role: "review"`) spanning all available model families (`Claude`, `Codex`, `Gemini`).
+1. Launch 2–3 read-only `delegate_task` reviewers in parallel (`mode: "async"`, `role: "review"`): include all available **non-author** model families (required), and optionally include the author's family only as a third perspective for architectural proposals (never counted as independent approval).
 2. Give every reviewer the exact same commit SHA, diff, intent, and `AGENTS.md` checklist. Explicitly state that reviewers may spawn read-only subagents when they deem it useful, and ask each to return:
    - Score out of 10 (`X/10`)
    - Prioritized `blocker` / `should` / `nit` findings with exact `file:line` evidence

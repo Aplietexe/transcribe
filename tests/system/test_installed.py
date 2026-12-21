@@ -333,15 +333,19 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         assert len(cache_files) == 3
         assert all(stat.S_IMODE(f.stat().st_mode) & 0o077 == 0 for f in cache_files)
 
-        # 2. Rename PDF + stdin + JSONL with ZERO credentials -> 0 new Modal calls!
+        # 2. Rename PDF + stdin + JSONL with ZERO credentials -> 0 new Modal calls, lookups, or billing reads!
         renamed = tmp_path / "renamed.pdf"
         shutil.copy2(pdf, renamed)
         (tmp_path / ".config/transcribe/config.toml").unlink()
+        lookups_before = len(srv.service.lookups)
+        billing_before = len(srv.service.billing_reads)
         replay = invoke(
             "--jsonl", "--pages", "1,3", "-", data=renamed.read_bytes(), binary=host_cli
         )
         assert replay.returncode == 0, replay.stderr
         assert len(srv.service.accepted) == 3
+        assert len(srv.service.lookups) == lookups_before
+        assert len(srv.service.billing_reads) == billing_before
         jq_pages = subprocess.check_output(["jq", "-c", ".page"], input=replay.stdout)
         assert jq_pages.splitlines() == [b"1", b"3"]
 
@@ -440,15 +444,30 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
     host_cli = installed_envs["host_cli"]
     restricted = tmp_path / "private-course"
     restricted.mkdir()
+    forbidden = tmp_path / "forbidden-course"
+    forbidden.mkdir()
     _write_host_config(
         tmp_path,
-        rules=f'[[rule]]\npath = "{restricted}"\nallow = ["alt"]\n',
+        rules=(
+            f'[[rule]]\npath = "{restricted}"\nallow = ["alt"]\n\n'
+            f'[[rule]]\npath = "{forbidden}"\nallow = []\n'
+        ),
     )
     img = restricted / "page.png"
     Image.new("RGB", (20, 20), "green").save(img, format="PNG")
+    denied_img = forbidden / "secret.png"
+    Image.new("RGB", (20, 20), "black").save(denied_img, format="PNG")
 
     with FakeModalServer(tmp_path) as srv:
         srv.write_modal_toml(tmp_path)
+
+        # 0. Forbidden folder (allow = []) -> exit 77 with zero Modal lookups, billing reads, or uploads
+        denied = invoke(denied_img, binary=host_cli)
+        assert denied.returncode == 77 and denied.stdout == b""
+        assert b"policy" in denied.stderr
+        assert len(srv.service.lookups) == 0
+        assert len(srv.service.billing_reads) == 0
+        assert len(srv.service.accepted) == 0
 
         # 1. Restricted folder routes exclusively to 'alt' workspace (even though 'owner' is first!)
         ok = invoke(img, binary=host_cli)

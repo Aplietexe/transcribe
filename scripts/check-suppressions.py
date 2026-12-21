@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail if Python source files contain disallowed lint or type suppressions."""
+"""Fail if Python sources or linter/typechecker configs contain disallowed suppressions."""
 
 from __future__ import annotations
 
@@ -7,35 +7,59 @@ import io
 import re
 import sys
 import tokenize
+import tomllib
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", ".audit"}
+STRAY_CONFIG_NAMES = {
+    "ruff.toml",
+    ".ruff.toml",
+    "ty.toml",
+    ".flake8",
+    "mypy.ini",
+    "pyrightconfig.json",
+}
+ALLOWED_RUFF_EXTEND_EXCLUDE = {"probes"}
+REQUIRED_TY_INCLUDES = {"src", "tests", "workers", "scripts"}
 
 PYTHON_SUPPRESSION = re.compile(
-    r"#\s*(?:(?:(?:ruff|flake8)\s*:\s*)?noqa|ruff\s*:\s*(?:disable|enable|isort)|(?:type|ty|pyright)\s*:\s*ignore)\b",
+    r"#\s*(?:"
+    r"(?:(?:ruff|flake8)\s*:\s*)?noqa"
+    r"|ruff\s*:\s*(?:disable|enable|isort)"
+    r"|isort\s*:\s*(?:skip|skip_file|off|on|split)"
+    r"|fmt\s*:\s*(?:off|on|skip)"
+    r"|(?:type|ty|pyright)\s*:\s*ignore"
+    r")\b",
     re.IGNORECASE,
 )
 WORKER_GPU_IMPORT_IGNORE = re.compile(r"^#\s*ty:\s*ignore\[import-not-found\]$")
+ALLOWED_WORKER_GPU_FILE = Path("workers/app.py")
 
 
-def iter_files(base: Path) -> list[Path]:
+def _in_skip_dir(path: Path) -> bool:
+    return any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts)
+
+
+def iter_files(base: Path, pattern: str = "*.py") -> list[Path]:
     if not base.exists():
         return []
     found: list[Path] = []
-    for path in sorted(base.rglob("*.py")):
-        if any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts):
+    for path in sorted(base.rglob(pattern)):
+        if _in_skip_dir(path):
             continue
         if path.is_file():
             found.append(path)
     return found
 
 
-def check_python(path: Path, *, allow_worker_gpu_import: bool = False) -> list[str]:
+def check_python(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
     hits: list[str] = []
     rel = path.relative_to(ROOT)
+    allow_worker_gpu_import = rel == ALLOWED_WORKER_GPU_FILE
     for tok in tokenize.generate_tokens(io.StringIO(text).readline):
         if tok.type != tokenize.COMMENT:
             continue
@@ -50,25 +74,117 @@ def check_python(path: Path, *, allow_worker_gpu_import: bool = False) -> list[s
     return hits
 
 
+def _check_ruff_table(rel: Path, table: dict[str, Any], prefix: str) -> list[str]:
+    hits: list[str] = []
+    for key in (
+        "ignore",
+        "extend-ignore",
+        "per-file-ignores",
+        "extend-per-file-ignores",
+    ):
+        if table.get(key):
+            hits.append(f"{rel}: [{prefix}] disallows `{key}`")
+    if table.get("exclude"):
+        hits.append(f"{rel}: [{prefix}] disallows `exclude`")
+    ext_exclude = table.get("extend-exclude")
+    if ext_exclude is not None and (
+        not isinstance(ext_exclude, list)
+        or not set(ext_exclude).issubset(ALLOWED_RUFF_EXTEND_EXCLUDE)
+    ):
+        hits.append(
+            f"{rel}: [{prefix}] `extend-exclude` may only contain {sorted(ALLOWED_RUFF_EXTEND_EXCLUDE)}"
+        )
+    return hits
+
+
+def check_pyproject(path: Path) -> list[str]:
+    rel = path.relative_to(ROOT)
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return []
+    hits: list[str] = []
+
+    ruff = tool.get("ruff")
+    if isinstance(ruff, dict):
+        hits.extend(_check_ruff_table(rel, ruff, "tool.ruff"))
+        lint = ruff.get("lint")
+        if isinstance(lint, dict):
+            hits.extend(_check_ruff_table(rel, lint, "tool.ruff.lint"))
+        fmt = ruff.get("format")
+        if isinstance(fmt, dict) and fmt.get("exclude"):
+            hits.append(f"{rel}: [tool.ruff.format] disallows `exclude`")
+
+    ty = tool.get("ty")
+    if isinstance(ty, dict):
+        rules = ty.get("rules")
+        if isinstance(rules, dict):
+            for rule, level in rules.items():
+                if str(level).lower() == "ignore":
+                    hits.append(f"{rel}: [tool.ty.rules] disallows ignoring `{rule}`")
+        overrides = ty.get("overrides")
+        if isinstance(overrides, list):
+            for idx, entry in enumerate(overrides):
+                if isinstance(entry, dict) and isinstance(entry.get("rules"), dict):
+                    for rule, level in entry["rules"].items():
+                        if str(level).lower() == "ignore":
+                            hits.append(
+                                f"{rel}: [[tool.ty.overrides]][{idx}] disallows ignoring `{rule}`"
+                            )
+        src = ty.get("src")
+        if isinstance(src, dict):
+            if src.get("exclude"):
+                hits.append(f"{rel}: [tool.ty.src] disallows `exclude`")
+            if rel == Path("pyproject.toml"):
+                include = src.get("include")
+                if not isinstance(include, list) or not REQUIRED_TY_INCLUDES.issubset(
+                    set(include)
+                ):
+                    hits.append(
+                        f"{rel}: [tool.ty.src] `include` must cover {sorted(REQUIRED_TY_INCLUDES)}"
+                    )
+
+    if rel == Path("pyproject.toml") and (
+        not isinstance(ty, dict) or not isinstance(ty.get("src"), dict)
+    ):
+        hits.append(f"{rel}: missing [tool.ty.src] coverage declaration")
+
+    return hits
+
+
+def check_stray_configs() -> list[str]:
+    hits: list[str] = []
+    for name in sorted(STRAY_CONFIG_NAMES):
+        for path in iter_files(ROOT, name):
+            hits.append(
+                f"{path.relative_to(ROOT)}: standalone linter/typechecker config is disallowed"
+            )
+    return hits
+
+
 def main() -> int:
-    strict_files = (
+    python_files = (
         iter_files(ROOT / "src")
         + iter_files(ROOT / "scripts")
         + iter_files(ROOT / "tests")
+        + iter_files(ROOT / "workers")
     )
-    worker_files = iter_files(ROOT / "workers")
+    pyproject_files = iter_files(ROOT, "pyproject.toml")
+
     violations: list[str] = []
-    for path in strict_files:
+    for path in python_files:
         violations.extend(check_python(path))
-    for path in worker_files:
-        violations.extend(check_python(path, allow_worker_gpu_import=True))
+    for path in pyproject_files:
+        violations.extend(check_pyproject(path))
+    violations.extend(check_stray_configs())
+
     if violations:
         print("Disallowed lint or type suppressions found:", file=sys.stderr)
         for item in violations:
             print(f"  {item}", file=sys.stderr)
         return 1
     print(
-        f"suppressions check passed ({len(strict_files)} strict, {len(worker_files)} worker Python files)"
+        f"suppressions check passed ({len(python_files)} Python files, {len(pyproject_files)} pyproject.toml files)"
     )
     return 0
 

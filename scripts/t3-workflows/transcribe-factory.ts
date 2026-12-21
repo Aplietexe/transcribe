@@ -1,9 +1,12 @@
 // Durable T3 Code multi-model factory for Transcribe.
 // Install a copy into ~/.t3/workflows/ from main with: bash scripts/t3-workflows/install.sh
-// Requires Settings -> Labs -> Workflows enabled in T3 Code.
-// Bump `version` whenever changing the workflow body while runs may still be active.
+// Requires ~/code/transcribe registered as a T3 project and Settings -> Labs -> Workflows enabled.
+// If changing workflow control flow while runs are active or parked on asks, keep the previous
+// workflow `version` defined alongside the new `version` until all older runs end (or wait for
+// parked runs to end before reinstalling); replacing a version in place is rejected by T3.
 // Never import from "effect" or T3; T3, Effect, Schema, Option, Duration, Schedule are globals.
 
+import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -27,6 +30,9 @@ const PROJECT =
   process.env.TRANSCRIBE_PROJECT_DIR || NodePath.join(NodeOS.homedir(), "code", "transcribe");
 const MAX_REVIEW_ROUNDS = 3;
 
+const PR_URL_PATTERN = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/.*)?$/u;
+const HTTP_URL_PATTERN = /^https?:\/\/.+$/u;
+
 const MODELS = {
   author: {
     instanceId: "claudeAgent",
@@ -45,6 +51,15 @@ const MODELS = {
   },
 };
 
+type RiskTierValue = "tier1" | "tier2" | "tier3";
+type FeatureIdValue =
+  | "billing-and-policy"
+  | "cache-and-dedup"
+  | "wire-and-clients"
+  | "media-and-rendering"
+  | "provider-and-workers"
+  | "eval-and-mutants";
+
 const RiskTier = Schema.Literals(["tier1", "tier2", "tier3"]);
 const FeatureId = Schema.Literals([
   "billing-and-policy",
@@ -54,6 +69,7 @@ const FeatureId = Schema.Literals([
   "provider-and-workers",
   "eval-and-mutants",
 ]);
+const PrUrl = Schema.String.check(Schema.isPattern(PR_URL_PATTERN));
 
 const FactoryPayload = Schema.Struct({
   title: Schema.String,
@@ -64,7 +80,7 @@ const FactoryPayload = Schema.Struct({
 });
 
 const ImplementResult = Schema.Struct({
-  prUrl: Schema.String,
+  prUrl: PrUrl,
   branch: Schema.String,
   riskTier: RiskTier,
   affectedFeatures: Schema.Array(FeatureId),
@@ -121,17 +137,149 @@ const IssueBody = Schema.Struct({
   url: Schema.String,
 });
 
-const TIER_RANK: Record<string, number> = { tier1: 1, tier2: 2, tier3: 3 };
-const maxTier = (...tiers: Array<"tier1" | "tier2" | "tier3">): "tier1" | "tier2" | "tier3" =>
-  tiers.reduce((acc, cur) => (TIER_RANK[cur] > TIER_RANK[acc] ? cur : acc), "tier1");
+const TIER_RANK: Record<RiskTierValue, number> = { tier1: 1, tier2: 2, tier3: 3 };
+const maxTier = (...tiers: ReadonlyArray<RiskTierValue>): RiskTierValue =>
+  tiers.reduce<RiskTierValue>((acc, cur) => (TIER_RANK[cur] > TIER_RANK[acc] ? cur : acc), "tier1");
+
+const TIER3_EXACT_PATHS = new Set([
+  "src/transcribe/billing.py",
+  "src/transcribe/cache.py",
+  "src/transcribe/provider.py",
+  "src/transcribe/config.py",
+  "src/transcribe/model.py",
+  "src/transcribe/wire.py",
+  "src/transcribe/host.py",
+  "pyproject.toml",
+  "uv.lock",
+  "scripts/deploy.py",
+  "scripts/check_mutants.py",
+  "scripts/check-suppressions.py",
+  "scripts/setup-worktree.sh",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "t3.json",
+]);
+
+const TIER3_PREFIXES = [
+  "workers/",
+  "scripts/t3-workflows/",
+  ".agents/skills/",
+  ".claude/skills/",
+  ".github/",
+];
+
+const RULE3_EXACT_PATHS = new Set([
+  ".github/pull_request_template.md",
+  "scripts/deploy.py",
+  "scripts/check-suppressions.py",
+  "scripts/check_mutants.py",
+  "scripts/setup-worktree.sh",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "t3.json",
+  "pyproject.toml",
+  "uv.lock",
+  "workers/ocr/pyproject.toml",
+  "workers/ocr/uv.lock",
+  "workers/speech/pyproject.toml",
+  "workers/speech/uv.lock",
+]);
+
+const RULE3_PREFIXES = [
+  ".github/workflows/",
+  "scripts/t3-workflows/",
+  ".agents/skills/",
+  ".claude/skills/",
+];
+
+const isTier3Path = (file: string): boolean =>
+  TIER3_EXACT_PATHS.has(file) || TIER3_PREFIXES.some((prefix) => file.startsWith(prefix));
+
+const isRule3HardStopPath = (file: string): boolean =>
+  RULE3_EXACT_PATHS.has(file) || RULE3_PREFIXES.some((prefix) => file.startsWith(prefix));
+
+const deriveFeaturesFromFiles = (
+  files: ReadonlyArray<string>,
+): { readonly features: Array<FeatureIdValue>; readonly needsFullFallback: boolean } => {
+  const found = new Set<FeatureIdValue>();
+  let needsFullFallback = false;
+
+  for (const file of files) {
+    let matched = false;
+    if (
+      file === "src/transcribe/billing.py" ||
+      file === "src/transcribe/config.py" ||
+      file === "tests/unit/test_billing.py" ||
+      file === "tests/unit/test_config.py"
+    ) {
+      found.add("billing-and-policy");
+      matched = true;
+    }
+    if (
+      file === "src/transcribe/cache.py" ||
+      file === "src/transcribe/model.py" ||
+      file === "tests/unit/test_model.py" ||
+      file === "tests/integration/test_coordinator.py" ||
+      file === "tests/integration/test_histories.py" ||
+      file === "tests/integration/test_races.py" ||
+      file === "tests/integration/test_schedules.py"
+    ) {
+      found.add("cache-and-dedup");
+      matched = true;
+    }
+    if (
+      file === "src/transcribe/wire.py" ||
+      file === "src/transcribe/host.py" ||
+      file === "src/transcribe/cli.py" ||
+      file === "tests/unit/test_cli.py" ||
+      file === "tests/integration/test_transport.py" ||
+      file === "tests/system/test_installed.py"
+    ) {
+      found.add("wire-and-clients");
+      matched = true;
+    }
+    if (
+      file === "src/transcribe/media.py" ||
+      file === "src/transcribe/render.py" ||
+      file === "tests/unit/test_render.py" ||
+      file === "tests/integration/test_media.py"
+    ) {
+      found.add("media-and-rendering");
+      matched = true;
+    }
+    if (
+      file === "src/transcribe/provider.py" ||
+      file.startsWith("workers/") ||
+      file === "scripts/deploy.py" ||
+      file === "tests/fakes/modal_grpc.py" ||
+      file === "tests/unit/test_contracts.py" ||
+      file === "tests/integration/test_worker_contracts.py" ||
+      file === "tests/integration/test_provider.py" ||
+      file === "tests/integration/test_workers.py" ||
+      file === "tests/integration/test_deploy.py"
+    ) {
+      found.add("provider-and-workers");
+      matched = true;
+    }
+    if (file.startsWith("tests/eval/") || file === "scripts/check_mutants.py") {
+      found.add("eval-and-mutants");
+      matched = true;
+    }
+    if (!matched && (file.startsWith("src/") || file.startsWith("scripts/"))) {
+      needsFullFallback = true;
+    }
+  }
+
+  return { features: Array.from(found), needsFullFallback };
+};
 
 const TIER3_PATHS =
-  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/t3-workflows/**, .agents/skills/**, .claude/skills/**, AGENTS.md, .github/**";
+  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/t3-workflows/**, .agents/skills/**, .claude/skills/**, AGENTS.md, CLAUDE.md, t3.json, .github/**";
 
 const HARD_STOP_RULES = [
-  "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: disable, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
+  "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: disable, # isort: skip*, # fmt: off/skip, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, or pyproject.toml ignore/per-file-ignores), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
   "2. Unrequested breaking changes to CLI flags, Markdown/JSONL schema, cache keys, TR01 wire protocol, $0 spend-cap checks, or [[rule]] scope enforcement.",
-  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/t3-workflows/, .agents/skills/, .claude/skills/, AGENTS.md, or new dependencies unless explicitly authorized in the task brief.",
+  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/t3-workflows/, .agents/skills/, .claude/skills/, AGENTS.md, CLAUDE.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
   "4. Any action touching live Modal workspaces (deployments, GPU runs, billing), ~/.config/transcribe, ~/.modal.toml, ~/.cache/transcribe, or fleet installs (~/.local/bin/transcribe).",
   "5. Production Python file crossing 1,000 lines without explicit justification, or material scope creep.",
 ].join("\n");
@@ -154,6 +302,34 @@ const readPrSnapshot = (
     })),
   );
 
+const readPrChangedFiles = (stepName: string, prUrl: string) =>
+  step.try(
+    stepName,
+    { returns: Schema.Array(Schema.String) },
+    Effect.try(() => {
+      const match = PR_URL_PATTERN.exec(prUrl.trim());
+      if (!match) {
+        throw new Error(`Unsupported GitHub PR URL: ${prUrl}`);
+      }
+      const [, owner, repo, number] = match;
+      const stdout = NodeChildProcess.execFileSync(
+        "gh",
+        [
+          "api",
+          "--paginate",
+          `repos/${owner}/${repo}/pulls/${number}/files`,
+          "--jq",
+          ".[].filename",
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
+      );
+      return stdout
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter(Boolean);
+    }),
+  );
+
 const transcribeFactory = workflow(
   "transcribe-factory",
   {
@@ -169,8 +345,8 @@ const transcribeFactory = workflow(
     const autoMerge = payload.autoMerge ?? false;
     yield* title(`Transcribe: ${payload.title}`);
     yield* tags(["transcribe", requestedTier, autoMerge ? "full-send" : "full-stop"]);
-    if (payload.issueUrl) {
-      yield* subject(payload.issueUrl);
+    if (payload.issueUrl && HTTP_URL_PATTERN.test(payload.issueUrl.trim())) {
+      yield* subject(payload.issueUrl.trim());
     }
 
     // Hold a build slot only during active implement/review/fix work, never across 3-day human asks.
@@ -202,7 +378,7 @@ const transcribeFactory = workflow(
             `1. Respect .t3/setup-running before invoking uv.`,
             `2. Keep the change minimal and idiomatic. Update skill/SKILL.md if CLI behavior changed. Run /deslop and strip redundant comments.`,
             `3. Run: bash .agents/skills/verify-transcribe/scripts/verify.sh --fast`,
-            `4. Commit on a descriptive branch (never main), push, and open a non-draft PR targeting main using .github/pull_request_template.md with exact commands and observed outputs.`,
+            `4. Idempotency check before creating a PR: run \`gh pr list --state open --json number,url,headRefName,title\` to check whether an earlier attempt already opened a PR for this task or source issue. If one exists, fetch and continue on that branch and update that PR instead of opening a duplicate. Otherwise commit on a descriptive branch (never main), push, and open a non-draft PR targeting main using .github/pull_request_template.md with exact commands and observed outputs. Return the full https://github.com/.../pull/<n> URL in prUrl.`,
             `5. Check these hard-stop rules and set hardStopTriggered=true if any apply:\n${HARD_STOP_RULES}`,
           ]
             .filter(Boolean)
@@ -210,8 +386,18 @@ const transcribeFactory = workflow(
           returns: ImplementResult,
         });
 
-        const pr = { project: PROJECT, url: impl.value.prUrl };
-        yield* subject(impl.value.prUrl);
+        const prUrl = impl.value.prUrl.trim();
+        if (!PR_URL_PATTERN.test(prUrl)) {
+          return {
+            outcome: "stop" as const,
+            reason: `implement returned invalid PR URL: ${prUrl}`,
+          };
+        }
+
+        const pr = { project: PROJECT, url: prUrl };
+        // Transition this factory run's subject from the source issue (retained by transcribe-issue-factory)
+        // to the opened PR so subsequent check/merge UI links point straight to the PR.
+        yield* subject(prUrl);
 
         const initPr = yield* readPrSnapshot("read-head-init", pr);
         if (!initPr.headSha) {
@@ -222,23 +408,60 @@ const transcribeFactory = workflow(
         }
 
         let effectiveTier = maxTier(requestedTier, impl.value.riskTier);
-        yield* tags(["transcribe", effectiveTier, autoMerge ? "full-send" : "full-stop"]);
-
-        let currentHeadSha = initPr.headSha;
         let hardStopReason = impl.value.hardStopTriggered
           ? (impl.value.hardStopReason ?? "author flagged hard-stop trigger")
           : null;
+        let currentChangedFiles: Array<string> = [];
+        let deterministicDerivedFeatures: Array<FeatureIdValue> = [];
+        let needsFullFallback = false;
+
+        const applyChangedFilesAudit = (
+          outcome:
+            | { readonly outcome: "succeeded"; readonly value: ReadonlyArray<string> }
+            | { readonly outcome: "failed"; readonly reason: string },
+        ) => {
+          if (outcome.outcome !== "succeeded") {
+            // Fail closed: if changed files cannot be read deterministically, treat as tier3 + hard-stop.
+            effectiveTier = "tier3";
+            needsFullFallback = true;
+            if (!hardStopReason) {
+              hardStopReason = `could not deterministically read PR changed files (${outcome.reason})`;
+            }
+            return;
+          }
+          currentChangedFiles = [...outcome.value];
+          const tier3Hits = currentChangedFiles.filter(isTier3Path);
+          if (tier3Hits.length > 0) {
+            effectiveTier = "tier3";
+          }
+          const rule3Hits = currentChangedFiles.filter(isRule3HardStopPath);
+          if (rule3Hits.length > 0 && !hardStopReason) {
+            hardStopReason = `Rule 3 governance/build/CI path modified: ${rule3Hits.slice(0, 5).join(", ")}${rule3Hits.length > 5 ? ` (+${rule3Hits.length - 5} more)` : ""}`;
+          }
+          const derived = deriveFeaturesFromFiles(currentChangedFiles);
+          deterministicDerivedFeatures = derived.features;
+          needsFullFallback = derived.needsFullFallback;
+        };
+
+        const initFiles = yield* readPrChangedFiles("read-files-init", prUrl);
+        applyChangedFilesAudit(initFiles);
+        yield* tags(["transcribe", effectiveTier, autoMerge ? "full-send" : "full-stop"]);
+
+        let currentHeadSha = initPr.headSha;
         let lastVerifier = null;
         let lastAuditor = null;
         let priorProofFeedback: string | null = null;
         let cleared = false;
 
         for (let round = 1; round <= MAX_REVIEW_ROUNDS; round++) {
+          const combinedFeatures = Array.from(
+            new Set<FeatureIdValue>([...deterministicDerivedFeatures, ...impl.value.affectedFeatures]),
+          );
           const verifyCmd =
             effectiveTier === "tier3"
               ? "bash .agents/skills/verify-transcribe/scripts/verify.sh --extended"
-              : effectiveTier === "tier2" && impl.value.affectedFeatures.length > 0
-                ? impl.value.affectedFeatures
+              : effectiveTier === "tier2" && !needsFullFallback && combinedFeatures.length > 0
+                ? combinedFeatures
                     .map(
                       (f) => `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature ${f}`,
                     )
@@ -258,15 +481,18 @@ const transcribeFactory = workflow(
             brief: [
               `You are the independent verifier and correctness reviewer (round ${round}/${MAX_REVIEW_ROUNDS}). You did NOT write this PR.`,
               `You may spawn read-only subagents when you deem it useful (e.g., to trace callers or inspect invariants in parallel). Never run a non-Gemini model on antigravity.`,
-              `PR: ${impl.value.prUrl}`,
+              `PR: ${prUrl}`,
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
-              `Current risk tier: ${effectiveTier} (independently assess the diff: classify as tier3 if it touches ${TIER3_PATHS}, and if you upgrade to tier3 run verify.sh --extended immediately).`,
+              `Current risk tier: ${effectiveTier} (independently assess git diff --name-only origin/main...${currentHeadSha}: classify as tier3 if it touches ${TIER3_PATHS}, and if you upgrade to tier3 run verify.sh --extended immediately).`,
+              currentChangedFiles.length > 0
+                ? `Changed files from forge (${currentChangedFiles.length}): ${currentChangedFiles.join(", ")}`
+                : "",
               priorProofFeedback ? `Prior proof audit feedback to address: ${priorProofFeedback}` : "",
               ``,
               `Steps:`,
-              `1. Fetch origin and checkout ${currentHeadSha} (detached HEAD). Verify git rev-parse HEAD == ${currentHeadSha}.`,
-              `2. Read AGENTS.md and .agents/skills/verify-transcribe/SKILL.md plus affected files in .agents/skills/verify-transcribe/features/.`,
+              `1. Fetch origin and checkout ${currentHeadSha} (detached HEAD). Verify git rev-parse HEAD == ${currentHeadSha} and git status --short is clean.`,
+              `2. Read AGENTS.md and .agents/skills/verify-transcribe/SKILL.md plus affected files in .agents/skills/verify-transcribe/features/ derived directly from the diff.`,
               `3. Audit git diff origin/main...${currentHeadSha} for correctness bugs, spend-cap or duplicate-submission breaks, provenance/validation gaps, silent skips, or CLI/wire/cache breaks.`,
               `4. Run real offline wheel verification ($0 Modal spend): ${verifyCmd} (use --extended if you assess tier3).`,
               `   For tier3, also try to break the change with concrete offline repro commands against the built wheel.`,
@@ -280,6 +506,9 @@ const transcribeFactory = workflow(
           });
 
           const expectedTierAfterVerify = maxTier(effectiveTier, verified.value.assessedTier);
+          // Runs in a fresh throwaway worktree with full-access so non-interactive read-only
+          // `git fetch` / `git diff` commands execute without approval pauses; the agent is
+          // instructed not to edit or push, and the worktree is discarded after completion.
           const audited = yield* agent(`audit-gemini-r${round}`, {
             project: PROJECT,
             model: MODELS.auditor,
@@ -291,7 +520,7 @@ const transcribeFactory = workflow(
             brief: [
               `You are the independent third-family structural, policy, and proof auditor (round ${round}/${MAX_REVIEW_ROUNDS}). Read-only audit: do NOT edit or push files.`,
               `You may spawn read-only subagents when you deem it useful (e.g., to inspect cross-module callers or invariants). Never run a non-Gemini model on antigravity.`,
-              `PR: ${impl.value.prUrl}`,
+              `PR: ${prUrl}`,
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
               `Current risk tier: ${expectedTierAfterVerify} (independently classify assessedTier; tier3 if touching ${TIER3_PATHS}).`,
@@ -303,7 +532,7 @@ const transcribeFactory = workflow(
               `Steps:`,
               `1. Fetch origin and inspect git diff origin/main...${currentHeadSha} without modifying repository files.`,
               `2. Audit the CODE against AGENTS.md: single invariant ownership, $0 spend protection, no suppressions or weakened checks/mutants, 1,000-line file discipline, skill/SKILL.md sync, and simplicity. Report CODE/POLICY findings only in blockers/shoulds and set verdict="APPROVE" if 0 code blockers and 0 code shoulds (else "CHANGES_REQUESTED").`,
-              `3. Separately audit the verifier's CAPTURED PROOF: confirm reviewedSha == ${currentHeadSha}, confirm commandsRun covered the required risk tier (including --extended and 14/14 mutants for tier3) and affected feature map journeys with zero silent skips and $0 Modal spend, and confirm external effects were observed. Set proofVerdict="VALID" if adequate or "INSUFFICIENT" with concrete instructions in proofNotes — do NOT add proof-only gaps to code blockers/shoulds or flip code verdict to CHANGES_REQUESTED.`,
+              `3. Separately audit the verifier's CAPTURED PROOF: confirm reviewedSha == ${currentHeadSha} on a clean tree, confirm commandsRun covered the required risk tier (including --extended and 14/14 mutants for tier3) and affected feature map journeys with zero silent skips and $0 Modal spend, and confirm external effects were observed. Set proofVerdict="VALID" if adequate or "INSUFFICIENT" with concrete instructions in proofNotes — do NOT add proof-only gaps to code blockers/shoulds or flip code verdict to CHANGES_REQUESTED.`,
               `4. Check all hard-stop rules:\n${HARD_STOP_RULES}`,
               `5. Return full 40-char reviewedSha and assessedTier.`,
             ].join("\n"),
@@ -403,6 +632,12 @@ const transcribeFactory = workflow(
             };
           }
           currentHeadSha = afterFix.headSha;
+          const afterFixFiles = yield* readPrChangedFiles(`read-files-fix-r${round}`, prUrl);
+          const tierBeforeFix = effectiveTier;
+          applyChangedFilesAudit(afterFixFiles);
+          if (effectiveTier !== tierBeforeFix) {
+            yield* tags(["transcribe", effectiveTier, autoMerge ? "full-send" : "full-stop"]);
+          }
           if (fix.value.hardStopTriggered && !hardStopReason) {
             hardStopReason = fix.value.hardStopReason ?? "fix round flagged hard-stop trigger";
           }
@@ -410,7 +645,7 @@ const transcribeFactory = workflow(
 
         return {
           outcome: cleared ? ("cleared" as const) : ("not-cleared" as const),
-          prUrl: impl.value.prUrl,
+          prUrl,
           headSha: currentHeadSha,
           effectiveTier,
           hardStopReason,
@@ -532,6 +767,10 @@ const transcribeFactory = workflow(
           return { outcome: "needs-rebase" as const, snapshot };
         }
 
+        // T3's pullRequests.act SDK accepts only mergeMethod (no expectedHeadSha).
+        // We check headSha immediately before and after merge inside the serialized
+        // transcribe-merge lock and escalate on any mismatch; use CLI transcribe-ship
+        // (`gh pr merge --match-head-commit`) when forge-side atomic SHA pinning is required.
         const merged = yield* step.try(
           "merge-pr",
           { returns: Schema.Void },

@@ -104,6 +104,23 @@ if [[ $REQUIRE_WHEEL -eq 1 && "$MODE" != "doctor" ]]; then
     echo "ERROR: --require-wheel is only valid with --doctor" >&2
     exit 2
 fi
+if [[ -n "$EVIDENCE_DIR" && ( "$MODE" == "fast" || "$MODE" == "doctor" ) ]]; then
+    echo "ERROR: --evidence-dir is only valid with --full, --extended, or --feature" >&2
+    exit 2
+fi
+
+print_git_state() {
+    local head dirty_count
+    head=$(git rev-parse HEAD)
+    dirty_count=$(git status --porcelain | wc -l | tr -d '[:space:]')
+    echo "head: $head ($(git rev-parse --abbrev-ref HEAD))"
+    if [[ "$dirty_count" -gt 0 ]]; then
+        echo "tree: dirty ($dirty_count uncommitted path(s); NOT clean commit proof)"
+        git status --short
+    else
+        echo "tree: clean"
+    fi
+}
 
 resolve_evidence_dir() {
     local label="$1"
@@ -122,13 +139,13 @@ wait_for_worktree_setup() {
         pid=$(tr -d '[:space:]' < "$marker" || true)
         if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
             echo "Waiting for worktree setup (PID $pid)..."
-            for _ in $(seq 1 60); do
+            for _ in $(seq 1 180); do
                 [[ -f "$marker" ]] || break
                 kill -0 "$pid" 2>/dev/null || break
                 sleep 1
             done
             if [[ -f "$marker" ]] && kill -0 "$pid" 2>/dev/null; then
-                echo "ERROR: worktree setup (PID $pid) still running after 60s; refusing to race uv" >&2
+                echo "ERROR: worktree setup (PID $pid) still running after 180s; refusing to race uv" >&2
                 return 1
             fi
         fi
@@ -156,10 +173,8 @@ assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
 PY
 }
 
-build_and_audit_wheel() {
-    rm -rf dist
-    uv build --wheel
-    .venv/bin/python - <<'PY'
+audit_wheel_record() {
+    python3 - <<'PY'
 import hashlib, zipfile
 from pathlib import Path
 wheels = list(Path("dist").glob("transcribe_filter-*.whl"))
@@ -171,6 +186,12 @@ bad = [n for n in names if n.startswith(("tests/", "probes/", ".audit/", "worker
 assert not bad, f"unexpected files in wheel: {bad}"
 print(f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel}")
 PY
+}
+
+build_and_audit_wheel() {
+    rm -rf dist
+    uv build --wheel
+    audit_wheel_record
 }
 
 run_static() {
@@ -207,7 +228,7 @@ run_doctor() {
     local status=0
     echo "=== Transcribe Verification Doctor ==="
     echo "repo: $ROOT"
-    echo "head: $(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD))"
+    print_git_state
 
     for cmd in uv python3 git ffmpeg ffprobe jq rg; do
         if command -v "$cmd" >/dev/null 2>&1; then
@@ -232,6 +253,24 @@ run_doctor() {
         status=1
     fi
 
+    for lock_target in "." "workers/ocr" "workers/speech"; do
+        if [[ "$lock_target" == "." ]]; then
+            if uv lock --check >/dev/null 2>&1; then
+                echo "ok: uv.lock current"
+            else
+                echo "DRIFT: uv.lock out of date" >&2
+                status=1
+            fi
+        else
+            if uv lock --check --project "$lock_target" >/dev/null 2>&1; then
+                echo "ok: $lock_target/uv.lock current"
+            else
+                echo "DRIFT: $lock_target/uv.lock out of date" >&2
+                status=1
+            fi
+        fi
+    done
+
     if [[ -f "$ROOT/.t3/setup-running" ]]; then
         echo "notice: .t3/setup-running present (PID $(cat "$ROOT/.t3/setup-running"))"
     elif [[ -f "$ROOT/.t3/setup-failed" ]]; then
@@ -240,7 +279,12 @@ run_doctor() {
 
     local wheels=(dist/transcribe_filter-*.whl)
     if [[ -e "${wheels[0]}" ]]; then
-        sha256sum dist/transcribe_filter-*.whl
+        if audit_wheel_record; then
+            echo "ok: wheel RECORD clean"
+        else
+            echo "BAD: wheel RECORD audit failed" >&2
+            status=1
+        fi
     else
         echo "notice: no wheel in dist/ (run uv build --wheel)"
         if [[ $REQUIRE_WHEEL -eq 1 ]]; then
@@ -258,13 +302,13 @@ run_feature() {
     local junit="$EVIDENCE_DIR/junit.xml"
     {
         echo "=== Feature verification: $feat ==="
-        echo "head: $(git rev-parse HEAD)"
+        print_git_state
         wait_for_worktree_setup
         run_static
         if [[ $NO_BUILD -eq 0 ]]; then
             build_and_audit_wheel
         else
-            sha256sum dist/transcribe_filter-*.whl
+            audit_wheel_record
         fi
         case "$feat" in
             billing-and-policy)
@@ -320,7 +364,7 @@ case "$MODE" in
     full)
         resolve_evidence_dir "full"
         {
-            echo "head: $(git rev-parse HEAD)"
+            print_git_state
             wait_for_worktree_setup
             run_static
             build_and_audit_wheel
@@ -332,7 +376,7 @@ case "$MODE" in
     extended)
         resolve_evidence_dir "extended"
         {
-            echo "head: $(git rev-parse HEAD)"
+            print_git_state
             wait_for_worktree_setup
             run_static
             build_and_audit_wheel

@@ -254,12 +254,36 @@ def test_multipage_tiff_and_oversized_images_are_refused(tmp_path):
 def lecture(tmp_path) -> Path:
     path = tmp_path / "lecture"
     ffmpeg(
-        "-f", "lavfi", "-i", "color=c=gray:s=64x64:r=5:d=5",
-        "-itsoffset", "2", "-i", tone(tmp_path / "other.wav", 0.5),
-        "-itsoffset", "2", "-i", tone(tmp_path / "main.wav", 1.0),
-        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "ffv1", "-c:a", "flac",
-        "-disposition:a:0", "0", "-disposition:a:1", "default", "-f", "matroska", path,
-    )  # fmt: skip
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=gray:s=64x64:r=5:d=5",
+        "-itsoffset",
+        "2",
+        "-i",
+        tone(tmp_path / "other.wav", 0.5),
+        "-itsoffset",
+        "2",
+        "-i",
+        tone(tmp_path / "main.wav", 1.0),
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "ffv1",
+        "-c:a",
+        "flac",
+        "-disposition:a:0",
+        "0",
+        "-disposition:a:1",
+        "default",
+        "-f",
+        "matroska",
+        path,
+    )
     return path
 
 
@@ -275,10 +299,18 @@ def test_default_audio_track_is_extracted_with_its_offset(lecture):
 def test_timestamp_gap_stays_on_the_source_timeline(tmp_path):
     gap = tmp_path / "gap"
     ffmpeg(
-        "-i", tone(tmp_path / "a.wav", 0.5), "-i", tone(tmp_path / "b.wav", 1.0),
-        "-filter_complex", "[0][1]concat=n=2:v=0:a=1,asetpts='if(gte(T,3),PTS+2/TB,PTS)'",
-        "-c:a", "flac", "-f", "matroska", gap,
-    )  # fmt: skip
+        "-i",
+        tone(tmp_path / "a.wav", 0.5),
+        "-i",
+        tone(tmp_path / "b.wav", 1.0),
+        "-filter_complex",
+        "[0][1]concat=n=2:v=0:a=1,asetpts='if(gte(T,3),PTS+2/TB,PTS)'",
+        "-c:a",
+        "flac",
+        "-f",
+        "matroska",
+        gap,
+    )
     request = prepare(gap, DIGEST, None, None, None)
     found = onsets(payload(gap, request, 1))
     assert found == [pytest.approx(0.5, abs=0.005), pytest.approx(6.0, abs=0.005)]
@@ -296,7 +328,17 @@ def test_voice_notes_decode_to_16_khz_mono(tmp_path, codec, container):
 
 def test_media_without_audio_and_unknown_inputs_are_refused(tmp_path):
     silent = tmp_path / "silent"
-    ffmpeg("-f", "lavfi", "-i", "color=s=64x64:r=5:d=1", "-c:v", "ffv1", "-f", "matroska", silent)  # fmt: skip
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=64x64:r=5:d=1",
+        "-c:v",
+        "ffv1",
+        "-f",
+        "matroska",
+        silent,
+    )
     (tmp_path / "notes").write_text("teorema de Bolzano\n")
     tone(tmp_path / "clip", 1.0)
     for name, pages in [("silent", None), ("notes", None), ("clip", "1")]:

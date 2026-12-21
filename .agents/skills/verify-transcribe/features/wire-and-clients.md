@@ -23,7 +23,7 @@ Preconditions:
 
 - **Run full wire-and-clients feature suite.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature wire-and-clients`. Runs `test_cli.py`, `test_config.py`, `test_transport.py`, and `test_installed.py` (including both client-only and `[host]` venv installs, wheel `RECORD` audit, and `ssh` shim banner/framing tests) with `skipped == 0`.
 - **Verify client-only venv lacks `modal`.** Confirm `test_installed.py` asserts `import modal` exits non-zero in the client-only venv while Markdown/JSONL/stdin pipes succeed.
-- **Verify cross-machine parity (opt-in manual check, $0).** When checking live `wsl`/`pc`/`mac` installs, run `.venv/bin/python scripts/verify_fleet.py --wheel dist/transcribe_filter-*.whl` outside `unshare -Urn` to verify version, `Hello`, cache-root, and >160 KiB output parity.
+- **Verify cross-machine parity (opt-in manual release check only, requires explicit user authorization, $0).** When explicitly authorized after a fleet rollout on live `wsl`/`pc`/`mac` installs, run `.venv/bin/python scripts/verify_fleet.py --wheel dist/transcribe_filter-*.whl` outside `unshare -Urn` to verify version, `Hello`, cache-root, and >160 KiB output parity. **Warning:** `verify_fleet.py` temporarily writes and deletes a random-nonce probe entry in live `~/.cache/transcribe`; never run it during automated PR verification (per `AGENTS.md`).
 
 ## Gotchas
 
