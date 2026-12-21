@@ -77,12 +77,21 @@ jobs:
         with:
           name: transcribe-wheel
           path: dist
+      - name: Warm uv pip cache for offline wheel installation
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          wheel=$(ls dist/transcribe_filter-*.whl)
+          uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o "$tmp/constraints.txt"
+          uv venv --no-project --python .venv/bin/python "$tmp/warm"
+          uv pip install --python "$tmp/warm/bin/python" -c "$tmp/constraints.txt" "${wheel}[host]"
       - name: Run full offline suite and 14-mutant gate inside unshare --net
         run: |
           sudo unshare --net -- bash -euo pipefail -c '
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --init-groups \
-              env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" UV_OFFLINE=1 \
+              env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" USER="$6" LOGNAME="$6" UV_OFFLINE=1 \
               bash -euo pipefail -c "
                 .venv/bin/python - <<\"PY\"
           import socket
@@ -107,7 +116,7 @@ jobs:
           PY
                 .venv/bin/python scripts/check_mutants.py
               "
-          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)"
 
   offline-client-matrix:
     name: Client-only (${{ matrix.os }})

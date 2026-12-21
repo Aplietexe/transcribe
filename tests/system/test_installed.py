@@ -49,6 +49,24 @@ def installed_envs(tmp_path_factory):
         n.startswith(("tests/", "probes/", ".audit/", "workers/")) for n in names
     ), f"unexpected files in wheel: {names}"
 
+    constraints = tmp_path_factory.mktemp("constraints") / "constraints.txt"
+    subprocess.run(
+        [
+            "uv",
+            "export",
+            "--offline",
+            "--locked",
+            "--no-dev",
+            "--extra",
+            "host",
+            "--no-emit-project",
+            "--no-hashes",
+            "-o",
+            str(constraints),
+        ],
+        check=True,
+    )
+
     # 1. Client-only venv (matches macOS/Windows installation without modal)
     client_prefix = tmp_path_factory.mktemp("client-install")
     subprocess.run(
@@ -62,6 +80,8 @@ def installed_envs(tmp_path_factory):
             "pip",
             "install",
             "--offline",
+            "-c",
+            str(constraints),
             "--python",
             str(client_py),
             str(wheel),
@@ -93,6 +113,8 @@ def installed_envs(tmp_path_factory):
             "pip",
             "install",
             "--offline",
+            "-c",
+            str(constraints),
             "--python",
             str(host_py),
             f"{wheel}[host]",
