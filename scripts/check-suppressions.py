@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import re
 import sys
@@ -14,6 +15,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", ".audit"}
 STRAY_CONFIG_NAMES = {
+    ".ignore",
     "ruff.toml",
     ".ruff.toml",
     "ty.toml",
@@ -30,6 +32,7 @@ PYTHON_SUPPRESSION = re.compile(
     r"|ruff\s*:\s*(?:disable|enable|isort)"
     r"|isort\s*:\s*(?:skip|skip_file|off|on|split)"
     r"|fmt\s*:\s*(?:off|on|skip)"
+    r"|yapf\s*:\s*(?:disable|enable)"
     r"|(?:type|ty|pyright)\s*:\s*ignore"
     r")\b",
     re.IGNORECASE,
@@ -54,6 +57,26 @@ def iter_files(base: Path, pattern: str = "*.py") -> list[Path]:
     return found
 
 
+def _check_no_type_check_ast(rel: Path, text: str) -> list[str]:
+    hits: list[str] = []
+    tree = ast.parse(text, filename=str(rel))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in (
+            "typing",
+            "typing_extensions",
+        ):
+            for alias in node.names:
+                if alias.name == "no_type_check":
+                    hits.append(
+                        f"{rel}:{node.lineno}: disallowed `no_type_check` import"
+                    )
+        elif isinstance(node, ast.Attribute) and node.attr == "no_type_check":
+            hits.append(f"{rel}:{node.lineno}: disallowed `no_type_check` attribute")
+        elif isinstance(node, ast.Name) and node.id == "no_type_check":
+            hits.append(f"{rel}:{node.lineno}: disallowed `no_type_check` reference")
+    return hits
+
+
 def check_python(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
@@ -71,6 +94,7 @@ def check_python(path: Path) -> list[str]:
             if re.match(r"^\s*(?:import|from)\s+", line):
                 continue
         hits.append(f"{rel}:{tok.start[0]}: {comment}")
+    hits.extend(_check_no_type_check_ast(rel, text))
     return hits
 
 
@@ -81,6 +105,8 @@ def _check_ruff_table(rel: Path, table: dict[str, Any], prefix: str) -> list[str
         "extend-ignore",
         "per-file-ignores",
         "extend-per-file-ignores",
+        "select",
+        "extend",
     ):
         if table.get(key):
             hits.append(f"{rel}: [{prefix}] disallows `{key}`")
@@ -122,6 +148,11 @@ def check_pyproject(path: Path) -> list[str]:
             for rule, level in rules.items():
                 if str(level).lower() == "ignore":
                     hits.append(f"{rel}: [tool.ty.rules] disallows ignoring `{rule}`")
+        analysis = ty.get("analysis")
+        if isinstance(analysis, dict) and analysis.get("allowed-unresolved-imports"):
+            hits.append(
+                f"{rel}: [tool.ty.analysis] disallows `allowed-unresolved-imports`"
+            )
         overrides = ty.get("overrides")
         if isinstance(overrides, list):
             for idx, entry in enumerate(overrides):
@@ -157,7 +188,7 @@ def check_stray_configs() -> list[str]:
     for name in sorted(STRAY_CONFIG_NAMES):
         for path in iter_files(ROOT, name):
             hits.append(
-                f"{path.relative_to(ROOT)}: standalone linter/typechecker config is disallowed"
+                f"{path.relative_to(ROOT)}: standalone linter/typechecker/ignore config is disallowed"
             )
     return hits
 

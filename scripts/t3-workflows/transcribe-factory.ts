@@ -28,15 +28,16 @@ const {
 
 const PROJECT =
   process.env.TRANSCRIBE_PROJECT_DIR || NodePath.join(NodeOS.homedir(), "code", "transcribe");
+const EXPECTED_REPO = (process.env.TRANSCRIBE_GITHUB_REPO || "Aplietexe/transcribe").toLowerCase();
 const MAX_REVIEW_ROUNDS = 3;
 
-const PR_URL_PATTERN = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:\/.*)?$/u;
+const PR_URL_PATTERN = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/u;
 const HTTP_URL_PATTERN = /^https?:\/\/.+$/u;
 
 const MODELS = {
   author: {
     instanceId: "claudeAgent",
-    model: "claude-fable-5-2",
+    model: "claude-opus-5-6",
     options: [{ id: "effort", value: "xhigh" }],
   },
   verifier: {
@@ -158,13 +159,15 @@ const TIER3_EXACT_PATHS = new Set([
   "AGENTS.md",
   "CLAUDE.md",
   "t3.json",
+  ".mcp.json",
+  ".ignore",
 ]);
 
 const TIER3_PREFIXES = [
   "workers/",
   "scripts/t3-workflows/",
   ".agents/skills/",
-  ".claude/skills/",
+  ".claude/",
   ".github/",
 ];
 
@@ -177,6 +180,8 @@ const RULE3_EXACT_PATHS = new Set([
   "AGENTS.md",
   "CLAUDE.md",
   "t3.json",
+  ".mcp.json",
+  ".ignore",
   "pyproject.toml",
   "uv.lock",
   "workers/ocr/pyproject.toml",
@@ -189,14 +194,21 @@ const RULE3_PREFIXES = [
   ".github/workflows/",
   "scripts/t3-workflows/",
   ".agents/skills/",
-  ".claude/skills/",
+  ".claude/",
 ];
 
 const isTier3Path = (file: string): boolean =>
-  TIER3_EXACT_PATHS.has(file) || TIER3_PREFIXES.some((prefix) => file.startsWith(prefix));
+  TIER3_EXACT_PATHS.has(file) ||
+  TIER3_PREFIXES.some((prefix) => file.startsWith(prefix)) ||
+  file.endsWith("/.ignore");
+
+const isTier2Path = (file: string): boolean =>
+  file.startsWith("src/") || file.startsWith("scripts/");
 
 const isRule3HardStopPath = (file: string): boolean =>
-  RULE3_EXACT_PATHS.has(file) || RULE3_PREFIXES.some((prefix) => file.startsWith(prefix));
+  RULE3_EXACT_PATHS.has(file) ||
+  RULE3_PREFIXES.some((prefix) => file.startsWith(prefix)) ||
+  file.endsWith("/.ignore");
 
 const deriveFeaturesFromFiles = (
   files: ReadonlyArray<string>,
@@ -274,12 +286,12 @@ const deriveFeaturesFromFiles = (
 };
 
 const TIER3_PATHS =
-  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/t3-workflows/**, .agents/skills/**, .claude/skills/**, AGENTS.md, CLAUDE.md, t3.json, .github/**";
+  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/t3-workflows/**, .agents/skills/**, .claude/**, .mcp.json, .ignore, AGENTS.md, CLAUDE.md, t3.json, .github/**";
 
 const HARD_STOP_RULES = [
-  "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: disable, # isort: skip*, # fmt: off/skip, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, or pyproject.toml ignore/per-file-ignores), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
+  "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: disable, # isort: skip*, # fmt: off/skip, # yapf: disable/enable, @no_type_check, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, .ignore files, or pyproject.toml suppressions), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
   "2. Unrequested breaking changes to CLI flags, Markdown/JSONL schema, cache keys, TR01 wire protocol, $0 spend-cap checks, or [[rule]] scope enforcement.",
-  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/t3-workflows/, .agents/skills/, .claude/skills/, AGENTS.md, CLAUDE.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
+  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/t3-workflows/, .agents/skills/, .claude/, .mcp.json, .ignore, AGENTS.md, CLAUDE.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
   "4. Any action touching live Modal workspaces (deployments, GPU runs, billing), ~/.config/transcribe, ~/.modal.toml, ~/.cache/transcribe, or fleet installs (~/.local/bin/transcribe).",
   "5. Production Python file crossing 1,000 lines without explicit justification, or material scope creep.",
 ].join("\n");
@@ -312,6 +324,9 @@ const readPrChangedFiles = (stepName: string, prUrl: string) =>
         throw new Error(`Unsupported GitHub PR URL: ${prUrl}`);
       }
       const [, owner, repo, number] = match;
+      if (`${owner}/${repo}`.toLowerCase() !== EXPECTED_REPO) {
+        throw new Error(`PR URL repo ${owner}/${repo} does not match expected ${EXPECTED_REPO}`);
+      }
       const stdout = NodeChildProcess.execFileSync(
         "gh",
         [
@@ -319,14 +334,18 @@ const readPrChangedFiles = (stepName: string, prUrl: string) =>
           "--paginate",
           `repos/${owner}/${repo}/pulls/${number}/files`,
           "--jq",
-          ".[].filename",
+          ".[] | .filename, (.previous_filename // empty)",
         ],
         { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 },
       );
-      return stdout
-        .split(/\r?\n/u)
-        .map((line) => line.trim())
-        .filter(Boolean);
+      return Array.from(
+        new Set(
+          stdout
+            .split(/\r?\n/u)
+            .map((line) => line.trim())
+            .filter(Boolean),
+        ),
+      );
     }),
   );
 
@@ -387,10 +406,11 @@ const transcribeFactory = workflow(
         });
 
         const prUrl = impl.value.prUrl.trim();
-        if (!PR_URL_PATTERN.test(prUrl)) {
+        const prMatch = PR_URL_PATTERN.exec(prUrl);
+        if (!prMatch || `${prMatch[1]}/${prMatch[2]}`.toLowerCase() !== EXPECTED_REPO) {
           return {
             outcome: "stop" as const,
-            reason: `implement returned invalid PR URL: ${prUrl}`,
+            reason: `implement returned invalid or out-of-repo PR URL: ${prUrl}`,
           };
         }
 
@@ -433,6 +453,8 @@ const transcribeFactory = workflow(
           const tier3Hits = currentChangedFiles.filter(isTier3Path);
           if (tier3Hits.length > 0) {
             effectiveTier = "tier3";
+          } else if (currentChangedFiles.some(isTier2Path)) {
+            effectiveTier = maxTier(effectiveTier, "tier2");
           }
           const rule3Hits = currentChangedFiles.filter(isRule3HardStopPath);
           if (rule3Hits.length > 0 && !hardStopReason) {
@@ -484,7 +506,7 @@ const transcribeFactory = workflow(
               `PR: ${prUrl}`,
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
-              `Current risk tier: ${effectiveTier} (independently assess git diff --name-only origin/main...${currentHeadSha}: classify as tier3 if it touches ${TIER3_PATHS}, and if you upgrade to tier3 run verify.sh --extended immediately).`,
+              `Current risk tier: ${effectiveTier} (independently assess git diff --name-status origin/main...${currentHeadSha}: classify as tier3 if it touches or renames ${TIER3_PATHS}, and if you upgrade to tier3 run verify.sh --extended immediately).`,
               currentChangedFiles.length > 0
                 ? `Changed files from forge (${currentChangedFiles.length}): ${currentChangedFiles.join(", ")}`
                 : "",

@@ -175,15 +175,27 @@ PY
 
 audit_wheel_record() {
     python3 - <<'PY'
-import hashlib, zipfile
+import csv, hashlib, io, zipfile
 from pathlib import Path
 wheels = list(Path("dist").glob("transcribe_filter-*.whl"))
 assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
 wheel = wheels[0]
+disallowed = ("tests/", "probes/", ".audit/", "workers/", "skill/")
 with zipfile.ZipFile(wheel) as zf:
     names = zf.namelist()
-bad = [n for n in names if n.startswith(("tests/", "probes/", ".audit/", "workers/", "skill/"))]
-assert not bad, f"unexpected files in wheel: {bad}"
+    bad_zip = [n for n in names if n.startswith(disallowed)]
+    assert not bad_zip, f"unexpected files in wheel archive: {bad_zip}"
+    records = [n for n in names if n.endswith(".dist-info/RECORD")]
+    assert len(records) == 1, f"expected 1 RECORD entry, got {records}"
+    record_name = records[0]
+    rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))))
+    recorded = [row[0] for row in rows if row]
+    bad_rec = [n for n in recorded if n.startswith(disallowed)]
+    assert not bad_rec, f"unexpected files in wheel RECORD: {bad_rec}"
+    files = {n for n in names if not n.endswith("/")}
+    assert set(recorded) == files, (
+        f"wheel RECORD/archive mismatch: extra_zip={files - set(recorded)}, extra_rec={set(recorded) - files}"
+    )
 print(f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel}")
 PY
 }

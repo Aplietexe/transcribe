@@ -14,7 +14,7 @@ Get an independent audit from at least one model family other than the author be
 3. **`antigravity` must never run a non-Gemini model.** Never select `antigravity/claude-*`; always run Claude models via `claudeAgent` and Gemini models via `antigravity`.
 4. Choose reviewer(s) from **different** model families using this panel (unless the user explicitly overrides a model):
    - **Codex:** `codex` / `gpt-6.3-astra` (`reasoningEffort: "xhigh"`)
-   - **Claude:** `claudeAgent` / `claude-fable-5-2` (`effort: "xhigh"`)
+   - **Claude:** `claudeAgent` / `claude-opus-5-6` (`effort: "xhigh"`)
    - **Gemini:** `antigravity` / `gemini-4-neon` (`thought_level: "xhigh"`)
 5. **Hard gate:** Every review must include at least one model family different from the author's, and an author-family review never counts as independent approval. If no non-author model family is available in `orchestrator_capabilities`, stop immediately and return `BLOCKED: independent review`.
 
@@ -24,7 +24,7 @@ Get an independent audit from at least one model family other than the author be
 
 Use for Tier 1–2 changes, or after fixing findings from `/thermos` or `/interrogate`.
 
-- **Round budget:** Max **3 rounds** for Tier 1–2 changes; max **5 rounds** for manual Tier 3 high-consequence changes (`billing.py`, `cache.py`, `provider.py`, `config.py`, `model.py`, `wire.py`, `host.py`, `workers/**`, `pyproject.toml`, `uv.lock`, `scripts/deploy.py`, `scripts/check_mutants.py`, `scripts/check-suppressions.py`, `scripts/setup-worktree.sh`, `scripts/t3-workflows/**`, `.github/**`, `.agents/skills/**`, `.claude/skills/**`, `AGENTS.md`, `CLAUDE.md`, `t3.json`). *(Automated `scripts/t3-workflows/transcribe-factory.ts` caps at `MAX_REVIEW_ROUNDS = 3` before escalating to a human.)*
+- **Round budget:** Max **3 rounds** for Tier 1–2 changes; max **5 rounds** for manual Tier 3 high-consequence changes (`billing.py`, `cache.py`, `provider.py`, `config.py`, `model.py`, `wire.py`, `host.py`, `workers/**`, `pyproject.toml`, `uv.lock`, `scripts/deploy.py`, `scripts/check_mutants.py`, `scripts/check-suppressions.py`, `scripts/setup-worktree.sh`, `scripts/t3-workflows/**`, `.github/**`, `.agents/skills/**`, `.claude/**`, `.mcp.json`, `.ignore`, `AGENTS.md`, `CLAUDE.md`, `t3.json`). *(Automated `scripts/t3-workflows/transcribe-factory.ts` caps at `MAX_REVIEW_ROUNDS = 3` before escalating to a human.)*
 - **Fresh delegate per round:** Every round is a **new** `delegate_task` (`role: "review"`, read-only — reviewer must not edit files). Never reuse an old reviewer thread with `t3_thread_send`.
 - **Brief contents:** Include:
   1. Target commit SHA (`git rev-parse HEAD`) and base branch (`origin/main`).

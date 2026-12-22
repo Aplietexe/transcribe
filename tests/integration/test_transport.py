@@ -315,6 +315,9 @@ def test_serve_cancellation_completes_teardown_without_error_frame(
 
 
 def test_serve_reraises_non_exception_base_exception(private):
+    class RemoteCancellation(BaseException):
+        pass
+
     folder = private / "transcribe"
     folder.mkdir()
     (folder / "config.toml").write_text(
@@ -328,9 +331,9 @@ def test_serve_reraises_non_exception_base_exception(private):
     out = io.BytesIO()
 
     async def interrupt_connect(route, lifetime):
-        raise KeyboardInterrupt("stop")
+        raise RemoteCancellation("input cancelled")
 
-    with pytest.raises(KeyboardInterrupt, match="stop"):
+    with pytest.raises(RemoteCancellation, match="input cancelled"):
         asyncio.run(serve(frames, out, connect_factory=interrupt_connect))
     out.seek(0)
     receive_hello(out)

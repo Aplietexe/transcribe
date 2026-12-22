@@ -22,9 +22,9 @@ Preconditions:
 
 - **Run full provider-and-workers feature suite.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature provider-and-workers`. Runs `tests/unit/test_contracts.py`, `tests/integration/test_worker_contracts.py`, `test_provider.py`, `test_workers.py`, and `test_deploy.py` inside `unshare -Urn` with `skipped == 0`.
 - **Verify blob upload + accept-then-drop ambiguity.** Inspect `test_provider.py` (`test_submit_inline_blob_speech_and_refusals`): >8 KiB audio uploads through `_BlobStore` with MD5 `ETag`, failed PUT yields `NotSubmitted(75)` with 0 accepted calls, and accept-then-drop raises an ambiguous error (not `NotSubmitted`) with exactly 1 deduplicated accepted call.
-- **Verify zero drift across lockfiles.** Confirm `test_contracts.py` passes across `model.py`, `workers/app.py`, `workers/ocr/uv.lock`, and `workers/speech/uv.lock`.
+- **Verify zero drift across lockfiles.** Confirm `tests/integration/test_worker_contracts.py` passes across `model.py`, `workers/app.py`, `workers/ocr/uv.lock`, and `workers/speech/uv.lock` (alongside client-only `tests/unit/test_contracts.py`).
 
 ## Gotchas
 
-- `workers/app.py` lazy-imports GPU container libraries (`torch`, `vllm`, `whisperx`, `chandra`, `transformers`, `nltk`, `huggingface_hub`) that do not exist in the host CPU `.venv`; `scripts/check-suppressions.py` permits only `# ty: ignore[import-not-found]` on import lines in `workers/`.
+- `workers/app.py` lazy-imports GPU container libraries (`torch`, `vllm`, `whisperx`, `chandra`, `transformers`, `nltk`, `huggingface_hub`) that do not exist in the host CPU `.venv`; `scripts/check-suppressions.py` permits only `# ty: ignore[import-not-found]` on import lines strictly in `workers/app.py`.
 - Live Modal deploys and `tests/live/` consume Starter credits and are hard-stopped in autonomous workflows unless explicitly authorized by the user.
