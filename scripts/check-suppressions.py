@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import io
 import re
+import subprocess
 import sys
 import tokenize
 import tomllib
@@ -23,13 +24,14 @@ STRAY_CONFIG_NAMES = {
     "mypy.ini",
     "pyrightconfig.json",
 }
+NESTED_GITIGNORE_DIRS = ("src", "tests", "scripts", "workers")
 ALLOWED_RUFF_EXTEND_EXCLUDE = {"probes"}
 REQUIRED_TY_INCLUDES = {"src", "tests", "workers", "scripts"}
 
 PYTHON_SUPPRESSION = re.compile(
     r"#\s*(?:"
     r"(?:(?:ruff|flake8)\s*:\s*)?noqa"
-    r"|ruff\s*:\s*(?:disable|enable|isort)"
+    r"|ruff\s*:\s*(?:ignore|file-ignore|disable|enable|isort)"
     r"|isort\s*:\s*(?:skip|skip_file|off|on|split)"
     r"|fmt\s*:\s*(?:off|on|skip)"
     r"|yapf\s*:\s*(?:disable|enable)"
@@ -107,6 +109,7 @@ def _check_ruff_table(rel: Path, table: dict[str, Any], prefix: str) -> list[str
         "extend-per-file-ignores",
         "select",
         "extend",
+        "include",
     ):
         if table.get(key):
             hits.append(f"{rel}: [{prefix}] disallows `{key}`")
@@ -156,12 +159,25 @@ def check_pyproject(path: Path) -> list[str]:
         overrides = ty.get("overrides")
         if isinstance(overrides, list):
             for idx, entry in enumerate(overrides):
-                if isinstance(entry, dict) and isinstance(entry.get("rules"), dict):
+                if not isinstance(entry, dict):
+                    continue
+                if isinstance(entry.get("rules"), dict):
                     for rule, level in entry["rules"].items():
                         if str(level).lower() == "ignore":
                             hits.append(
                                 f"{rel}: [[tool.ty.overrides]][{idx}] disallows ignoring `{rule}`"
                             )
+                ov_analysis = entry.get("analysis")
+                if isinstance(ov_analysis, dict) and ov_analysis.get(
+                    "allowed-unresolved-imports"
+                ):
+                    hits.append(
+                        f"{rel}: [[tool.ty.overrides]][{idx}].analysis disallows `allowed-unresolved-imports`"
+                    )
+                if entry.get("exclude"):
+                    hits.append(
+                        f"{rel}: [[tool.ty.overrides]][{idx}] disallows `exclude`"
+                    )
         src = ty.get("src")
         if isinstance(src, dict):
             if src.get("exclude"):
@@ -190,7 +206,32 @@ def check_stray_configs() -> list[str]:
             hits.append(
                 f"{path.relative_to(ROOT)}: standalone linter/typechecker/ignore config is disallowed"
             )
+    for subdir in NESTED_GITIGNORE_DIRS:
+        for path in iter_files(ROOT / subdir, ".gitignore"):
+            hits.append(
+                f"{path.relative_to(ROOT)}: nested .gitignore inside source/test tree is disallowed"
+            )
     return hits
+
+
+def check_ignored_tracked_files() -> list[str]:
+    if not (ROOT / ".git").exists():
+        return []
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-ci", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [
+            f"git ls-files -ci --exclude-standard failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        ]
+    return [
+        f"{line}: tracked file is matched by .gitignore (hides it from ruff/ty)"
+        for line in proc.stdout.splitlines()
+        if line.strip()
+    ]
 
 
 def main() -> int:
@@ -208,6 +249,7 @@ def main() -> int:
     for path in pyproject_files:
         violations.extend(check_pyproject(path))
     violations.extend(check_stray_configs())
+    violations.extend(check_ignored_tracked_files())
 
     if violations:
         print("Disallowed lint or type suppressions found:", file=sys.stderr)

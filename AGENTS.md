@@ -23,7 +23,7 @@ Read [README.md](README.md) for installation, enrollment, project rules, and exi
 - Validate disk, configuration, wire, and worker data at entry. Reject malformed data instead of silently repairing it.
 - Always use `uv` (never `pip`) and keep all three lockfiles current (`uv.lock`, `workers/ocr/uv.lock`, `workers/speech/uv.lock`).
 - Keep `src/transcribe/` client dependencies lightweight: `modal` lives strictly in the `[host]` optional extra so `pc` and `mac` install without `modal`, PyTorch, or CUDA.
-- Never add lint or type suppressions (`# noqa`, `# isort: skip*`, `# fmt: off/skip`, `# yapf: disable/enable`, `@no_type_check`, `# type: ignore`, `# ty: ignore`, `# pyright: ignore`, `.ignore` files, or `[tool.ruff*]`/`[tool.ty*]` suppressions in `pyproject.toml`) in `src/`, `scripts/`, or `tests/`. Fix diagnostics at their cause. (Only GPU-container-only lazy imports inside `workers/app.py` may carry `# ty: ignore[import-not-found]`.)
+- Never add lint or type suppressions (`# noqa`, `# ruff: ignore`, `# ruff: file-ignore`, `# ruff: disable`, `# isort: skip*`, `# fmt: off/skip`, `# yapf: disable/enable`, `@no_type_check`, `# type: ignore`, `# ty: ignore`, `# pyright: ignore`, `.ignore` files, `.gitignore` rules hiding tracked files, or `[tool.ruff*]`/`[tool.ty*]` suppressions in `pyproject.toml`) in `src/`, `scripts/`, or `tests/`. Fix diagnostics at their cause. (Only GPU-container-only lazy imports inside `workers/app.py` may carry `# ty: ignore[import-not-found]`.)
 
 ## Parallel-agent safety
 

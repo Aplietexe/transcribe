@@ -175,7 +175,7 @@ PY
 
 audit_wheel_record() {
     python3 - <<'PY'
-import csv, hashlib, io, zipfile
+import base64, csv, hashlib, io, zipfile
 from pathlib import Path
 wheels = list(Path("dist").glob("transcribe_filter-*.whl"))
 assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
@@ -188,14 +188,25 @@ with zipfile.ZipFile(wheel) as zf:
     records = [n for n in names if n.endswith(".dist-info/RECORD")]
     assert len(records) == 1, f"expected 1 RECORD entry, got {records}"
     record_name = records[0]
-    rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))))
-    recorded = [row[0] for row in rows if row]
+    rows = [row for row in csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))) if row]
+    recorded = [row[0] for row in rows]
     bad_rec = [n for n in recorded if n.startswith(disallowed)]
     assert not bad_rec, f"unexpected files in wheel RECORD: {bad_rec}"
     files = {n for n in names if not n.endswith("/")}
     assert set(recorded) == files, (
         f"wheel RECORD/archive mismatch: extra_zip={files - set(recorded)}, extra_rec={set(recorded) - files}"
     )
+    for path, digest, size in rows:
+        if path == record_name:
+            assert digest == "" and size == "", f"unexpected RECORD self-entry: {(path, digest, size)}"
+            continue
+        data = zf.read(path)
+        expected = (
+            "sha256="
+            + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        )
+        assert digest == expected, f"RECORD hash mismatch for {path}: {digest} != {expected}"
+        assert size == str(len(data)), f"RECORD size mismatch for {path}: {size} != {len(data)}"
 print(f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel}")
 PY
 }
