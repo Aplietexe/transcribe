@@ -26,7 +26,7 @@ def test_restrict_cwd_and_source(tmp_path, monkeypatch):
     for p in (owner, manual):
         p.mkdir()
     symlink = tmp_path / "alias"
-    symlink.symlink_to(manual)
+    symlink.symlink_to(manual, target_is_directory=True)
     cfg = Settings(
         rule=[Rule(path=str(owner), allow=["owner"]), Rule(path=str(manual), allow=[])]
     )
@@ -94,18 +94,34 @@ def test_remote_policy_is_required(tmp_path, monkeypatch, platform):
 
 
 def test_drive_mount_rules_and_nfd_paths_on_linux(tmp_path):
-    cfg = Settings(
-        rule=[
-            Rule(path="/mnt/c/Users/Example/code/ielts", allow=["owner"]),
-            Rule(path="/mnt/d/School", allow=[]),
-            Rule(path=str(tmp_path / "Exámenes"), allow=[]),
-        ]
-    )
-    assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS/book.pdf")) == ("owner",)
-    assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS-other/book.pdf")) is None
-    with pytest.raises(Failure) as err:
-        cfg.scope(Path("/mnt/d/school/notes.pdf"))
-    assert err.value.code == 77
+    if sys.platform == "win32":
+        ielts = str(tmp_path / "code" / "ielts")
+        school = str(tmp_path / "School")
+        cfg = Settings(
+            rule=[
+                Rule(path=ielts, allow=["owner"]),
+                Rule(path=school, allow=[]),
+                Rule(path=str(tmp_path / "Exámenes"), allow=[]),
+            ]
+        )
+        assert cfg.scope(tmp_path / "CODE" / "IELTS" / "book.pdf") == ("owner",)
+        assert cfg.scope(tmp_path / "CODE" / "IELTS-other" / "book.pdf") is None
+        with pytest.raises(Failure) as err:
+            cfg.scope(tmp_path / "school" / "notes.pdf")
+        assert err.value.code == 77
+    else:
+        cfg = Settings(
+            rule=[
+                Rule(path="/mnt/c/Users/Example/code/ielts", allow=["owner"]),
+                Rule(path="/mnt/d/School", allow=[]),
+                Rule(path=str(tmp_path / "Exámenes"), allow=[]),
+            ]
+        )
+        assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS/book.pdf")) == ("owner",)
+        assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS-other/book.pdf")) is None
+        with pytest.raises(Failure) as err:
+            cfg.scope(Path("/mnt/d/school/notes.pdf"))
+        assert err.value.code == 77
     nfd_source = Path(unicodedata.normalize("NFD", str(tmp_path / "Exámenes/a.pdf")))
     with pytest.raises(Failure) as err:
         cfg.scope(nfd_source)
@@ -118,9 +134,10 @@ def test_empty_xdg_env_vars_fall_back_to_home(tmp_path, monkeypatch):
     (home / ".config/transcribe").mkdir(parents=True)
     work.mkdir()
     (home / ".config/transcribe/config.toml").write_text(
-        f'[[rule]]\npath = "{work}"\nallow = []\n'
+        f"[[rule]]\npath = '{work}'\nallow = []\n", encoding="utf-8"
     )
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", "")
     monkeypatch.setenv("XDG_CACHE_HOME", "")
     monkeypatch.chdir(work)
@@ -175,7 +192,7 @@ def test_relative_rule_path_and_rule_intersections(tmp_path, monkeypatch):
     )
 )
 def test_adding_rules_never_widens_scope(allowlists):
-    base = Path("/tmp/transcribe-prop-root")
+    base = Path.home() / "transcribe-prop-root"
     rules = [Rule(path=str(base), allow=a) for a in allowlists]
     expected = set(allowlists[0])
     for a in allowlists[1:]:

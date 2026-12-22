@@ -202,7 +202,10 @@ def test_helper_command_per_platform():
 
 @pytest.mark.parametrize("name", [".", "missing", "empty", "https://example.com/a.pdf"])
 def test_reject_before_host(tmp_path, name, monkeypatch, capsys):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_dir = tmp_path / "cfg" / "transcribe"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.toml").write_text('host = "wsl"\n', encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.chdir(tmp_path)
     Path("empty").touch()
     monkeypatch.setattr(sys, "argv", ["transcribe", name])

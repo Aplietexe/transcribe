@@ -19,8 +19,8 @@ Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
 def exact_int(value: object) -> object:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError("expected an exact integer")  # noqa: TRY004
+    if type(value) is not int:
+        raise ValueError("expected an exact integer")
     return value
 
 

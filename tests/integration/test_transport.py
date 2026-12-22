@@ -251,6 +251,95 @@ def test_unmapped_helper_exceptions_and_teardown_warning(private, capsys):
     assert "teardown warning" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("teardown_raises", [False, True])
+def test_serve_cancellation_completes_teardown_without_error_frame(
+    private, capsys, teardown_raises
+):
+    folder = private / "transcribe"
+    folder.mkdir()
+    (folder / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    req = Request(protocol=1, kind="image", digest="7" * 64, pages=(1,))
+    frames = io.BytesIO()
+    send(frames, req.model_dump_json().encode())
+    send(frames, b"cancel-me")
+    frames.seek(0)
+    out = io.BytesIO()
+
+    async def scenario() -> bool:
+        in_fetch = asyncio.Event()
+        closed = False
+
+        class BlockingPeer:
+            async def remaining(self):
+                return Decimal(10)
+
+            async def submit(self, request, data):
+                return "fc-cancel"
+
+            async def fetch(self, handle):
+                in_fetch.set()
+                await asyncio.sleep(60)
+                return {}
+
+        async def close_cb() -> None:
+            nonlocal closed
+            await asyncio.sleep(0)
+            closed = True
+            if teardown_raises:
+                raise RuntimeError("close during cancel")
+
+        async def connect(route, lifetime: AsyncExitStack):
+            lifetime.push_async_callback(close_cb)
+            return BlockingPeer()
+
+        task = asyncio.create_task(serve(frames, out, connect_factory=connect))
+        await in_fetch.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return closed
+
+    assert asyncio.run(scenario()) is True
+    out.seek(0)
+    receive_hello(out)
+    assert json.loads(receive(out)) == {"kind": "need", "page": 1}
+    assert out.read() == b""
+    err_text = capsys.readouterr().err
+    if teardown_raises:
+        assert "teardown warning" in err_text
+    else:
+        assert err_text == ""
+
+
+def test_serve_reraises_non_exception_base_exception(private):
+    class RemoteCancellation(BaseException):
+        pass
+
+    folder = private / "transcribe"
+    folder.mkdir()
+    (folder / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    req = Request(protocol=1, kind="image", digest="8" * 64, pages=(1,))
+    frames = io.BytesIO()
+    send(frames, req.model_dump_json().encode())
+    frames.seek(0)
+    out = io.BytesIO()
+
+    async def interrupt_connect(route, lifetime):
+        raise RemoteCancellation("input cancelled")
+
+    with pytest.raises(RemoteCancellation, match="input cancelled"):
+        asyncio.run(serve(frames, out, connect_factory=interrupt_connect))
+    out.seek(0)
+    receive_hello(out)
+    assert out.read() == b""
+
+
 def test_empty_media_and_invalid_ack_rejected_by_channel(private):
     folder = private / "transcribe"
     folder.mkdir()

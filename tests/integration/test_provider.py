@@ -297,9 +297,7 @@ def test_process_result_remote_exception_without_traceback_classified_terminal()
         exception="ValueError: bad worker state",
     )
     with pytest.raises(ValueError) as caught:
-        asyncio.run(
-            _process_result(res, api_pb2.DATA_FORMAT_PICKLE, stub=None)  # type: ignore[arg-type]
-        )
+        asyncio.run(_process_result(res, api_pb2.DATA_FORMAT_PICKLE, stub=None))
     classified = classify_fetch("fc-proc", caught.value)
     assert isinstance(classified, TerminalFailure)
 

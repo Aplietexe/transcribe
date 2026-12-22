@@ -1,0 +1,81 @@
+---
+name: verify-transcribe
+description: "Verify transcribe changes against the built wheel, real FFmpeg/PDFium/flock primitives, and the loopback modal_proto gRPC fake inside network-isolated unshare -Urn with zero Modal credits. Use whenever proving a fix, running independent verification before merging, or auditing transcribe behavior."
+---
+
+# Verify Transcribe
+
+Prove `transcribe` behavior by building the wheel, checking static and suppression guards, and driving the installed `transcribe` and `transcribe-host` executables (in both client-only and `[host]` venvs) against the loopback `modal_proto` gRPC fake inside `unshare -Urn` with outbound traffic blocked. Never trust a product reply alone or treat "tests pass" without recorded commands, wheel SHA-256, JUnit `skipped == 0` counts, and observed outputs as proof.
+
+Read the [feature map](features/README.md) first and pick every feature affected by the change.
+
+## Build & Launch
+
+`transcribe` ships a single pure-Python wheel (`dist/transcribe_filter-*.whl`) installed in two modes: client-only on `pc`/`mac` (no `modal`) and `[host]` on `wsl` (`modal==1.7.1`). "Build & launch" means building a fresh wheel, auditing its `RECORD` (no `tests/`, `workers/`, `probes/`, `skill/`, or `.audit/`), and exercising isolated installed venvs inside disposable `HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` directories:
+
+```sh
+rm -rf dist && uv build --wheel
+sha256sum dist/transcribe_filter-*.whl
+```
+
+- Always drive the freshly built `dist/transcribe_filter-*.whl` (never stale `~/.local/bin/transcribe`) and record its exact `sha256sum`.
+- Never run automated checks against `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe`, `~/.local/bin/transcribe`, or live Modal deployments unless explicitly authorized by the user with a budget cap.
+- Parallel worktrees are safe because each checkout has its own `.venv/` and `dist/`, and every test creates private `tmp_path` directories and Unix sockets.
+
+## Doctor
+
+Run this read-only preflight before driving or whenever a run behaves unexpectedly:
+
+```sh
+bash .agents/skills/verify-transcribe/scripts/verify.sh --doctor
+```
+
+It checks (read-only; never waits or mutates state):
+- `uv`, `python3`, `git`, `.venv`, and whether `.t3/setup-running` or `.t3/setup-failed` is present.
+- Built `dist/transcribe_filter-*.whl` presence, SHA-256 digest, and `RECORD` cleanliness.
+- Host test dependencies: `ffmpeg`, `ffprobe`, `jq`, `rg`, and unprivileged `unshare -Urn` (with `ip link set lo up`).
+- All three lockfiles (`uv.lock`, `workers/ocr/uv.lock`, `workers/speech/uv.lock`).
+
+## Drive
+
+Use the helper script for repeatable runs with persisted evidence in `.audit/proof-<slug>/`:
+
+```sh
+# Fast local gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
+bash .agents/skills/verify-transcribe/scripts/verify.sh --fast
+
+# One mapped feature with persisted evidence in .audit/proof-<feature>-<ts>/
+bash .agents/skills/verify-transcribe/scripts/verify.sh --feature cache-and-dedup
+
+# Full offline suite inside unshare -Urn (outbound blocked) + installed-wheel system tests
+bash .agents/skills/verify-transcribe/scripts/verify.sh --full
+
+# Full CI parity: static + wheel audit + full offline suite (coverage + skipped == 0) + 14-mutant gate
+bash .agents/skills/verify-transcribe/scripts/verify.sh --extended
+```
+
+Supported `--feature` IDs (see [features/README.md](features/README.md)):
+- `billing-and-policy`
+- `cache-and-dedup`
+- `wire-and-clients`
+- `media-and-rendering`
+- `provider-and-workers`
+- `eval-and-mutants`
+
+For a bug fix or bespoke repro, install the built wheel into a disposable `mktemp -d` venv and drive `transcribe` with isolated `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME`, observing both stdout/stderr/exit code and independent external effects (cache JSON files and permissions on disk, `FakeModalServer.service.accepted` call count, or worker provenance fields).
+
+## Evidence
+
+Store proof artifacts in `.audit/proof-<slug>/` (gitignored, preserved across cleanup). Every verification report must include:
+
+1. **Commit SHA, clean tree, & wheel digest:** `git rev-parse HEAD`, `tree: clean` from `verify.sh` (never attribute dirty-tree proof to a commit SHA), plus `sha256sum dist/transcribe_filter-*.whl`.
+2. **Feature IDs & exact commands run:** literal commands and exit codes.
+3. **Observed product + external outputs:** CLI stdout/stderr/exit codes alongside independent verification (accepted call counts on `FakeModalServer`, on-disk cache entries, outbound-blocked canary, JUnit `tests > 0` with `skipped == 0`, and 14/14 mutants killed on `--extended`).
+4. **Limits & unverified paths:** explicitly report any unmet host precondition (e.g., missing `unshare -Urn`, `ffmpeg`, `jq`, or `rg`) and note that live Modal GPU tests (`tests/live/`) were not run during offline verification. Never report a skipped test as verified.
+
+## Cleanup
+
+Clean up only resources owned by your run; **never delete `.audit/proof-<slug>/`**.
+
+- **Processes:** kill only PIDs you spawned. Never run `pkill -f transcribe`, `pgrep | kill`, or kill by binary name/path.
+- **Temp state:** remove only your private `mktemp -d` scratch directories after copying proof logs into `.audit/proof-<slug>/`.

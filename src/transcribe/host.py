@@ -96,9 +96,11 @@ async def serve(
         config_path=str(config_path()),
     )
     send_hello(writer, hello)
-    channel: Channel | None = None
-    completed = False
-    try:
+    channel = Channel(reader, writer)
+
+    async def handle() -> None:
+        completed = False
+        cancelled = False
         request = Request.model_validate_json(receive(reader, 1024**2))
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
@@ -114,30 +116,41 @@ async def serve(
                 return await ModalAccount.connect(route, lifetime)
 
             router = Router(settings().workspace, connect)
-            channel = Channel(reader, writer)
             await run(request, Cache(root, router, channel.lock), channel)
             completed = True
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             try:
                 await lifetime.aclose()
             except Exception as exc:
-                if completed:
+                if completed or cancelled:
                     print(
                         f"transcribe: helper teardown warning ({type(exc).__name__})",
                         file=sys.stderr,
                     )
                 else:
                     raise
+
+    inner = asyncio.create_task(handle())
+    try:
+        await asyncio.wait((inner,))
+    except asyncio.CancelledError:
+        inner.cancel()
+        await asyncio.wait((inner,))
+        raise
+    outcome = inner.exception()
+    if outcome is None:
         return
-    except Failure as e:
-        error = Error(message=str(e), code=_error_code(e.code))
-    except Exception as e:  # noqa: BLE001
-        error = Error(message=f"helper failure ({type(e).__name__})", code=1)
+    if isinstance(outcome, Failure):
+        error = Error(message=str(outcome), code=_error_code(outcome.code))
+    elif isinstance(outcome, Exception):
+        error = Error(message=f"helper failure ({type(outcome).__name__})", code=1)
+    else:
+        raise outcome
     with suppress(BrokenPipeError, OSError):
-        if channel is not None:
-            async with channel.lock:
-                send(writer, error.model_dump_json().encode())
-        else:
+        async with channel.lock:
             send(writer, error.model_dump_json().encode())
 
 
