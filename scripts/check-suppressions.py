@@ -11,7 +11,6 @@ import sys
 import tokenize
 import tomllib
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", ".audit"}
@@ -27,6 +26,7 @@ STRAY_CONFIG_NAMES = {
 NESTED_GITIGNORE_DIRS = ("src", "tests", "scripts", "workers")
 ALLOWED_RUFF_EXTEND_EXCLUDE = {"probes"}
 REQUIRED_TY_INCLUDES = {"src", "tests", "workers", "scripts"}
+DISALLOWED_OTHER_TOOL_TABLES = ("mypy", "pyright", "flake8", "isort")
 
 PYTHON_SUPPRESSION = re.compile(
     r"#\s*(?:"
@@ -100,101 +100,77 @@ def check_python(path: Path) -> list[str]:
     return hits
 
 
-def _check_ruff_table(rel: Path, table: dict[str, Any], prefix: str) -> list[str]:
-    hits: list[str] = []
-    for key in (
-        "ignore",
-        "extend-ignore",
-        "per-file-ignores",
-        "extend-per-file-ignores",
-        "select",
-        "extend",
-        "include",
-    ):
-        if table.get(key):
-            hits.append(f"{rel}: [{prefix}] disallows `{key}`")
-    if table.get("exclude"):
-        hits.append(f"{rel}: [{prefix}] disallows `exclude`")
-    ext_exclude = table.get("extend-exclude")
-    if ext_exclude is not None and (
-        not isinstance(ext_exclude, list)
-        or not set(ext_exclude).issubset(ALLOWED_RUFF_EXTEND_EXCLUDE)
-    ):
-        hits.append(
-            f"{rel}: [{prefix}] `extend-exclude` may only contain {sorted(ALLOWED_RUFF_EXTEND_EXCLUDE)}"
-        )
-    return hits
-
-
 def check_pyproject(path: Path) -> list[str]:
     rel = path.relative_to(ROOT)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     tool = data.get("tool")
+    if tool is None:
+        return (
+            [f"{rel}: missing [tool.ty.src] coverage declaration"]
+            if rel == Path("pyproject.toml")
+            else []
+        )
     if not isinstance(tool, dict):
-        return []
+        return [f"{rel}: [tool] must be a table"]
     hits: list[str] = []
 
-    ruff = tool.get("ruff")
-    if isinstance(ruff, dict):
-        hits.extend(_check_ruff_table(rel, ruff, "tool.ruff"))
-        lint = ruff.get("lint")
-        if isinstance(lint, dict):
-            hits.extend(_check_ruff_table(rel, lint, "tool.ruff.lint"))
-        fmt = ruff.get("format")
-        if isinstance(fmt, dict) and fmt.get("exclude"):
-            hits.append(f"{rel}: [tool.ruff.format] disallows `exclude`")
+    for forbidden_tool in DISALLOWED_OTHER_TOOL_TABLES:
+        if forbidden_tool in tool:
+            hits.append(f"{rel}: [tool.{forbidden_tool}] is disallowed")
 
+    if rel != Path("pyproject.toml"):
+        for forbidden_tool in ("ruff", "ty"):
+            if forbidden_tool in tool:
+                hits.append(
+                    f"{rel}: [tool.{forbidden_tool}] is only permitted in root pyproject.toml"
+                )
+        return hits
+
+    # Strict allowlist for root [tool.ruff]: only `extend-exclude = ["probes"]` is permitted.
+    if "ruff" in tool:
+        ruff = tool["ruff"]
+        if not isinstance(ruff, dict):
+            hits.append(f"{rel}: [tool.ruff] must be a table")
+        else:
+            extra_ruff = sorted(set(ruff) - {"extend-exclude"})
+            for key in extra_ruff:
+                hits.append(
+                    f"{rel}: [tool.ruff] key `{key}` is disallowed (allowlist: extend-exclude)"
+                )
+            if "extend-exclude" in ruff:
+                ext_exclude = ruff["extend-exclude"]
+                if not isinstance(ext_exclude, list) or not set(ext_exclude).issubset(
+                    ALLOWED_RUFF_EXTEND_EXCLUDE
+                ):
+                    hits.append(
+                        f"{rel}: [tool.ruff] `extend-exclude` may only contain {sorted(ALLOWED_RUFF_EXTEND_EXCLUDE)}"
+                    )
+
+    # Strict allowlist for root [tool.ty]: only `[tool.ty.src] include = [...]` covering all dirs.
     ty = tool.get("ty")
-    if isinstance(ty, dict):
-        rules = ty.get("rules")
-        if isinstance(rules, dict):
-            for rule, level in rules.items():
-                if str(level).lower() == "ignore":
-                    hits.append(f"{rel}: [tool.ty.rules] disallows ignoring `{rule}`")
-        analysis = ty.get("analysis")
-        if isinstance(analysis, dict) and analysis.get("allowed-unresolved-imports"):
-            hits.append(
-                f"{rel}: [tool.ty.analysis] disallows `allowed-unresolved-imports`"
-            )
-        overrides = ty.get("overrides")
-        if isinstance(overrides, list):
-            for idx, entry in enumerate(overrides):
-                if not isinstance(entry, dict):
-                    continue
-                if isinstance(entry.get("rules"), dict):
-                    for rule, level in entry["rules"].items():
-                        if str(level).lower() == "ignore":
-                            hits.append(
-                                f"{rel}: [[tool.ty.overrides]][{idx}] disallows ignoring `{rule}`"
-                            )
-                ov_analysis = entry.get("analysis")
-                if isinstance(ov_analysis, dict) and ov_analysis.get(
-                    "allowed-unresolved-imports"
-                ):
-                    hits.append(
-                        f"{rel}: [[tool.ty.overrides]][{idx}].analysis disallows `allowed-unresolved-imports`"
-                    )
-                if entry.get("exclude"):
-                    hits.append(
-                        f"{rel}: [[tool.ty.overrides]][{idx}] disallows `exclude`"
-                    )
-        src = ty.get("src")
-        if isinstance(src, dict):
-            if src.get("exclude"):
-                hits.append(f"{rel}: [tool.ty.src] disallows `exclude`")
-            if rel == Path("pyproject.toml"):
-                include = src.get("include")
-                if not isinstance(include, list) or not REQUIRED_TY_INCLUDES.issubset(
-                    set(include)
-                ):
-                    hits.append(
-                        f"{rel}: [tool.ty.src] `include` must cover {sorted(REQUIRED_TY_INCLUDES)}"
-                    )
-
-    if rel == Path("pyproject.toml") and (
-        not isinstance(ty, dict) or not isinstance(ty.get("src"), dict)
-    ):
+    if not isinstance(ty, dict):
         hits.append(f"{rel}: missing [tool.ty.src] coverage declaration")
+        return hits
+
+    extra_ty = sorted(set(ty) - {"src"})
+    for key in extra_ty:
+        hits.append(f"{rel}: [tool.ty] key `{key}` is disallowed (allowlist: src)")
+
+    src = ty.get("src")
+    if not isinstance(src, dict):
+        hits.append(f"{rel}: missing [tool.ty.src] coverage declaration")
+        return hits
+
+    extra_src = sorted(set(src) - {"include"})
+    for key in extra_src:
+        hits.append(
+            f"{rel}: [tool.ty.src] key `{key}` is disallowed (allowlist: include)"
+        )
+    include = src.get("include")
+    if not isinstance(include, list) or not REQUIRED_TY_INCLUDES.issubset(set(include)):
+        hits.append(
+            f"{rel}: [tool.ty.src] `include` must cover {sorted(REQUIRED_TY_INCLUDES)}"
+        )
 
     return hits
 
