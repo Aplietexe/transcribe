@@ -31,12 +31,29 @@ Read [README.md](README.md) for installation, enrollment, project rules, and exi
 - Never touch live user state or live Modal infrastructure in automated checks. Keep tests inside isolated temporary `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` directories. Never edit `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe`, `~/.local/bin/transcribe`, deploy Modal workers, or run `tests/live/` without explicit user authorization.
 - Respect worktree setup markers. If `.t3/setup-running` exists and names a live PID, wait for `.t3/setup-done` (or inspect `.t3/setup-failed`) before running `uv` commands in the worktree.
 
+## Heaven for Linux verification
+
+Use the global `heaven` skill and run `scripts/vm --fast` from this checkout.
+Use `scripts/vm --extended` for full offline proof including the mutant gate.
+The wrapper sends committed history and tracked changes. Review the diff
+and stage new source files first. Never include credentials, recordings,
+personal documents or real caches. Keep edits, Git and light inspection local.
+If Heaven is unavailable, report the blocker and continue light work.
+
+Each invocation uses a fresh Medium sandbox with a two-minute idle pause,
+a 45-minute hard stop and deletion on exit. Batch work into one verification
+run. After an interruption, check cleanup by the printed ID or, if creation
+was interrupted, look up the printed name in `hvn sandbox list`. Keep the
+saved Heaven login intact. Full, extended and feature checks download
+proof to `.audit/heaven-*/proof-*/` before cleanup. An isolated guest can
+install tools. It must never use a live Modal workspace.
+
 ## Verification
 
 - Pick the cheapest test that can catch the defect: unit tests for local rules/billing/rendering/contracts, integration tests against real FFmpeg/PDFium/locks and the loopback `modal_proto` gRPC fake (`tests/fakes/modal_grpc.py`), Hypothesis stateful histories + spawned race tests for cache/dedup/crash recovery, installed-wheel system tests (client-only + host venvs) inside `unshare -Urn`, offline quality replay (`tests/eval/`), and the 14-mutant standing gate (`scripts/check_mutants.py`).
 - Separate ephemeral proof from permanent tests. Every PR needs real proof (exact commands, built wheel SHA-256, observed outputs, and `skipped == 0` JUnit counts). Add a permanent test only when it guards a realistic regression in a real invariant.
 - Ordinary development and CI must consume **$0 Modal credits** and pass with outbound network traffic blocked (`unshare --net` / `unshare -Urn` with `lo` up).
-- Run `bash .agents/skills/verify-transcribe/scripts/verify.sh --fast` during development. Before opening a PR manually, run `--full` / `--extended` (or affected `--feature <id>`). Inside `transcribe-factory`, the author runs `--fast` before opening the PR because the factory immediately runs the independent verifier at `--feature` / `--full` / `--extended` on the pushed `HEAD`. Always report what ran and what remains unverified.
+- Run `scripts/vm --fast` during development. Before opening a PR manually, run `--full` / `--extended` (or affected `--feature <id>`). Inside `transcribe-factory`, the author runs `--fast` before opening the PR because the factory immediately runs the independent verifier at `--feature` / `--full` / `--extended` on the pushed `HEAD`. Always report what ran and what remains unverified.
 
 ## Pull requests
 

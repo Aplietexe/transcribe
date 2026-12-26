@@ -18,7 +18,7 @@ Preconditions:
 
 - `ffmpeg` and `ffprobe` are installed on `PATH` (`verify.sh --doctor` passes).
 
-- **Run full media-and-rendering feature suite.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature media-and-rendering`. Runs `test_render.py` (including Hypothesis block-marker and offset properties), `test_media.py` (real PDFium, Pillow, FFmpeg, FFprobe), and `test_quality_replay.py` with `skipped == 0`.
+- **Run full media-and-rendering feature suite.** Execute `scripts/vm --feature media-and-rendering`. Runs `test_render.py` (including Hypothesis block-marker and offset properties), `test_media.py` (real PDFium, Pillow, FFmpeg, FFprobe), and `test_quality_replay.py` with `skipped == 0`.
 - **Verify delayed-audio timestamp shift.** Confirm `test_media.py` and `test_render.py` verify that a delayed MKV audio stream shifts both segment and word timestamps by `request.offset`.
 - **Verify D1/D2 HTML math and sibling fixes.** Confirm `test_render.py` and `test_quality_replay.py` verify raw `<` inside `<math>a < b</math>`, bare sibling `<p>` elements, `<math>` inside `<table>`, and HTML entities inside `<code>`.
 

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Run an offline verifier in a fresh Heaven VM with an isolated checkout.
+# Stage new files first. Only committed history and tracked changes are sent.
+set -euo pipefail
+export DO_NOT_TRACK=1 NO_UPDATE_NOTIFIER=1
+cd "$(git rev-parse --show-toplevel)"
+usage() {
+    echo 'usage: scripts/vm --fast | --full | --extended | --feature ID [--extended] | --doctor' >&2
+    exit 2
+}
+# A fresh guest cannot reuse a local wheel or preserve custom evidence paths.
+if [[ ${1:-} == --extended && ${2:-} == --feature ]]; then
+    shift
+    set -- "$@" --extended
+fi
+case ${1:-} in
+    --fast|--full|--extended|--doctor) [[ $# == 1 ]] || usage ;;
+    --feature)
+        [[ $# == 2 || ( $# == 3 && $3 == --extended ) ]] || usage
+        [[ $2 =~ ^[a-z-]+$ && -f .agents/skills/verify-transcribe/features/$2.md ]] || usage ;;
+    *) usage ;;
+esac
+if [[ -n $(git ls-files --others --exclude-standard) ]]; then
+    echo "vm: review and stage new source files before running checks" >&2
+    exit 1
+fi
+mkdir -p .audit .t3
+exec 9>>.t3/heaven.lock
+flock -n 9 || { echo "vm: verification in progress in this worktree" >&2; exit 1; }
+
+# A private bundle carries Git's actual HEAD without a remote URL or login.
+# Overlay the diff as unstaged changes so dirty work cannot claim clean proof.
+umask 077
+tmp=$(mktemp -d)
+id=
+cleanup() {
+    local code=$?
+    trap '' INT TERM HUP
+    rm -rf "$tmp"
+    if [[ -n $id ]] && ! hvn sandbox delete "$id" >/dev/null; then
+        echo "vm: verification exited $code, check cleanup of $id" >&2
+        exit 1
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+head=$(git rev-parse HEAD)
+git bundle create "$tmp/source.bundle" HEAD
+git diff --binary --no-ext-diff --no-textconv "$head" -- > "$tmp/changes.patch"
+name=transcribe-$(cat /proc/sys/kernel/random/uuid)
+echo "vm: verifying $head in $name" >&2
+id=$(hvn sandbox create medium --name "$name" --label role:transcribe-check \
+    --idle-timeout 2m --stop-after 45m --queue-timeout 1m --quiet)
+echo "vm: $id" >&2
+hvn sandbox upload "$id" /work/input "$tmp" >/dev/null
+
+hvn sandbox exec "$id" --input - -- 'bash -se' <<'PREPARE'
+set -uo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update
+apt-get -qq install -y --no-install-recommends ffmpeg jq ripgrep iproute2 >/dev/null
+curl -fsSL https://astral.sh/uv/0.14.0/install.sh | UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+chown -R ubuntu:ubuntu /work/input
+PREPARE
+
+# The verifier runs as a normal user. Only setup needs package downloads.
+printf -v verify '%q ' bash .agents/skills/verify-transcribe/scripts/verify.sh "$@"
+guest='set -euo pipefail
+cd ~
+git clone -q /work/input/source.bundle transcribe
+cd transcribe
+test "$(git rev-parse HEAD)" = "$1"
+if [[ -s /work/input/changes.patch ]]; then git apply /work/input/changes.patch; fi
+uv sync --locked --extra host
+mkdir -p .audit
+exec bash -c "$2"'
+printf -v remote 'sudo -Hu ubuntu bash -c %q vm %q %q' "$guest" "$head" "$verify"
+code=0
+hvn sandbox exec "$id" --execution-timeout 40m -- "$remote" || code=$?
+case $1 in
+    --fast|--doctor) ;;
+    *)
+        dest=$(mktemp -d .audit/heaven-XXXXXXXX)
+        hvn sandbox download "$id" /home/ubuntu/transcribe/.audit "$dest" >&2
+        echo "vm: local proof in $dest" >&2 ;;
+esac
+exit "$code"

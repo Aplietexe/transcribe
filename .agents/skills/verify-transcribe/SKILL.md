@@ -9,6 +9,14 @@ Prove `transcribe` behavior by building the wheel, checking static and suppressi
 
 Read the [feature map](features/README.md) first and pick every feature affected by the change.
 
+## Run on Heaven
+
+Use `scripts/vm` from the Git root for offline Linux verification. It runs
+this verifier in a disposable guest and copies the evidence back to
+`.audit/heaven-*/`. Stage new source files before syncing. The manual build
+and inspection commands below are for the isolated guest. Do not send
+credentials, live fixtures or personal recordings to Heaven.
+
 ## Build & Launch
 
 `transcribe` ships a single pure-Python wheel (`dist/transcribe_filter-*.whl`) installed in two modes: client-only on `pc`/`mac` (no `modal`) and `[host]` on `wsl` (`modal==1.7.1`). "Build & launch" means building a fresh wheel, auditing its `RECORD` (no `tests/`, `workers/`, `probes/`, `skill/`, or `.audit/`), and exercising isolated installed venvs inside disposable `HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` directories:
@@ -24,34 +32,34 @@ sha256sum dist/transcribe_filter-*.whl
 
 ## Doctor
 
-Run this read-only preflight before driving or whenever a run behaves unexpectedly:
+To diagnose a setup failure, run the preflight in a separate guest.
 
 ```sh
-bash .agents/skills/verify-transcribe/scripts/verify.sh --doctor
+scripts/vm --doctor
 ```
 
-It checks (read-only; never waits or mutates state):
+The preflight inspects the following inside the fresh guest.
 - `uv`, `python3`, `git`, `.venv`, and whether `.t3/setup-running` or `.t3/setup-failed` is present.
-- Built `dist/transcribe_filter-*.whl` presence, SHA-256 digest, and `RECORD` cleanliness.
+- Wheel SHA-256 and `RECORD` cleanliness when a wheel is present. A fresh doctor-only guest has no wheel.
 - Host test dependencies: `ffmpeg`, `ffprobe`, `jq`, `rg`, and unprivileged `unshare -Urn` (with `ip link set lo up`).
 - All three lockfiles (`uv.lock`, `workers/ocr/uv.lock`, `workers/speech/uv.lock`).
 
 ## Drive
 
-Use the helper script for repeatable runs with persisted evidence in `.audit/proof-<slug>/`:
+Use the helper script for repeatable runs with persisted evidence in `.audit/heaven-*/proof-<slug>/`:
 
 ```sh
-# Fast local gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
-bash .agents/skills/verify-transcribe/scripts/verify.sh --fast
+# Fast gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
+scripts/vm --fast
 
-# One mapped feature with persisted evidence in .audit/proof-<feature>-<ts>/
-bash .agents/skills/verify-transcribe/scripts/verify.sh --feature cache-and-dedup
+# One mapped feature with persisted evidence in .audit/heaven-*/proof-<feature>-<ts>/
+scripts/vm --feature cache-and-dedup
 
 # Full offline suite inside unshare -Urn (outbound blocked) + installed-wheel system tests
-bash .agents/skills/verify-transcribe/scripts/verify.sh --full
+scripts/vm --full
 
 # Full CI parity: static + wheel audit + full offline suite (coverage + skipped == 0) + 14-mutant gate
-bash .agents/skills/verify-transcribe/scripts/verify.sh --extended
+scripts/vm --extended
 ```
 
 Supported `--feature` IDs (see [features/README.md](features/README.md)):
@@ -66,7 +74,7 @@ For a bug fix or bespoke repro, install the built wheel into a disposable `mktem
 
 ## Evidence
 
-Store proof artifacts in `.audit/proof-<slug>/` (gitignored, preserved across cleanup). Every verification report must include:
+Store proof artifacts in `.audit/heaven-*/proof-<slug>/` (gitignored, preserved across cleanup). Every verification report must include:
 
 1. **Commit SHA, clean tree, & wheel digest:** `git rev-parse HEAD`, `tree: clean` from `verify.sh` (never attribute dirty-tree proof to a commit SHA), plus `sha256sum dist/transcribe_filter-*.whl`.
 2. **Feature IDs & exact commands run:** literal commands and exit codes.
@@ -75,7 +83,7 @@ Store proof artifacts in `.audit/proof-<slug>/` (gitignored, preserved across cl
 
 ## Cleanup
 
-Clean up only resources owned by your run; **never delete `.audit/proof-<slug>/`**.
+Clean up only resources owned by your run; **never delete `.audit/heaven-*/proof-<slug>/`**.
 
 - **Processes:** kill only PIDs you spawned. Never run `pkill -f transcribe`, `pgrep | kill`, or kill by binary name/path.
-- **Temp state:** remove only your private `mktemp -d` scratch directories after copying proof logs into `.audit/proof-<slug>/`.
+- **Temp state:** remove only your private `mktemp -d` scratch directories after copying proof logs into `.audit/heaven-*/proof-<slug>/`.

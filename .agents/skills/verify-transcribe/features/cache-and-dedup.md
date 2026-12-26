@@ -23,7 +23,7 @@ Preconditions:
 - `verify.sh --doctor` passes with `.venv` and `unshare -Urn`.
 - Fresh wheel built in `dist/`.
 
-- **Run full cache-and-dedup feature suite.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature cache-and-dedup`. Runs `test_model.py`, `test_coordinator.py`, multi-workspace Hypothesis stateful machine (`test_histories.py`), spawned multi-process kill/overlap race tests (`test_races.py`), deterministic schedules (`test_schedules.py`), and installed-wheel concurrent dedup/recovery (`test_installed.py`) with `skipped == 0`.
+- **Run full cache-and-dedup feature suite.** Execute `scripts/vm --feature cache-and-dedup`. Runs `test_model.py`, `test_coordinator.py`, multi-workspace Hypothesis stateful machine (`test_histories.py`), spawned multi-process kill/overlap race tests (`test_races.py`), deterministic schedules (`test_schedules.py`), and installed-wheel concurrent dedup/recovery (`test_installed.py`) with `skipped == 0`.
 - **Verify bounded 4-page window and sibling-failure stop.** Inspect `test_coordinator.py` in the proof log: peak in-flight concurrency stays at 4, and failing page 3 while page 2 is running stops launching page 5.
 - **Verify private permissions on disk.** Inspect `test_installed.py` (`test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal`): created cache files have `mode & 0o077 == 0`.
 

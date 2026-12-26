@@ -4,12 +4,11 @@
     {
       "name": "Setup Worktree",
       "command": "bash scripts/setup-worktree.sh",
-      "icon": "configure",
-      "runOnWorktreeCreate": true
+      "icon": "configure"
     },
     {
       "name": "Check Fast",
-      "command": "bash .agents/skills/verify-transcribe/scripts/verify.sh --fast",
+      "command": "scripts/vm --fast",
       "icon": "test"
     }
   ]
