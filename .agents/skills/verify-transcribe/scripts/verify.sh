@@ -215,6 +215,7 @@ build_and_audit_wheel() {
     rm -rf dist
     uv build --wheel
     audit_wheel_record
+    scripts/warm-wheel
 }
 
 run_static() {

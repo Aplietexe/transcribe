@@ -99,14 +99,7 @@ jobs:
           name: transcribe-wheel
           path: dist
       - name: Warm uv pip cache for offline wheel installation
-        run: |
-          set -euo pipefail
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          wheel=$(ls dist/transcribe_filter-*.whl)
-          uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o "$tmp/constraints.txt"
-          uv venv --no-project --python .venv/bin/python "$tmp/warm"
-          uv pip install --python "$tmp/warm/bin/python" -c "$tmp/constraints.txt" "${wheel}[host]"
+        run: scripts/warm-wheel
       - name: Run full offline suite and 14-mutant gate inside unshare --net
         run: |
           sudo unshare --net -- bash -euo pipefail -c '

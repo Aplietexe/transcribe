@@ -157,6 +157,7 @@ const TIER3_EXACT_PATHS = new Set([
   "scripts/check-suppressions.py",
   "scripts/setup-worktree.sh",
   "scripts/vm",
+  "scripts/warm-wheel",
   "AGENTS.md",
   "AGENTS.override.md",
   "CLAUDE.md",
@@ -184,6 +185,7 @@ const RULE3_EXACT_PATHS = new Set([
   "scripts/check_mutants.py",
   "scripts/setup-worktree.sh",
   "scripts/vm",
+  "scripts/warm-wheel",
   "AGENTS.md",
   "AGENTS.override.md",
   "CLAUDE.md",
@@ -312,12 +314,12 @@ const deriveFeaturesFromFiles = (
 };
 
 const TIER3_PATHS =
-  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/vm, scripts/t3-workflows/**, .agents/**, .claude/**, .codex/**, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, .github/**";
+  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/vm, scripts/warm-wheel, scripts/t3-workflows/**, .agents/**, .claude/**, .codex/**, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, .github/**";
 
 const HARD_STOP_RULES = [
   "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: ignore, # ruff: file-ignore, # ruff: disable, # isort: skip*, # fmt: off/skip, # yapf: disable/enable, @no_type_check, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, .ignore/.gitignore hiding tracked files, or pyproject.toml suppressions), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
   "2. Unrequested breaking changes to CLI flags, Markdown/JSONL schema, cache keys, TR01 wire protocol, $0 spend-cap checks, or [[rule]] scope enforcement.",
-  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/vm, scripts/t3-workflows/, .agents/, .claude/, .codex/, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
+  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/vm, scripts/warm-wheel, scripts/t3-workflows/, .agents/, .claude/, .codex/, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
   "4. Any action touching live Modal workspaces (deployments, GPU runs, billing), ~/.config/transcribe, ~/.modal.toml, ~/.cache/transcribe, or fleet installs (~/.local/bin/transcribe).",
   "5. Production Python file crossing 1,000 lines without explicit justification, or material scope creep.",
 ].join("\n");
