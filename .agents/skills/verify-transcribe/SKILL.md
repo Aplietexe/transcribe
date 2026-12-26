@@ -32,27 +32,27 @@ sha256sum dist/transcribe_filter-*.whl
 
 ## Doctor
 
-Run this read-only preflight before driving or whenever a run behaves unexpectedly:
+To diagnose a setup failure, run the preflight in a separate guest.
 
 ```sh
 scripts/vm --doctor
 ```
 
-It checks (read-only; never waits or mutates state):
+The preflight inspects the following inside the fresh guest.
 - `uv`, `python3`, `git`, `.venv`, and whether `.t3/setup-running` or `.t3/setup-failed` is present.
-- Built `dist/transcribe_filter-*.whl` presence, SHA-256 digest, and `RECORD` cleanliness.
+- Wheel SHA-256 and `RECORD` cleanliness when a wheel is present. A fresh doctor-only guest has no wheel.
 - Host test dependencies: `ffmpeg`, `ffprobe`, `jq`, `rg`, and unprivileged `unshare -Urn` (with `ip link set lo up`).
 - All three lockfiles (`uv.lock`, `workers/ocr/uv.lock`, `workers/speech/uv.lock`).
 
 ## Drive
 
-Use the helper script for repeatable runs with persisted evidence in `.audit/proof-<slug>/`:
+Use the helper script for repeatable runs with persisted evidence in `.audit/heaven-*/proof-<slug>/`:
 
 ```sh
-# Fast local gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
+# Fast gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
 scripts/vm --fast
 
-# One mapped feature with persisted evidence in .audit/proof-<feature>-<ts>/
+# One mapped feature with persisted evidence in .audit/heaven-*/proof-<feature>-<ts>/
 scripts/vm --feature cache-and-dedup
 
 # Full offline suite inside unshare -Urn (outbound blocked) + installed-wheel system tests
@@ -74,7 +74,7 @@ For a bug fix or bespoke repro, install the built wheel into a disposable `mktem
 
 ## Evidence
 
-Store proof artifacts in `.audit/proof-<slug>/` (gitignored, preserved across cleanup). Every verification report must include:
+Store proof artifacts in `.audit/heaven-*/proof-<slug>/` (gitignored, preserved across cleanup). Every verification report must include:
 
 1. **Commit SHA, clean tree, & wheel digest:** `git rev-parse HEAD`, `tree: clean` from `verify.sh` (never attribute dirty-tree proof to a commit SHA), plus `sha256sum dist/transcribe_filter-*.whl`.
 2. **Feature IDs & exact commands run:** literal commands and exit codes.
@@ -83,7 +83,7 @@ Store proof artifacts in `.audit/proof-<slug>/` (gitignored, preserved across cl
 
 ## Cleanup
 
-Clean up only resources owned by your run; **never delete `.audit/proof-<slug>/`**.
+Clean up only resources owned by your run; **never delete `.audit/heaven-*/proof-<slug>/`**.
 
 - **Processes:** kill only PIDs you spawned. Never run `pkill -f transcribe`, `pgrep | kill`, or kill by binary name/path.
-- **Temp state:** remove only your private `mktemp -d` scratch directories after copying proof logs into `.audit/proof-<slug>/`.
+- **Temp state:** remove only your private `mktemp -d` scratch directories after copying proof logs into `.audit/heaven-*/proof-<slug>/`.

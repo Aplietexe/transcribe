@@ -23,7 +23,7 @@ Preconditions:
 - No manual override points `HOME`, `XDG_CONFIG_HOME`, or `XDG_CACHE_HOME` at real `~/.config/transcribe` or `~/.cache/transcribe`.
 
 - **Run full billing-and-policy feature suite.** Execute `scripts/vm --feature billing-and-policy`. Unit billing/config suites, real-SDK loopback gRPC billing/identity tests (`test_provider.py`), and installed-wheel policy/spend/cache-hit tests (`test_installed.py`) all pass inside `unshare -Urn` with `skipped == 0`.
-- **Verify zero Modal contact on policy refusal and full cache hit.** Inspect `.audit/proof-billing-and-policy-*/run.log` for `test_installed.py`: `FakeModalServer.service.lookups` and `billing_reads` stay at 0 on `allow = []` refusal and on zero-credential cache replay.
+- **Verify zero Modal contact on policy refusal and full cache hit.** Inspect `.audit/heaven-*/proof-billing-and-policy-*/run.log` for `test_installed.py`: `FakeModalServer.service.lookups` and `billing_reads` stay at 0 on `allow = []` refusal and on zero-credential cache replay.
 - **Verify exit 75 vs. 77 split.** Inspect `test_provider.py` (`test_connect_remaining_and_identity_mismatch`): gRPC `UNAVAILABLE` during connect or billing yields exit `75`, while `PERMISSION_DENIED`, wrong workspace name, or non-zero `billed_cost` yields exit `77`.
 
 ## Gotchas

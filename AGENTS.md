@@ -42,10 +42,11 @@ If Heaven is unavailable, report the blocker and continue light work.
 
 Each invocation uses a fresh Medium sandbox with a two-minute idle pause,
 a 45-minute hard stop and deletion on exit. Batch work into one verification
-run. Use the printed sandbox ID to check cleanup after interruption. Keep
-the saved Heaven login intact. Full, extended and feature checks download
-their proof to a fresh directory under `.audit/` before cleanup. An isolated
-guest can install tools. It must never use a live Modal workspace.
+run. After an interruption, check cleanup by the printed ID or, if creation
+was interrupted, look up the printed name in `hvn sandbox list`. Keep the
+saved Heaven login intact. Full, extended and feature checks download
+proof to `.audit/heaven-*/proof-*/` before cleanup. An isolated guest can
+install tools. It must never use a live Modal workspace.
 
 ## Verification
 
