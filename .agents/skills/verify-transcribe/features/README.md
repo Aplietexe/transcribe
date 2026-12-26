@@ -6,12 +6,12 @@ This directory is the maintained source for verifying the user-facing guarantees
 
 - Build a fresh wheel with `rm -rf dist && uv build --wheel` and record its `sha256sum`.
 - Drive only the freshly built `dist/transcribe_filter-*.whl` in isolated temporary venvs (never `~/.local/bin/transcribe`).
-- Run `bash .agents/skills/verify-transcribe/scripts/verify.sh --doctor` and verify `uv`, `python3`, `ffmpeg`, `ffprobe`, `jq`, `rg`, `.venv`, and unprivileged `unshare -Urn` with `lo` up.
+- Run `scripts/vm --doctor` and verify `uv`, `python3`, `ffmpeg`, `ffprobe`, `jq`, `rg`, `.venv`, and unprivileged `unshare -Urn` with `lo` up.
 - Keep every automated run inside disposable `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` directories. Never touch `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe`, or live Modal deployments.
 
 ## Driving conventions
 
-- Prefer `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature <id>` (with `--extended` for Tier 3 changes) so wheel digests, doctor output, JUnit counts, and logs persist in `.audit/proof-<slug>/`.
+- Prefer `scripts/vm --feature <id>` (with `--extended` for Tier 3 changes) so wheel digests, doctor output, JUnit counts, and logs persist in `.audit/proof-<slug>/`.
 - Treat every command and test selector as literal. Keep quoted names and flags unchanged.
 - For bespoke repros against the built wheel, always observe both CLI output (stdout/stderr/exit code) and an independent external effect (`FakeModalServer.service.accepted` count, on-disk cache JSON and permissions, or outbound-blocked socket check).
 - Remove temporary fixtures on teardown, never `.audit/proof-<slug>/`.

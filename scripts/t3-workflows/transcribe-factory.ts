@@ -156,6 +156,7 @@ const TIER3_EXACT_PATHS = new Set([
   "scripts/check_mutants.py",
   "scripts/check-suppressions.py",
   "scripts/setup-worktree.sh",
+  "scripts/vm",
   "AGENTS.md",
   "AGENTS.override.md",
   "CLAUDE.md",
@@ -182,6 +183,7 @@ const RULE3_EXACT_PATHS = new Set([
   "scripts/check-suppressions.py",
   "scripts/check_mutants.py",
   "scripts/setup-worktree.sh",
+  "scripts/vm",
   "AGENTS.md",
   "AGENTS.override.md",
   "CLAUDE.md",
@@ -310,12 +312,12 @@ const deriveFeaturesFromFiles = (
 };
 
 const TIER3_PATHS =
-  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/t3-workflows/**, .agents/**, .claude/**, .codex/**, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, .github/**";
+  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/vm, scripts/t3-workflows/**, .agents/**, .claude/**, .codex/**, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, .github/**";
 
 const HARD_STOP_RULES = [
   "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: ignore, # ruff: file-ignore, # ruff: disable, # isort: skip*, # fmt: off/skip, # yapf: disable/enable, @no_type_check, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, .ignore/.gitignore hiding tracked files, or pyproject.toml suppressions), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
   "2. Unrequested breaking changes to CLI flags, Markdown/JSONL schema, cache keys, TR01 wire protocol, $0 spend-cap checks, or [[rule]] scope enforcement.",
-  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/t3-workflows/, .agents/, .claude/, .codex/, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
+  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/vm, scripts/t3-workflows/, .agents/, .claude/, .codex/, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
   "4. Any action touching live Modal workspaces (deployments, GPU runs, billing), ~/.config/transcribe, ~/.modal.toml, ~/.cache/transcribe, or fleet installs (~/.local/bin/transcribe).",
   "5. Production Python file crossing 1,000 lines without explicit justification, or material scope creep.",
 ].join("\n");
@@ -420,7 +422,7 @@ const transcribeFactory = workflow(
             `Required steps before submitting your return object:`,
             `1. Respect .t3/setup-running before invoking uv.`,
             `2. Keep the change minimal and idiomatic. Update skill/SKILL.md if CLI behavior changed. Run /deslop and strip redundant comments.`,
-            `3. Run: bash .agents/skills/verify-transcribe/scripts/verify.sh --fast`,
+            `3. Run: scripts/vm --fast`,
             `4. Idempotency check before creating a PR: run \`gh pr list --state open --json number,url,headRefName,title\` to check whether an earlier attempt already opened a PR for this task or source issue. If one exists, fetch and continue on that branch and update that PR instead of opening a duplicate. Otherwise commit on a descriptive branch (never main), push, and open a non-draft PR targeting main using .github/pull_request_template.md with exact commands and observed outputs. Return the full https://github.com/.../pull/<n> URL in prUrl.`,
             `5. Check these hard-stop rules and set hardStopTriggered=true if any apply:\n${HARD_STOP_RULES}`,
           ]
@@ -505,16 +507,16 @@ const transcribeFactory = workflow(
           );
           const verifyCmd =
             effectiveTier === "tier3"
-              ? "bash .agents/skills/verify-transcribe/scripts/verify.sh --extended"
+              ? "scripts/vm --extended"
               : effectiveTier === "tier2" && !needsFullFallback && combinedFeatures.length > 0
                 ? combinedFeatures
                     .map(
-                      (f) => `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature ${f}`,
+                      (f) => `scripts/vm --feature ${f}`,
                     )
                     .join(" && ")
                 : effectiveTier === "tier2"
-                  ? "bash .agents/skills/verify-transcribe/scripts/verify.sh --full"
-                  : "bash .agents/skills/verify-transcribe/scripts/verify.sh --fast";
+                  ? "scripts/vm --full"
+                  : "scripts/vm --fast";
 
           const verified = yield* agent(`verify-codex-r${round}`, {
             project: PROJECT,
@@ -530,7 +532,7 @@ const transcribeFactory = workflow(
               `PR: ${prUrl}`,
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
-              `Current risk tier: ${effectiveTier} (independently assess git diff --name-status origin/main...${currentHeadSha}: classify as tier3 if it touches or renames ${TIER3_PATHS}, and if you upgrade to tier3 run verify.sh --extended immediately).`,
+              `Current risk tier: ${effectiveTier} (independently assess git diff --name-status origin/main...${currentHeadSha}: classify as tier3 if it touches or renames ${TIER3_PATHS}, and if you upgrade to tier3 run scripts/vm --extended immediately).`,
               currentChangedFiles.length > 0
                 ? `Changed files from forge (${currentChangedFiles.length}): ${currentChangedFiles.join(", ")}`
                 : "",
@@ -665,7 +667,7 @@ const transcribeFactory = workflow(
               `  Proof notes: ${audited.value.proofNotes}`,
               `  Summary: ${audited.value.summary}`,
               ``,
-              `Verify each finding against the code, fix every valid blocker/should without scope creep, run verify.sh --fast, update the PR body if needed, and push to ${impl.value.branch}.`,
+              `Verify each finding against the code, fix every valid blocker/should without scope creep, run scripts/vm --fast, update the PR body if needed, and push to ${impl.value.branch}.`,
             ].join("\n"),
             returns: FixResult,
           });

@@ -35,7 +35,7 @@ Classify the change by the **highest-risk file touched**:
    - Implement the smallest design that fixes the root cause. Keep permanent tests to the keep-bar; capture ephemeral proof for bespoke repros.
 2. **Pre-review hygiene (Tier 2–3):**
    - Run `/deslop` and strip redundant comments (using `comment-sicko` or directly) on the branch diff.
-   - Run `bash .agents/skills/verify-transcribe/scripts/verify.sh --fast` and confirm zero errors.
+   - Run `scripts/vm --fast` and confirm zero errors.
 3. **Cross-model review & independent verification:**
    - Call `orchestrator_capabilities` once per thread. Follow the family and provider rules in `.agents/skills/cross-review/SKILL.md` (classify independence by model family, never run a non-Gemini model on `antigravity`, and authorize read-only subagents in reviewer briefs).
    - Run the tier's required cross-model review lanes from the table above.

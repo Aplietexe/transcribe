@@ -39,7 +39,7 @@ Use for Tier 1–2 changes, or after fixing findings from `/thermos` or `/interr
 - **After each round:**
   - Verify every finding against the actual code before editing. Fix real `blocker` and `should` findings; record concise technical rebuttals for any false positive.
   - **Scope-creep guard:** If review-driven fixes materially bloat the diff (e.g., >50% net line growth outside tests, or a production file crossing 1,000 lines without justification), stop the loop and surface the tradeoff to the user instead of spiraling.
-  - Re-run `bash .agents/skills/verify-transcribe/scripts/verify.sh --fast` after every edit round before starting the next review round.
+  - Re-run `scripts/vm --fast` after every edit round before starting the next review round.
 - **Exit:** Stop when the reviewer returns `APPROVE` on the exact `<HEAD>` SHA (0 open `blocker`, 0 open `should`), or when the round budget is exhausted (downgrade to human review).
 
 ### 2. Council Mode (`council` / 3-family audit)

@@ -10,7 +10,7 @@ Offline quality evaluation (`tests/eval/test_quality_replay.py`) verifies OCR an
 
 ## How to get to it (user POV)
 
-- Run `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature eval-and-mutants` or `--extended`.
+- Run `scripts/vm --feature eval-and-mutants` or `--extended`.
 - Run `.venv/bin/python scripts/check_mutants.py` directly after modifying core invariants or tests.
 
 ## Driving it with verify-transcribe
@@ -19,7 +19,7 @@ Preconditions:
 
 - `.venv` synced and `unshare -Urn` available.
 
-- **Run eval replay and all 14 critical mutants.** Execute `bash .agents/skills/verify-transcribe/scripts/verify.sh --feature eval-and-mutants`. All 5 eval tests pass (`skipped == 0`) and `scripts/check_mutants.py` prints `KILLED:` for every mutant followed by `All 14 critical mutants killed.`.
+- **Run eval replay and all 14 critical mutants.** Execute `scripts/vm --feature eval-and-mutants`. All 5 eval tests pass (`skipped == 0`) and `scripts/check_mutants.py` prints `KILLED:` for every mutant followed by `All 14 critical mutants killed.`.
 - **Inspect surviving mutants immediately.** If a refactor changes a target line in `src/`, update the corresponding `Mutant` pattern in `scripts/check_mutants.py` rather than deleting or weakening the mutant.
 
 ## Gotchas

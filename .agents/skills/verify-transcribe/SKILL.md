@@ -9,6 +9,14 @@ Prove `transcribe` behavior by building the wheel, checking static and suppressi
 
 Read the [feature map](features/README.md) first and pick every feature affected by the change.
 
+## Run on Heaven
+
+Use `scripts/vm` from the Git root for offline Linux verification. It runs
+this verifier in a disposable guest and copies the evidence back to
+`.audit/heaven-*/`. Stage new source files before syncing. The manual build
+and inspection commands below are for the isolated guest. Do not send
+credentials, live fixtures or personal recordings to Heaven.
+
 ## Build & Launch
 
 `transcribe` ships a single pure-Python wheel (`dist/transcribe_filter-*.whl`) installed in two modes: client-only on `pc`/`mac` (no `modal`) and `[host]` on `wsl` (`modal==1.7.1`). "Build & launch" means building a fresh wheel, auditing its `RECORD` (no `tests/`, `workers/`, `probes/`, `skill/`, or `.audit/`), and exercising isolated installed venvs inside disposable `HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME` directories:
@@ -27,7 +35,7 @@ sha256sum dist/transcribe_filter-*.whl
 Run this read-only preflight before driving or whenever a run behaves unexpectedly:
 
 ```sh
-bash .agents/skills/verify-transcribe/scripts/verify.sh --doctor
+scripts/vm --doctor
 ```
 
 It checks (read-only; never waits or mutates state):
@@ -42,16 +50,16 @@ Use the helper script for repeatable runs with persisted evidence in `.audit/pro
 
 ```sh
 # Fast local gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
-bash .agents/skills/verify-transcribe/scripts/verify.sh --fast
+scripts/vm --fast
 
 # One mapped feature with persisted evidence in .audit/proof-<feature>-<ts>/
-bash .agents/skills/verify-transcribe/scripts/verify.sh --feature cache-and-dedup
+scripts/vm --feature cache-and-dedup
 
 # Full offline suite inside unshare -Urn (outbound blocked) + installed-wheel system tests
-bash .agents/skills/verify-transcribe/scripts/verify.sh --full
+scripts/vm --full
 
 # Full CI parity: static + wheel audit + full offline suite (coverage + skipped == 0) + 14-mutant gate
-bash .agents/skills/verify-transcribe/scripts/verify.sh --extended
+scripts/vm --extended
 ```
 
 Supported `--feature` IDs (see [features/README.md](features/README.md)):

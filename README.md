@@ -89,7 +89,14 @@ Callers already waiting for a failed request receive the same terminal error. A 
 
 ## Verify a change
 
-Run the offline checks from the root after installing development dependencies.
+For development on Heaven, run `scripts/vm --fast` or `scripts/vm --extended`
+from the Git root with the Heaven CLI signed in. Review tracked changes
+and stage new source files first. Linux CI also runs on Heaven. The Windows
+and macOS client jobs use native GitHub runners. This leaves the production
+Modal workspaces, GPU workers and shared cache unchanged.
+
+To reproduce the offline checks inside a prepared Linux environment, run
+these commands from the root after installing development dependencies.
 
 ```sh
 uv build --wheel

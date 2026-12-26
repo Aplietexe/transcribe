@@ -382,7 +382,7 @@ case "$MODE" in
     fast)
         wait_for_worktree_setup
         run_static
-        .venv/bin/pytest --no-cov tests/unit tests/eval -q
+        run_isolated .venv/bin/pytest --no-cov tests/unit tests/eval -q
         ;;
     full)
         resolve_evidence_dir "full"

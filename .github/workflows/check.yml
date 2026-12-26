@@ -15,7 +15,7 @@ permissions:
 jobs:
   static:
     name: Static checks
-    runs-on: ubuntu-latest
+    runs-on: heaven-small
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,7 @@ jobs:
 
   wheel:
     name: Build & audit wheel
-    runs-on: ubuntu-latest
+    runs-on: heaven-small
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +85,7 @@ jobs:
   offline-linux:
     name: Offline Linux suite & mutants
     needs: [wheel]
-    runs-on: ubuntu-latest
+    runs-on: heaven-medium
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -212,7 +212,7 @@ jobs:
     name: Check
     if: ${{ always() }}
     needs: [static, wheel, offline-linux, offline-client-matrix]
-    runs-on: ubuntu-latest
+    runs-on: heaven-small
     timeout-minutes: 5
     steps:
       - name: Require every job to pass
