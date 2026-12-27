@@ -18,7 +18,8 @@ Options:
   --extended                With --feature, expand the run to the full suite with coverage
   --no-build                Reuse a wheel for --feature diagnostics only (no commit proof)
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
-  --evidence-dir <path>     Save new reports outside dist/ (relative to your working directory)
+  --evidence-dir <path>     Save reports outside src/ and dist/ (relative to your working directory)
+                            Defaults to .audit/proof-<mode>-<ts> or .audit/diagnostic-<id>-<ts> with --no-build
   -h, --help                Show this help
 
 Feature IDs:
@@ -73,11 +74,8 @@ while [[ $# -gt 0 ]]; do
         --evidence-dir)
             shift
             [[ -n "${1:-}" ]] || { echo "ERROR: --evidence-dir requires a path" >&2; exit 2; }
-            EVIDENCE_DIR=$(realpath -m -- "$1")
-            if [[ "$EVIDENCE_DIR/" == "$ROOT/dist/"* ]]; then
-                echo "ERROR: choose an evidence directory outside the wheel build directory" >&2
-                exit 2
-            fi
+            EVIDENCE_DIR="$1"
+            [[ "$1" == /* ]] || EVIDENCE_DIR="$PWD/$1"
             ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -240,11 +238,16 @@ run_suite() {
             header+=$'\ntree: clean'
         fi
     fi
-    local evidence_dir="${EVIDENCE_DIR:-$ROOT/.audit/$kind-$label-$(date +%Y%m%d-%H%M%S)}"
+    local evidence_dir
+    evidence_dir=$(realpath -m -- "${EVIDENCE_DIR:-$ROOT/.audit/$kind-$label-$(date +%Y%m%d-%H%M%S)}")
+    if [[ "$evidence_dir/" == "$ROOT/src/"* || "$evidence_dir/" == "$ROOT/dist/"* ]]; then
+        echo "ERROR: choose an evidence directory outside src/ and dist/" >&2
+        return 2
+    fi
     mkdir -p "$evidence_dir"
     local log="$evidence_dir/run.log"
     local junit="$evidence_dir/junit.xml"
-    if [[ -e "$junit" || -L "$junit" ]] || ! (set -o noclobber; : > "$log"); then
+    if [[ -e "$junit" || -L "$junit" || -e "$log" ]] || ! (set -o noclobber; : > "$log"); then
         echo "ERROR: choose a writable directory with no prior reports: $evidence_dir" >&2
         return 1
     fi
