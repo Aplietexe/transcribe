@@ -203,7 +203,7 @@ def open_image(path: Path) -> Generator[Image.Image]:
         raise
     except Image.DecompressionBombError:
         raise Failure("the image is too large to decode safely", 2) from None
-    except (OSError, ValueError) as error:
+    except (OSError, SyntaxError, TypeError, ValueError) as error:
         if isinstance(error, OSError) and error.errno is not None:
             raise
         raise Failure(f"cannot decode the image: {error}", 2) from None
@@ -239,7 +239,13 @@ def load_image(path: Path) -> Image.Image:
             width = min(width, PIXELS // height)
         else:
             height = min(height, PIXELS // width)
-        picture.thumbnail((width, height))
+        if picture.mode == "I":
+            # Bicubic overshoot and block sums can overflow signed 32-bit samples.
+            picture.thumbnail(
+                (width, height), Image.Resampling.BILINEAR, reducing_gap=None
+            )
+        else:
+            picture.thumbnail((width, height))
         ImageOps.exif_transpose(picture, in_place=True)
     if picture.mode in ("F", "I"):
         lo, hi = picture.getextrema()
