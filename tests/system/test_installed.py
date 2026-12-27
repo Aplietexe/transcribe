@@ -351,16 +351,23 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         assert b"no speech detected" in sil.stderr
 
 
-@pytest.mark.parametrize("status", [0, 1])
-def test_full_disk_never_submits_partial_audio(
-    installed_envs, invoke, tmp_path, status
+@pytest.mark.parametrize(
+    ("status", "error", "message"),
+    [
+        (0, "No space left on device", b"disk space"),
+        (1, "No space left on device", b"disk space"),
+        (0, "Disk quota exceeded", b"cannot write temporary FLAC"),
+    ],
+)
+def test_write_failure_never_submits_partial_audio(
+    installed_envs, invoke, tmp_path, status, error, message
 ):
     write_workspace_config(tmp_path / ".config")
     wav = _make_wav(tmp_path / "voice.wav")
     encoder = tmp_path / "ffmpeg"
     encoder.write_text(
         '#!/bin/sh\nPATH=${PATH#*:} ffmpeg "$@" || exit $?\n'
-        f'echo "Error writing trailer: No space left on device" >&2\nexit {status}\n'
+        f'echo "Error writing trailer: {error}" >&2\nexit {status}\n'
     )
     encoder.chmod(0o755)
     with FakeModalServer(tmp_path) as srv:
@@ -371,7 +378,7 @@ def test_full_disk_never_submits_partial_audio(
             extra_env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
         )
         assert result.returncode == 1 and result.stdout == b""
-        assert b"disk space" in result.stderr
+        assert message in result.stderr
         assert not srv.service.accepted
 
 
