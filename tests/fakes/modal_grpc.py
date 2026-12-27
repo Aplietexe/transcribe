@@ -150,6 +150,7 @@ class _BlobStore:
         self.blobs: dict[str, bytes] = {}
         self.uploads: list[tuple[str, int]] = []
         self.downloads: list[str] = []
+        self.put_attempts: int = 0
         self.fail_put: bool = False
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
@@ -166,6 +167,8 @@ class _BlobStore:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
                 blob_id = self.path.lstrip("/")
+                with store._lock:
+                    store.put_attempts += 1
                 if store.fail_put:
                     self.send_response(503)
                     self.end_headers()
@@ -199,7 +202,11 @@ class _BlobStore:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def stop(self) -> None:

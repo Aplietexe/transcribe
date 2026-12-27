@@ -4,8 +4,12 @@ import asyncio
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import modal
+import modal._utils.async_utils as modal_async_utils
+import modal._utils.blob_utils as modal_blob_utils
+import modal._utils.grpc_utils as modal_grpc_utils
 import pytest
 from grpclib.const import Status
 from modal._serialization import serialize
@@ -19,6 +23,33 @@ from transcribe.model import Failure, Request
 from transcribe.provider import QUEUE_FULL_MESSAGE, ModalAccount, classify_fetch
 
 TODAY = datetime.now(UTC).date()
+
+
+class _FastRetryAsyncio:
+    """Delegate asyncio while collapsing Modal SDK retry backoff sleeps."""
+
+    def __init__(self, *, max_cap_delay: float | None = None) -> None:
+        self._max_cap_delay = max_cap_delay
+
+    async def sleep(self, delay: float, result: Any = None) -> Any:
+        if delay > 0 and (self._max_cap_delay is None or delay <= self._max_cap_delay):
+            delay = 0
+        return await asyncio.sleep(delay, result=result)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+
+@pytest.fixture(autouse=True)
+def _fast_modal_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Collapse Modal SDK retry backoff sleeps without skipping any retry attempts."""
+    fast_all = _FastRetryAsyncio()
+    # modal._utils.async_utils also awaits asyncio.sleep(1e10) as an indefinite sentinel
+    # wait; cap only bounded retry delays so sentinel waits never wake prematurely.
+    fast_retry = _FastRetryAsyncio(max_cap_delay=60.0)
+    monkeypatch.setattr(modal_grpc_utils, "asyncio", fast_all)
+    monkeypatch.setattr(modal_blob_utils, "asyncio", fast_all)
+    monkeypatch.setattr(modal_async_utils, "asyncio", fast_retry)
 
 
 def _route(profile: str = "primary", name: str = "owner") -> Workspace:
@@ -71,6 +102,7 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
                 assert err.value.code == 77
 
             # Transient network outage during connect -> exit 75
+            lookups_before = len(srv.service.lookups)
             srv.service.workspaces["owner"].lookup_error = (
                 Status.UNAVAILABLE,
                 "control plane restarting",
@@ -82,6 +114,7 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
                             _route("primary", "owner"), stack, config_path=toml
                         )
                     assert err.value.code == 75
+                assert len(srv.service.lookups) == lookups_before + 4
             finally:
                 srv.service.workspaces["owner"].lookup_error = None
 
@@ -90,6 +123,7 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
                 acct = await ModalAccount.connect(
                     _route("primary", "owner"), stack, config_path=toml
                 )
+                billing_before = len(srv.service.billing_reads)
                 srv.service.workspaces["owner"].billing_error = (
                     Status.UNAVAILABLE,
                     "billing timeout",
@@ -97,6 +131,7 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
                 with pytest.raises(Failure) as err:
                     await acct.remaining()
                 assert err.value.code == 75
+                assert len(srv.service.billing_reads) == billing_before + 4
 
                 srv.service.workspaces["owner"].billing_error = (
                     Status.PERMISSION_DENIED,
@@ -173,19 +208,23 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch):
                 # Blob PUT failure before FunctionMap -> NotSubmitted(75) with 0 accepted calls
                 if srv.blobs.base_url is not None:
                     before = len(srv.service.accepted)
+                    puts_before = srv.blobs.put_attempts
                     srv.blobs.fail_put = True
                     with pytest.raises(NotSubmitted) as err:
                         await acct.submit(sp_req, big_pcm)
                     assert err.value.code == 75
+                    assert srv.blobs.put_attempts == puts_before + 3
                     assert len(srv.service.accepted) == before
                     srv.blobs.fail_put = False
 
                 # Accept-then-drop-reply -> NOT NotSubmitted (ambiguous!)
                 before = len(srv.service.accepted)
+                attempts_before = len(srv.service.submit_attempts)
                 srv.service.workspaces["owner"].accept_then_drop = True
                 with pytest.raises(Exception) as err:
                     await acct.submit(ocr_req, b"accepted-then-dropped")
                 assert not isinstance(err.value, NotSubmitted)
+                assert len(srv.service.submit_attempts) == attempts_before + 4
                 assert len(srv.service.accepted) == before + 1
                 srv.service.workspaces["owner"].accept_then_drop = False
 
@@ -246,6 +285,7 @@ def test_fetch_real_sdk_result_and_error_classification(tmp_path, monkeypatch):
 
                 # Transient gRPC UNAVAILABLE during fetch -> NOT TerminalFailure (retrievable!)
                 c_trans = await owner.submit(req, b"transient")
+                fetches_before = srv.service.calls[c_trans].fetches
                 srv.service.calls[c_trans].fetch_error = (
                     Status.UNAVAILABLE,
                     "temporary network drop",
@@ -253,6 +293,7 @@ def test_fetch_real_sdk_result_and_error_classification(tmp_path, monkeypatch):
                 with pytest.raises(Exception) as err:
                     await owner.fetch(c_trans)
                 assert not isinstance(err.value, TerminalFailure)
+                assert srv.service.calls[c_trans].fetches == fetches_before + 4
                 # Clearing transient fault retrieves the same call cleanly!
                 srv.service.calls[c_trans].fetch_error = None
                 recovered = await owner.fetch(c_trans)
