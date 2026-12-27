@@ -15,7 +15,6 @@ from decimal import Decimal
 import pytest
 from PIL import Image
 
-from tests.fakes.modal_grpc import FakeModalServer
 from transcribe.cli import transcribe
 from transcribe.host import serve
 from transcribe.model import APP, OCR, OCR_SETTINGS, Request
@@ -400,6 +399,8 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_snapshot_toctou(
 ):
     """End-to-end real OS-pipe duplex cold miss with PYTHONUNBUFFERED=1,
     ambient MODAL_* poison, 0o077 umask check, and real loopback gRPC server."""
+    from tests.fakes.modal_grpc import FakeModalServer
+
     home = tmp_path / "home"
     home.mkdir()
     cfg_dir = home / ".config/transcribe"
