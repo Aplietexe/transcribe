@@ -26,7 +26,7 @@ fi
 
 ## Install
 
-Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Audio travels as one mono 16 kHz PCM stream with a 1 GiB transfer limit, about 9 hours of audio.
+Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Audio travels as one mono 16 kHz PCM stream with a 1 GiB transfer limit, about 9 hours of audio. Allow temporary disk space for a copy of the input and up to 1 GiB of decoded audio on a cache miss.
 
 1. In the checkout on WSL, run `uv sync --locked --extra host` and `uv build --wheel`. Export the exact dependency versions with `uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o constraints.txt`.
 2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.4-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.

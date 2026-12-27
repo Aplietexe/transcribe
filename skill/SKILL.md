@@ -37,6 +37,8 @@ fi
 
 ## Shared cache and timing
 
+The client needs temporary disk space for a copy of the input. On an audio or video cache miss, it also stores up to 1 GiB of decoded audio until the transfer finishes.
+
 `transcribe` dispatches work through `~/.local/bin/transcribe-host` on WSL (`wsl.exe` from `pc`, `ssh -T` from `mac`) and stores raw results in `~/.cache/transcribe` on WSL.
 
 The cache is keyed by file bytes, page number, language, model revision, inference settings, and the workspaces allowed for that folder. Renaming or copying a file reuses the cached result. Requesting `--jsonl` after Markdown, or requesting a subset or superset of pages, skips GPU work for pages already stored. If two agents request overlapping pages at the same time, the second waits on the file lock and receives the first agent's result once the first run finishes.
