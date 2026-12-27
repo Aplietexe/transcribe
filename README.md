@@ -18,9 +18,9 @@ tmp=$(mktemp ./notes.md.XXXXXX) || exit 1
 if transcribe notes.pdf > "$tmp"; then
     mv "$tmp" notes.md
 else
-    status=$?
+    rc=$?
     rm "$tmp"
-    exit "$status"
+    exit "$rc"
 fi
 ```
 

@@ -4,6 +4,8 @@ Read [README.md](README.md) for installation, enrollment, project rules, and exi
 
 ## How to approach a change
 
+See [assumptions.md](assumptions.md) for the assumptions Transcribe relies on.
+
 - State material assumptions and tradeoffs before implementing. If two interpretations would change the CLI, wire protocol, cache key, or billing contract, surface them and ask.
 - Choose the smallest design that solves the actual problem. Point out simpler options. Avoid speculative configuration, trivial single-use helpers, and wrappers that only forward calls.
 - For a bug, ask what made the wrong code easy to write. Find who owns the state, where the invariant belongs, and which other paths can break it. Fix the shared cause, even when that requires a larger refactor.
