@@ -262,10 +262,12 @@ def token_frame_boundaries(
     import numpy as np
 
     frames, classes = emission.shape
-    labels = "".join(c.lower() for c in text).replace(" ", "|")
-    if not labels or len(labels) > frames:
+    if not text or len(text) > frames:
         return []
-    tokens = np.array([dictionary.get(c, classes) for c in labels])
+    # Keep one token per source character even when İ lowers to i plus a dot.
+    tokens = np.array(
+        [dictionary.get(c.lower()[0], classes) for c in text.replace(" ", "|")]
+    )
     # Both pinned torchaudio bundles put blank first. Unknowns score as the
     # best non-blank label at that frame, including for digits and punctuation.
     scores = np.asarray(emission)
