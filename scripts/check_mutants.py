@@ -1,20 +1,29 @@
 """Standing mutation challenge gate: every critical single-line mutant MUST be killed.
 
 Runs against disposable copies of `src/` (never touches the checkout).
-Cost: $0, ~25 seconds.
+Cost: $0.
 """
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 ROOT = Path(__file__).resolve().parents[1]
+JOBS_ENV = "TRANSCRIBE_MUTANT_JOBS"
+_SUITE_PRIORITY: dict[str, int] = {
+    "tests/integration/test_races.py": 0,
+    "tests/integration/test_coordinator.py": 1,
+    "tests/integration/test_transport.py": 2,
+}
 
 
 @dataclass(frozen=True)
@@ -24,6 +33,13 @@ class Mutant:
     old: str
     new: str
     tests: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MutantOutcome:
+    mutant: Mutant
+    status: Literal["killed", "survived", "error"]
+    detail: str = ""
 
 
 MUTANTS: tuple[Mutant, ...] = (
@@ -128,25 +144,98 @@ MUTANTS: tuple[Mutant, ...] = (
 )
 
 
-def main() -> int:
-    survivors: list[str] = []
-    for mutant in MUTANTS:
-        with tempfile.TemporaryDirectory(prefix="transcribe-mutant-") as td:
-            src_copy = Path(td) / "src"
-            shutil.copytree(ROOT / "src", src_copy)
+def _parse_positive_int(raw: str, source: str) -> int:
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"{source} must be a positive integer, got {raw!r}")
+    parsed = int(raw)
+    if parsed < 1:
+        raise ValueError(f"{source} must be a positive integer, got {raw!r}")
+    return parsed
+
+
+def _positive_int_arg(raw: str) -> int:
+    try:
+        return _parse_positive_int(raw, "--jobs")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _resolve_jobs(cli_jobs: int | None) -> int:
+    if cli_jobs is not None:
+        return cli_jobs
+    env_raw = os.environ.get(JOBS_ENV)
+    if env_raw is not None:
+        return _parse_positive_int(env_raw, JOBS_ENV)
+    return min(4, os.cpu_count() or 1)
+
+
+def _temp_parent() -> str | None:
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        return str(shm)
+    return None
+
+
+def _schedule_key(index: int) -> tuple[int, int]:
+    mutant = MUTANTS[index]
+    rank = min(
+        (
+            _SUITE_PRIORITY.get(test, 3 if test.startswith("tests/integration/") else 4)
+            for test in mutant.tests
+        ),
+        default=4,
+    )
+    return (rank, index)
+
+
+def _run_mutant(mutant: Mutant, temp_parent: str | None) -> MutantOutcome:
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="transcribe-mutant-", dir=temp_parent
+        ) as td:
+            td_path = Path(td)
+            src_copy = td_path / "src"
+            shutil.copytree(
+                ROOT / "src",
+                src_copy,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
             target = src_copy / mutant.relpath
             original = target.read_text(encoding="utf-8")
-            assert mutant.old in original, (
-                f"Mutant {mutant.name}: pattern not found in {mutant.relpath}"
-            )
+            if mutant.old not in original:
+                return MutantOutcome(
+                    mutant,
+                    "error",
+                    f"pattern not found in {mutant.relpath}",
+                )
             mutated = original.replace(mutant.old, mutant.new, 1)
-            assert mutated != original
+            if mutated == original:
+                return MutantOutcome(
+                    mutant,
+                    "error",
+                    f"mutation was a no-op in {mutant.relpath}",
+                )
             target.write_text(mutated, encoding="utf-8")
 
             env = dict(os.environ)
-            env["PYTHONPATH"] = f"{src_copy}:{ROOT}"
+            env["PYTHONPATH"] = f"{src_copy}{os.pathsep}{ROOT}"
+            cache_dir = td_path / "pc"
+            basetemp = td_path / "bt"
             run = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-x", "--no-cov", *mutant.tests],
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-x",
+                    "-p",
+                    "no:cov",
+                    "-o",
+                    f"cache_dir={cache_dir}",
+                    "--basetemp",
+                    str(basetemp),
+                    *mutant.tests,
+                ],
                 cwd=ROOT,
                 env=env,
                 capture_output=True,
@@ -154,13 +243,77 @@ def main() -> int:
                 timeout=120,
                 check=False,
             )
-            if run.returncode == 0:
-                print(f"SURVIVED: {mutant.name} ({mutant.relpath})")
-                survivors.append(mutant.name)
-            else:
-                print(f"KILLED:   {mutant.name}")
-    if survivors:
-        print(f"\n{len(survivors)} mutant(s) survived: {', '.join(survivors)}")
+    except subprocess.TimeoutExpired:
+        return MutantOutcome(mutant, "error", "timed out after 120s")
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return MutantOutcome(mutant, "error", f"{type(exc).__name__}: {exc}")
+
+    if run.returncode == 0:
+        return MutantOutcome(mutant, "survived", mutant.relpath)
+    if run.returncode == 1:
+        return MutantOutcome(mutant, "killed")
+    summary = (run.stderr or run.stdout).strip().splitlines()
+    tail = summary[-1] if summary else "no output"
+    return MutantOutcome(
+        mutant,
+        "error",
+        f"pytest exited {run.returncode}: {tail}",
+    )
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run the standing 14-mutant verification gate."
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=_positive_int_arg,
+        default=None,
+        help=(
+            f"Number of parallel workers (overrides {JOBS_ENV}; "
+            "default: min(4, os.cpu_count() or 1))"
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    try:
+        jobs = _resolve_jobs(args.jobs)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    ordered_indices = sorted(range(len(MUTANTS)), key=_schedule_key)
+    temp_parent = _temp_parent()
+    workers = min(jobs, len(MUTANTS))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            i: pool.submit(_run_mutant, MUTANTS[i], temp_parent)
+            for i in ordered_indices
+        }
+        outcomes = [futures[i].result() for i in range(len(MUTANTS))]
+
+    survivors: list[str] = []
+    errors: list[str] = []
+    for outcome in outcomes:
+        if outcome.status == "killed":
+            print(f"KILLED:   {outcome.mutant.name}")
+        elif outcome.status == "survived":
+            print(f"SURVIVED: {outcome.mutant.name} ({outcome.mutant.relpath})")
+            survivors.append(outcome.mutant.name)
+        else:
+            print(f"ERROR:    {outcome.mutant.name} ({outcome.detail})")
+            errors.append(outcome.mutant.name)
+
+    if survivors or errors:
+        if survivors:
+            print(f"\n{len(survivors)} mutant(s) survived: {', '.join(survivors)}")
+        if errors:
+            print(f"\n{len(errors)} mutant(s) errored: {', '.join(errors)}")
         return 1
     print(f"\nAll {len(MUTANTS)} critical mutants killed.")
     return 0

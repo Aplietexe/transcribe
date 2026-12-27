@@ -5,15 +5,19 @@ from __future__ import annotations
 
 import ast
 import io
+import os
 import re
 import subprocess
 import sys
 import tokenize
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "dist", ".audit"}
+PRUNE_DIRS = SKIP_DIRS | {".git"}
+PYTHON_DIRS = frozenset({"src", "scripts", "tests", "workers"})
 STRAY_CONFIG_NAMES = {
     ".ignore",
     "ruff.toml",
@@ -23,7 +27,7 @@ STRAY_CONFIG_NAMES = {
     "mypy.ini",
     "pyrightconfig.json",
 }
-NESTED_GITIGNORE_DIRS = ("src", "tests", "scripts", "workers")
+NESTED_GITIGNORE_DIRS = frozenset({"src", "tests", "scripts", "workers"})
 ALLOWED_RUFF_EXTEND_EXCLUDE = {"probes"}
 REQUIRED_TY_INCLUDES = {"src", "tests", "workers", "scripts"}
 DISALLOWED_OTHER_TOOL_TABLES = ("mypy", "pyright", "flake8", "isort")
@@ -43,20 +47,54 @@ WORKER_GPU_IMPORT_IGNORE = re.compile(r"^#\s*ty:\s*ignore\[import-not-found\]$")
 ALLOWED_WORKER_GPU_FILE = Path("workers/app.py")
 
 
-def _in_skip_dir(path: Path) -> bool:
-    return any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts)
+@dataclass(frozen=True)
+class RepoFiles:
+    python_files: list[Path]
+    pyproject_files: list[Path]
+    stray_configs: list[Path]
+    nested_gitignores: list[Path]
 
 
-def iter_files(base: Path, pattern: str = "*.py") -> list[Path]:
-    if not base.exists():
-        return []
-    found: list[Path] = []
-    for path in sorted(base.rglob(pattern)):
-        if _in_skip_dir(path):
-            continue
-        if path.is_file():
-            found.append(path)
-    return found
+def scan_repo(root: Path = ROOT) -> RepoFiles:
+    python_files: list[Path] = []
+    pyproject_files: list[Path] = []
+    stray_configs: list[Path] = []
+    nested_gitignores: list[Path] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in PRUNE_DIRS)
+        dir_path = Path(dirpath)
+        rel_dir = dir_path.relative_to(root)
+        top = rel_dir.parts[0] if rel_dir.parts else ""
+
+        for name in filenames:
+            if top in PYTHON_DIRS and name.endswith(".py"):
+                path = dir_path / name
+                if path.is_file():
+                    python_files.append(path)
+            elif name == "pyproject.toml":
+                path = dir_path / name
+                if path.is_file():
+                    pyproject_files.append(path)
+            elif name in STRAY_CONFIG_NAMES:
+                path = dir_path / name
+                if path.is_file():
+                    stray_configs.append(path)
+            elif name == ".gitignore" and top in NESTED_GITIGNORE_DIRS:
+                path = dir_path / name
+                if path.is_file():
+                    nested_gitignores.append(path)
+
+    python_files.sort()
+    pyproject_files.sort()
+    stray_configs.sort(key=lambda p: (p.name, p))
+    nested_gitignores.sort()
+    return RepoFiles(
+        python_files=python_files,
+        pyproject_files=pyproject_files,
+        stray_configs=stray_configs,
+        nested_gitignores=nested_gitignores,
+    )
 
 
 def _check_no_type_check_ast(rel: Path, text: str) -> list[str]:
@@ -175,18 +213,16 @@ def check_pyproject(path: Path) -> list[str]:
     return hits
 
 
-def check_stray_configs() -> list[str]:
+def check_stray_configs(files: RepoFiles) -> list[str]:
     hits: list[str] = []
-    for name in sorted(STRAY_CONFIG_NAMES):
-        for path in iter_files(ROOT, name):
-            hits.append(
-                f"{path.relative_to(ROOT)}: standalone linter/typechecker/ignore config is disallowed"
-            )
-    for subdir in NESTED_GITIGNORE_DIRS:
-        for path in iter_files(ROOT / subdir, ".gitignore"):
-            hits.append(
-                f"{path.relative_to(ROOT)}: nested .gitignore inside source/test tree is disallowed"
-            )
+    for path in files.stray_configs:
+        hits.append(
+            f"{path.relative_to(ROOT)}: standalone linter/typechecker/ignore config is disallowed"
+        )
+    for path in files.nested_gitignores:
+        hits.append(
+            f"{path.relative_to(ROOT)}: nested .gitignore inside source/test tree is disallowed"
+        )
     return hits
 
 
@@ -211,20 +247,14 @@ def check_ignored_tracked_files() -> list[str]:
 
 
 def main() -> int:
-    python_files = (
-        iter_files(ROOT / "src")
-        + iter_files(ROOT / "scripts")
-        + iter_files(ROOT / "tests")
-        + iter_files(ROOT / "workers")
-    )
-    pyproject_files = iter_files(ROOT, "pyproject.toml")
+    files = scan_repo(ROOT)
 
     violations: list[str] = []
-    for path in python_files:
+    for path in files.python_files:
         violations.extend(check_python(path))
-    for path in pyproject_files:
+    for path in files.pyproject_files:
         violations.extend(check_pyproject(path))
-    violations.extend(check_stray_configs())
+    violations.extend(check_stray_configs(files))
     violations.extend(check_ignored_tracked_files())
 
     if violations:
@@ -233,7 +263,7 @@ def main() -> int:
             print(f"  {item}", file=sys.stderr)
         return 1
     print(
-        f"suppressions check passed ({len(python_files)} Python files, {len(pyproject_files)} pyproject.toml files)"
+        f"suppressions check passed ({len(files.python_files)} Python files, {len(files.pyproject_files)} pyproject.toml files)"
     )
     return 0
 
