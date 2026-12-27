@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import math
@@ -217,10 +218,14 @@ def test_transparency_becomes_white(tmp_path):
 
 
 @pytest.mark.parametrize("format", ["PNG", "TIFF"])
-def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path, format):
-    Image.new("I;16", (10, 10), 30000).save(tmp_path / "scan", format)
-    scan = decoded(load(tmp_path / "scan")[1])
-    assert scan.getpixel((5, 5)) == (117, 117, 117)
+@pytest.mark.parametrize(("left", "gray"), [(30000, 117), (10000, 39)])
+def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path, format, left, gray):
+    scan = Image.new("I;16", (2, 1))
+    scan.putdata((left, 30000))
+    scan.save(tmp_path / "scan", format)
+    image = decoded(load(tmp_path / "scan")[1])
+    assert image.getpixel((0, 0)) == (gray, gray, gray)
+    assert image.getpixel((1, 0)) == (117, 117, 117)
 
 
 def test_rotated_sixteen_bit_tiff_keeps_its_rows(tmp_path):
@@ -258,17 +263,23 @@ def test_integer_tiff_keeps_distinct_tones(tmp_path, tones):
         ((-1,) * 3, (255,) * 3),
     ],
 )
-def test_unsigned_tiff_keeps_tone_order_and_blank_pages(tmp_path, tones, expected):
+def test_unsigned_tiff_keeps_tone_order_and_blank_pages(
+    tmp_path, monkeypatch, tones, expected
+):
     path = tmp_path / "unsigned.tif"
-    scan = Image.new("I", (3, 1))
-    scan.putdata(tones)
+    scan = Image.new("I", (30, 10))
+    for i, tone in enumerate(tones):
+        scan.paste(tone, (10 * i, 0, 10 * (i + 1), 10))
     scan.save(path)
     # Pillow writes signed samples. Change only the TIFF SampleFormat tag.
     signed = struct.pack("<HHII", 339, 3, 1, 2)
     unsigned = struct.pack("<HHII", 339, 3, 1, 1)
     path.write_bytes(path.read_bytes().replace(signed, unsigned))
+    monkeypatch.setattr(media, "PIXELS", 75)
     image = decoded(load(path)[1])
-    assert image.convert("L").tobytes() == bytes(expected)
+    assert image.size == (15, 5)
+    for x, gray in zip((2, 7, 12), expected):
+        assert image.getpixel((x, 2)) == (gray, gray, gray)
 
 
 @pytest.mark.parametrize("width", [12, 24])
@@ -279,6 +290,16 @@ def test_shrinking_full_range_tiff_keeps_bright_edges(tmp_path, monkeypatch, wid
     monkeypatch.setattr(media, "PIXELS", 6)
     row = decoded(load(tmp_path / "scan")[1]).convert("L").tobytes()
     assert row[:2] == b"\0\0" and row[-2:] == b"\xff\xff"
+
+
+def test_shrinking_float_scan_keeps_mid_gray(tmp_path, monkeypatch):
+    scan = Image.new("F", (20, 20), 0.5)
+    scan.paste(1.0, (10, 0, 20, 20))
+    scan.save(tmp_path / "scan", "TIFF")
+    monkeypatch.setattr(media, "PIXELS", 100)
+    image = decoded(load(tmp_path / "scan")[1])
+    assert near(image, (0, 0), (127, 127, 127))
+    assert image.getpixel((9, 0)) == (255, 255, 255)
 
 
 @pytest.mark.parametrize(
@@ -299,6 +320,16 @@ def test_malformed_png_header_is_an_input_error(tmp_path, monkeypatch, chunk):
     with pytest.raises(Failure, match="image") as err:
         request_for(path)
     assert err.value.code == 2
+
+
+def test_image_read_error_stays_a_filesystem_error(inputs, monkeypatch):
+    def read_error(*args, **kwargs):
+        raise OSError(errno.EIO, "disk read failed")
+
+    monkeypatch.setattr(Image, "open", read_error)
+    with pytest.raises(OSError) as err:
+        request_for(inputs / "photo")
+    assert err.value.errno == errno.EIO
 
 
 def test_phone_jpeg_with_a_gain_map_uses_the_primary_image(tmp_path):
@@ -337,14 +368,21 @@ def test_multiframe_images_are_refused(tmp_path, format):
     assert err.value.code == 2
 
 
-def test_tiff_with_broken_second_frame_is_an_input_error(tmp_path):
+@pytest.mark.parametrize("damage", ["missing-dimensions", "unsupported-compression"])
+def test_tiff_with_broken_second_frame_is_an_input_error(tmp_path, damage):
     path = tmp_path / "fax.tiff"
     page = Image.new("L", (8, 8))
     page.save(path, save_all=True, append_images=[page])
     with TiffImageFile(path) as fax:
         fax.seek(1)
         offset = fax.tag_v2.offset
-    path.write_bytes(path.read_bytes()[:offset] + bytes(6))
+    raw = path.read_bytes()
+    if damage == "missing-dimensions":
+        path.write_bytes(raw[:offset] + bytes(6))
+    else:
+        plain = struct.pack("<HHII", 259, 3, 1, 1)
+        jpeg2000 = struct.pack("<HHII", 259, 3, 1, 34712)
+        path.write_bytes(raw[:offset] + raw[offset:].replace(plain, jpeg2000))
     with pytest.raises(Failure) as err:
         request_for(path)
     assert err.value.code == 2
