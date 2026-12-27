@@ -37,7 +37,7 @@ def _built_wheel() -> Path:
         Path("dist")
         / f"transcribe_filter-{version('transcribe-filter')}-py3-none-any.whl"
     )
-    assert wheel.is_file(), "Run uv build --wheel first"
+    assert wheel.is_file(), "Run ./check"
     return wheel.resolve()
 
 
@@ -58,7 +58,6 @@ def installed_envs(tmp_path_factory):
         [
             "uv",
             "export",
-            "--offline",
             "--locked",
             "--no-dev",
             "--extra",
@@ -83,7 +82,6 @@ def installed_envs(tmp_path_factory):
                 "uv",
                 "pip",
                 "install",
-                "--offline",
                 "-c",
                 str(constraints),
                 "--python",
