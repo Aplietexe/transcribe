@@ -55,6 +55,18 @@ trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 trap 'on_signal HUP' HUP
 
+case "${TRANSCRIBE_SKIP_VENV_SYNC:-0}" in
+    ""|0) ;;
+    1)
+        echo "Skipping .venv sync (TRANSCRIBE_SKIP_VENV_SYNC=1)." | tee -a "$log_file"
+        exit 0
+        ;;
+    *)
+        echo "Invalid TRANSCRIBE_SKIP_VENV_SYNC=${TRANSCRIBE_SKIP_VENV_SYNC} (expected 0 or 1)." | tee -a "$log_file" >&2
+        exit 2
+        ;;
+esac
+
 run_step() {
     step_tmp=$(mktemp)
     "$@" >"$step_tmp" 2>&1 &
@@ -76,7 +88,26 @@ for cmd in uv python3 git; do
     fi
 done
 
-run_step uv sync --directory "$worktree" --locked --extra host
+low_prio=()
+if command -v nice >/dev/null 2>&1 && nice -n 15 true >/dev/null 2>&1; then
+    low_prio+=(nice -n 15)
+fi
+if command -v ionice >/dev/null 2>&1 && ionice -c 3 true >/dev/null 2>&1; then
+    low_prio+=(ionice -c 3)
+fi
+
+uv_sync_cmd=(${low_prio[@]+"${low_prio[@]}"} uv sync --directory "$worktree" --locked --extra host)
+case "${UV_OFFLINE:-}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn])
+        run_step "${uv_sync_cmd[@]}" --offline
+        ;;
+    *)
+        if ! run_step "${uv_sync_cmd[@]}" --offline; then
+            echo "Offline uv sync missed cache; retrying online..." | tee -a "$log_file" >&2
+            run_step "${uv_sync_cmd[@]}"
+        fi
+        ;;
+esac
 
 for opt in ffmpeg ffprobe jq rg; do
     if ! command -v "$opt" >/dev/null 2>&1; then

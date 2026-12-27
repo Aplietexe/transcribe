@@ -52,6 +52,12 @@ Classify the change by the **highest-risk file touched**:
    - Rebase onto `origin/main` and push with `--force-with-lease`.
    - Recompute patch-id after rebase. If `git patch-id` changed, or if `origin/main` touched shared files, callers, any of the three `uv.lock` files, or CI workflows, re-run verification on the new `<HEAD>` SHA before merging.
 
+## Local Compute Guardrails
+
+- **Prefer Heaven offload (`scripts/vm`):** Run `scripts/vm --fast`, `--feature <id>`, `--full`, or `--extended` whenever Heaven is available so wheel builds, `unshare -Urn` tests, and the 14-mutant gate run off the local WSL host. For Tier-2 PRs affecting multiple features, run a single `scripts/vm --full` (or `scripts/vm --extended` when `eval-and-mutants` is affected) instead of chaining multiple `scripts/vm --feature` invocations.
+- **Serialize heavy local runs on 14 GiB WSL:** When falling back to local Linux verification, do not overlap heavy `verify.sh --full` / `--extended` runs or multiple active `transcribe-build` slots on <=16 GiB WSL hosts (`app-t3code-agents.slice` has an ~8.64 GiB `MemoryHigh` cap where concurrent suites trigger 12x-34x memory-reclaim stalls). Sync local worktree venvs via `scripts/setup-worktree.sh` (`nice -n 15 ionice -c 3` and `--offline` first) and keep `TRANSCRIBE_BUILD_LIMIT=1` unless running on a >16 GiB host.
+- **Skip `.venv` sync in read-only review worktrees:** Read-only cross-model review and audit worktrees (`git diff` / `git show` only) do not need a ~158 MiB `.venv`. Avoid running `uv sync` or `scripts/setup-worktree.sh` in read-only worktrees (or set `TRANSCRIBE_SKIP_VENV_SYNC=1` if a setup hook runs).
+
 ## Automatic Hard-Stop Triggers
 
 If **any** condition below occurs, **immediately downgrade `full-send` -> `full-stop`**, state the trigger clearly, call `unwatch_pull_request`, and hand back to the user:

@@ -31,6 +31,30 @@ const PROJECT =
 const EXPECTED_REPO = (process.env.TRANSCRIBE_GITHUB_REPO || "Aplietexe/transcribe").toLowerCase();
 const MAX_REVIEW_ROUNDS = 3;
 
+const GIB = 1024 ** 3;
+const LOW_RAM_LINUX_THRESHOLD_BYTES = 16 * GIB;
+
+const resolveBuildLimit = (
+  rawEnv: string | undefined = process.env.TRANSCRIBE_BUILD_LIMIT,
+  platform: string = NodeOS.platform(),
+  totalMemBytes: number = NodeOS.totalmem(),
+): number => {
+  const trimmed = rawEnv?.trim();
+  if (trimmed) {
+    if (!/^[1-9]\d*$/u.test(trimmed)) {
+      throw new Error(`TRANSCRIBE_BUILD_LIMIT must be a positive integer, got: ${rawEnv}`);
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new Error(`TRANSCRIBE_BUILD_LIMIT must be a positive integer, got: ${rawEnv}`);
+    }
+    return parsed;
+  }
+  return platform === "linux" && totalMemBytes <= LOW_RAM_LINUX_THRESHOLD_BYTES ? 1 : 2;
+};
+
+const BUILD_LIMIT = resolveBuildLimit();
+
 const PR_URL_PATTERN = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/u;
 const HTTP_URL_PATTERN = /^https?:\/\/.+$/u;
 
@@ -313,6 +337,24 @@ const deriveFeaturesFromFiles = (
   return { features: Array.from(found), needsFullFallback };
 };
 
+const selectVerifyCommand = (
+  effectiveTier: RiskTierValue,
+  combinedFeatures: ReadonlyArray<FeatureIdValue>,
+  needsFullFallback: boolean,
+): string => {
+  if (effectiveTier === "tier3") {
+    return "scripts/vm --extended";
+  }
+  if (effectiveTier === "tier2") {
+    const includesMutants = combinedFeatures.includes("eval-and-mutants");
+    if (!needsFullFallback && combinedFeatures.length === 1) {
+      return `scripts/vm --feature ${combinedFeatures[0]}`;
+    }
+    return includesMutants ? "scripts/vm --extended" : "scripts/vm --full";
+  }
+  return "scripts/vm --fast";
+};
+
 const TIER3_PATHS =
   "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/vm, scripts/warm-wheel, scripts/t3-workflows/**, .agents/**, .claude/**, .codex/**, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, .github/**";
 
@@ -397,9 +439,11 @@ const transcribeFactory = workflow(
     }
 
     // Hold a build slot only during active implement/review/fix work, never across 3-day human asks.
+    // Default to 1 concurrent build on <=16 GiB Linux/WSL hosts to avoid cgroup memory-reclaim thrashing
+    // (override with TRANSCRIBE_BUILD_LIMIT).
     const buildResult = yield* within(
       "transcribe-build",
-      { limit: 2 },
+      { limit: BUILD_LIMIT },
       Effect.gen(function* () {
         const impl = yield* agent("implement", {
           project: PROJECT,
@@ -507,18 +551,7 @@ const transcribeFactory = workflow(
           const combinedFeatures = Array.from(
             new Set<FeatureIdValue>([...deterministicDerivedFeatures, ...impl.value.affectedFeatures]),
           );
-          const verifyCmd =
-            effectiveTier === "tier3"
-              ? "scripts/vm --extended"
-              : effectiveTier === "tier2" && !needsFullFallback && combinedFeatures.length > 0
-                ? combinedFeatures
-                    .map(
-                      (f) => `scripts/vm --feature ${f}`,
-                    )
-                    .join(" && ")
-                : effectiveTier === "tier2"
-                  ? "scripts/vm --full"
-                  : "scripts/vm --fast";
+          const verifyCmd = selectVerifyCommand(effectiveTier, combinedFeatures, needsFullFallback);
 
           const verified = yield* agent(`verify-codex-r${round}`, {
             project: PROJECT,
@@ -535,6 +568,7 @@ const transcribeFactory = workflow(
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
               `Current risk tier: ${effectiveTier} (independently assess git diff --name-status origin/main...${currentHeadSha}: classify as tier3 if it touches or renames ${TIER3_PATHS}, and if you upgrade to tier3 run scripts/vm --extended immediately).`,
+              combinedFeatures.length > 0 ? `Affected features: ${combinedFeatures.join(", ")}` : "",
               currentChangedFiles.length > 0
                 ? `Changed files from forge (${currentChangedFiles.length}): ${currentChangedFiles.join(", ")}`
                 : "",
@@ -556,9 +590,16 @@ const transcribeFactory = workflow(
           });
 
           const expectedTierAfterVerify = maxTier(effectiveTier, verified.value.assessedTier);
+          const auditExpectedVerifyCmd = selectVerifyCommand(
+            expectedTierAfterVerify,
+            combinedFeatures,
+            needsFullFallback,
+          );
           // Runs in a fresh throwaway worktree with full-access so non-interactive read-only
           // `git fetch` / `git diff` commands execute without approval pauses; the agent is
-          // instructed not to edit or push, and the worktree is discarded after completion.
+          // instructed not to edit, push, or materialize a local `.venv` (t3.json leaves worktree
+          // setup opt-in, and setup-worktree.sh honors TRANSCRIBE_SKIP_VENV_SYNC=1), and the
+          // worktree is discarded after completion.
           const audited = yield* agent(`audit-gemini-r${round}`, {
             project: PROJECT,
             model: MODELS.auditor,
@@ -568,19 +609,22 @@ const transcribeFactory = workflow(
             quiet: "20 minutes",
             title: `Factory audit r${round}: ${payload.title}`,
             brief: [
-              `You are the independent third-family structural, policy, and proof auditor (round ${round}/${MAX_REVIEW_ROUNDS}). Read-only audit: do NOT edit or push files.`,
+              `You are the independent third-family structural, policy, and proof auditor (round ${round}/${MAX_REVIEW_ROUNDS}). Read-only audit: do NOT edit or push files, and do NOT run scripts/setup-worktree.sh, uv sync, or scripts/vm (no local .venv needed; set TRANSCRIBE_SKIP_VENV_SYNC=1 if any setup hook runs).`,
               `You may spawn read-only subagents when you deem it useful (e.g., to inspect cross-module callers or invariants). Never run a non-Gemini model on antigravity.`,
               `PR: ${prUrl}`,
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
               `Current risk tier: ${expectedTierAfterVerify} (independently classify assessedTier; tier3 if touching ${TIER3_PATHS}).`,
-              `Expected verification command: ${verifyCmd}`,
+              ...(combinedFeatures.length > 0
+                ? [`Affected features: ${combinedFeatures.join(", ")}`]
+                : []),
+              `Expected verification command: ${auditExpectedVerifyCmd}`,
               ``,
               `Verifier (GPT-6.3 Astra) report to audit:`,
               JSON.stringify(verified.value, null, 2),
               ``,
               `Steps:`,
-              `1. Fetch origin and inspect git diff origin/main...${currentHeadSha} without modifying repository files.`,
+              `1. Fetch origin and inspect git diff origin/main...${currentHeadSha} and git show ${currentHeadSha}:<path> without modifying repository files or materializing .venv.`,
               `2. Audit the CODE against AGENTS.md: single invariant ownership, $0 spend protection, no suppressions or weakened checks/mutants, 1,000-line file discipline, skill/SKILL.md sync, and simplicity. Report CODE/POLICY findings only in blockers/shoulds and set verdict="APPROVE" if 0 code blockers and 0 code shoulds (else "CHANGES_REQUESTED").`,
               `3. Separately audit the verifier's CAPTURED PROOF: confirm reviewedSha == ${currentHeadSha} on a clean tree, confirm commandsRun covered the required risk tier (including --extended and 14/14 mutants for tier3) and affected feature map journeys with zero silent skips and $0 Modal spend, and confirm external effects were observed. Set proofVerdict="VALID" if adequate or "INSUFFICIENT" with concrete instructions in proofNotes — do NOT add proof-only gaps to code blockers/shoulds or flip code verdict to CHANGES_REQUESTED.`,
               `4. Check all hard-stop rules:\n${HARD_STOP_RULES}`,
