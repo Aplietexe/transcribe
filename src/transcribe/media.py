@@ -295,11 +295,15 @@ def encode_flac(path: Path, index: int, output: Path) -> int:
         raise Failure("ffmpeg is not installed") from None
     with proc:
         assert proc.stderr is not None
-        # FFmpeg 4.4 can exit successfully after a failed final write.
-        if any(b"No space left on device" in line for line in proc.stderr):
-            raise Failure("not enough temporary disk space to encode audio")
-    if proc.returncode:
-        raise Failure("cannot decode the audio track", 2)
+        try:
+            # FFmpeg 4.4 can exit successfully after a failed final write.
+            if any(b"No space left on device" in line for line in proc.stderr):
+                raise Failure("not enough temporary disk space to encode audio")
+            if proc.wait():
+                raise Failure("cannot decode the audio track", 2)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
     # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
     size = output.stat().st_size
     with output.open("rb") as audio:
