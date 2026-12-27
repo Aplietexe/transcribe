@@ -60,11 +60,13 @@ def sha(data: bytes) -> str:
 
 
 def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
-    # Modal 1.7.1 omits the autoscaler settings from FunctionInfo.
+    # Modal 1.7.1 omits autoscaling and snapshot settings from FunctionInfo.
     register = modal.App.cls
     scaling = {}
 
-    def record_scaling(app, **options):
+    def check_registration(app, **options):
+        assert options["enable_memory_snapshot"] is True
+        assert options["experimental_options"]["enable_gpu_snapshot"] is True
         decorate = register(app, **options)
 
         def wrap(cls):
@@ -77,7 +79,7 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
 
         return wrap
 
-    monkeypatch.setattr(modal.App, "cls", record_scaling)
+    monkeypatch.setattr(modal.App, "cls", check_registration)
     module = runpy.run_path(APP_FILE)
     assert module["app"].name == APP
     assert scaling == {"OCR": (0, 1, 180), "Speech": (0, 1, 60)}
