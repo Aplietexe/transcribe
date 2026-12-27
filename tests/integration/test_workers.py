@@ -9,7 +9,7 @@ import runpy
 import subprocess
 import sys
 from io import BytesIO
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import modal
 import pytest
@@ -59,15 +59,33 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def test_app_deploys_two_l4_classes_with_one_recognize_method():
-    assert workers.app.name == APP
-    assert workers.OFFLINE["HF_HUB_OFFLINE"] == "1"
-    assert workers.OFFLINE["TRANSFORMERS_OFFLINE"] == "1"
+def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
+    # Modal 1.7.1 omits the autoscaler settings from FunctionInfo.
+    register = modal.App.cls
+    scaling = {}
 
-    classes = workers.app.registered_classes
-    assert set(classes) == {"OCR", "Speech"}
-    ocr_info = classes["OCR"]._get_class_service_function().info()
-    speech_info = classes["Speech"]._get_class_service_function().info()
+    def record_scaling(app, **options):
+        decorate = register(app, **options)
+
+        def wrap(cls):
+            scaling[cls.__name__] = (
+                options["min_containers"],
+                options["max_containers"],
+                options["scaledown_window"],
+            )
+            return decorate(cls)
+
+        return wrap
+
+    monkeypatch.setattr(modal.App, "cls", record_scaling)
+    module = runpy.run_path(APP_FILE)
+    assert module["app"].name == APP
+    assert scaling == {"OCR": (0, 1, 180), "Speech": (0, 1, 60)}
+    assert module["OFFLINE"]["HF_HUB_OFFLINE"] == "1"
+    assert module["OFFLINE"]["TRANSFORMERS_OFFLINE"] == "1"
+
+    ocr_info = module["OCR"]._get_class_service_function().info()
+    speech_info = module["Speech"]._get_class_service_function().info()
     for info in (ocr_info, speech_info):
         assert info.method_names == ["recognize"]
         assert info.gpus == [("L4", 1)]
@@ -82,24 +100,6 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method():
     ) == (4, 1500)
     assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
     assert speech_info.batching_info is None
-
-
-def test_worker_autoscaling():
-    # Modal 1.7.1 omits the autoscaler settings from FunctionInfo.
-    with patch.object(modal.App, "cls", return_value=lambda cls: cls) as register:
-        module = runpy.run_path(APP_FILE)
-    scales = {
-        opts["image"]: (
-            opts["min_containers"],
-            opts["max_containers"],
-            opts["scaledown_window"],
-        )
-        for _, opts in register.call_args_list
-    }
-    assert scales == {
-        module["ocr_image"]: (0, 1, 180),
-        module["speech_image"]: (0, 1, 60),
-    }
 
 
 def test_app_imports_without_gpu_libraries():
@@ -264,16 +264,20 @@ def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
     vad.merge_chunks.side_effect = lambda scores, size, **kwargs: scores
     asr = Mock(vad_model=vad, _vad_params={"vad_onset": 0.5, "vad_offset": 0.363})
     asr.detect_language.return_value = "es"
-    detect, _ = workers.speech_handlers(asr, Mock(), memoryview)
-    language = detect(bytes(pcm))
+    asr.transcribe.return_value = {"segments": []}
+    handlers = workers.speech_handlers(asr, Mock(), memoryview)
+    unit = {"data": bytes(pcm), "lang": "auto"}
+    reply = workers.hear(unit, *handlers, {})
     assert max(windows) <= 270
     if intro is None:
-        assert language is None
+        assert reply["language"] is None
         asr.detect_language.assert_not_called()
+        asr.transcribe.assert_not_called()
     else:
-        assert language == "es"
+        assert reply["language"] == "es"
         asr.detect_language.assert_called_once()
         assert asr.detect_language.call_args.args[0].tobytes() == speech
+        asr.transcribe.assert_called_once_with(pcm, batch_size=16, language="es")
     if intro == 1:
         assert windows == [60]
 
