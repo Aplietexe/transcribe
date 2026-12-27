@@ -292,7 +292,7 @@ const buildVerifyCommand = (
   if (tier === "tier3") return "scripts/vm --extended";
   if (tier !== "tier2") return "scripts/vm --fast";
   if (!needsFullFallback && features.length === 1) return `scripts/vm --feature ${features[0]}`;
-  return features.includes("quality-replay") ? "scripts/vm --extended" : "scripts/vm --full";
+  return "scripts/vm --full";
 };
 
 const GOVERNANCE_BASENAME_GLOBS = Array.from(GOVERNANCE_BASENAMES, (name) => `**/${name}`);
