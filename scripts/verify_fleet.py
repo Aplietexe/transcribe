@@ -28,7 +28,7 @@ from PIL.PngImagePlugin import PngInfo
 from transcribe.cache import Complete, publish
 from transcribe.cli import helper_command
 from transcribe.config import Settings
-from transcribe.model import Layout, Request
+from transcribe.model import Failure, Layout, Request
 from transcribe.wire import Error, receive, receive_hello, send
 
 
@@ -55,11 +55,15 @@ def _check_host_hello(label: str, cmd: list[str]) -> tuple[str, str]:
     proc = subprocess.run(
         cmd, input=packet.getvalue(), capture_output=True, timeout=15, check=False
     )
-    if proc.returncode:
-        detail = proc.stderr.decode(errors="replace").strip()
-        raise RuntimeError(f"{label}: helper exited {proc.returncode}: {detail}")
     stream = io.BytesIO(proc.stdout)
-    hello = receive_hello(stream)
+    try:
+        hello = receive_hello(stream)
+        proc.check_returncode()
+    except (Failure, subprocess.CalledProcessError) as exc:
+        detail = proc.stderr.decode(errors="replace").strip()
+        raise RuntimeError(
+            f"{label} handshake failed (exit {proc.returncode}): {exc} (stderr={detail!r})"
+        ) from exc
     reply = Error.model_validate_json(receive(stream))
     if reply.code != 77:
         raise RuntimeError(f"{label}: expected exit-77 error frame, got {reply}")
@@ -73,7 +77,7 @@ def _check_pc_hello() -> tuple[str, str]:
             "import hashlib, io, json, subprocess",
             "from transcribe.cli import helper_command",
             "from transcribe.config import settings",
-            "from transcribe.model import Request",
+            "from transcribe.model import Failure, Request",
             "from transcribe.wire import Error, receive, receive_hello, send",
             inspect.getsource(_check_host_hello),
             'version, cache_root = _check_host_hello("pc->wsl", helper_command(settings()))',

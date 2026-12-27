@@ -95,7 +95,8 @@ def check_junit(xml_path: Path) -> None:
         f"junit {xml_path}: tests={tests} skipped={skipped} "
         f"failures={failures} errors={errors}"
     )
-    if tests <= 0 or skipped or failures or errors:
+    bad_cases = any(node.tag in {"failure", "error", "skipped"} for node in root.iter())
+    if tests <= 0 or skipped or failures or errors or bad_cases:
         raise SystemExit(f"junit gate failed for {xml_path}")
     if len(root.findall(".//testcase")) != tests:
         raise SystemExit(f"test count mismatch in {xml_path}")
