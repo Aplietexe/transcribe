@@ -1,17 +1,28 @@
 import hashlib
 import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from transcribe.cli import exchange, helper_command, main, send_to_host, snapshot
+from transcribe import cli, media
+from transcribe.cli import (
+    exchange,
+    helper_command,
+    main,
+    send_file_to_host,
+    send_to_host,
+    snapshot,
+)
 from transcribe.config import Settings
 from transcribe.model import Failure, Request
 from transcribe.wire import (
     MAGIC,
+    MAX_MEDIA,
     Hello,
     receive,
     receive_hello,
@@ -231,3 +242,221 @@ def test_cli_flags_version_and_mutual_exclusion(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exited:
         main()
     assert exited.value.code == 2
+
+
+def test_pdfium_document_reused_and_closed_across_multipage_exchange(
+    tmp_path, monkeypatch, capsysbinary
+):
+    pdf_path = tmp_path / "three.pdf"
+    sheets = [Image.new("RGB", (32, 24), color) for color in ("red", "white", "blue")]
+    sheets[0].save(pdf_path, "PDF", save_all=True, append_images=sheets[1:])
+    opened = []
+    real_open = media.open_pdf
+
+    def tracked_open(path: Path, *, forms: bool = False):
+        doc = real_open(path, forms=forms)
+        opened.append((doc, forms))
+        return doc
+
+    monkeypatch.setattr(media, "open_pdf", tracked_open)
+    req = Request(protocol=1, digest="4" * 64, kind="pdf", pages=(1, 2, 3))
+    incoming = replies(
+        {"kind": "need", "page": 1},
+        {"kind": "need", "page": 2},
+        {"kind": "need", "page": 3},
+        {"page": 1, "result": {"width": 32, "height": 24, "html": "<p>one</p>"}},
+        {
+            "page": 2,
+            "result": {
+                "width": 32,
+                "height": 24,
+                "html": '<div data-label="Image"><img alt="Blank"/>Blank</div>',
+            },
+        },
+        {"page": 3, "result": {"width": 32, "height": 24, "html": "<p>three</p>"}},
+    )
+    outgoing = io.BytesIO()
+    exchange(req, pdf_path, False, incoming, outgoing)
+    assert len(opened) == 1
+    assert opened[0][1] is True
+    assert opened[0][0].raw is None
+
+    outgoing.seek(0)
+    assert json.loads(receive(outgoing))["pages"] == [1, 2, 3]
+    for expected in ((255, 0, 0), (255, 255, 255), (0, 0, 255)):
+        with Image.open(io.BytesIO(receive(outgoing))) as rendered:
+            pixel = rendered.getpixel((10, 10))
+            assert isinstance(pixel, tuple)
+            assert all(abs(a - b) <= 8 for a, b in zip(pixel, expected))
+    for _ in range(3):
+        assert receive(outgoing) == b""
+    assert outgoing.read() == b""
+    out_text = capsysbinary.readouterr().out.decode()
+    assert "one" in out_text and "three" in out_text and "Blank" not in out_text
+
+    # Deterministic close even when exchange fails mid-document
+    failing = replies(
+        {"kind": "need", "page": 1},
+        {"code": 75, "message": "temporary error"},
+    )
+    with pytest.raises(Failure, match="temporary error") as err:
+        exchange(req, pdf_path, False, failing, io.BytesIO())
+    assert err.value.code == 75
+    assert len(opened) == 2
+    assert opened[1][0].raw is None
+
+
+def test_snapshot_cow_success_and_fallback_preserve_toctou(tmp_path, monkeypatch):
+    original = b"toctou-payload-" * 200
+    expected = hashlib.sha256(original).hexdigest()
+    src = tmp_path / "source.bin"
+
+    # 1. Fallback path (no CoW)
+    src.write_bytes(original)
+    monkeypatch.setattr(cli, "_try_clonefile", lambda _fd, _p: False)
+    monkeypatch.setattr(cli, "_try_ficlone", lambda _s, _d: False)
+    snap_fallback = tmp_path / "snap-fallback"
+    with src.open("rb") as handle:
+        digest = snapshot(handle, snap_fallback)
+    src.write_bytes(b"mutated-after-fallback")
+    assert digest == expected and snap_fallback.read_bytes() == original
+
+    # 2. Simulated Linux FICLONE CoW success (mutates source before hashing clone)
+    src.write_bytes(original)
+
+    def fake_ficlone(_src_fd: int, dst_fd: int) -> bool:
+        os.write(dst_fd, original)
+        src.write_bytes(b"mutated-after-ficlone")
+        return True
+
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli, "_try_ficlone", fake_ficlone)
+    snap_ficlone = tmp_path / "snap-ficlone"
+    with src.open("rb") as handle:
+        digest = snapshot(handle, snap_ficlone)
+    assert digest == expected and snap_ficlone.read_bytes() == original
+
+    empty_src = tmp_path / "empty.bin"
+    empty_src.write_bytes(b"")
+    monkeypatch.setattr(cli, "_try_ficlone", lambda _s, _d: True)
+    with empty_src.open("rb") as handle, pytest.raises(Failure, match="empty") as err:
+        snapshot(handle, tmp_path / "snap-ficlone-empty")
+    assert err.value.code == 2
+
+    # 3. Simulated macOS clonefile CoW success (mutates source before hashing clone)
+    src.write_bytes(original)
+
+    def fake_clonefile(_src_fd: int, dest: Path) -> bool:
+        dest.write_bytes(original)
+        src.write_bytes(b"mutated-after-clonefile")
+        return True
+
+    monkeypatch.setattr(cli, "_try_clonefile", fake_clonefile)
+    snap_clone = tmp_path / "snap-clonefile"
+    with src.open("rb") as handle:
+        digest = snapshot(handle, snap_clone)
+    assert digest == expected and snap_clone.read_bytes() == original
+
+    def fake_empty_clone(_src_fd: int, dest: Path) -> bool:
+        dest.write_bytes(b"")
+        return True
+
+    monkeypatch.setattr(cli, "_try_clonefile", fake_empty_clone)
+    with empty_src.open("rb") as handle, pytest.raises(Failure, match="empty") as err:
+        snapshot(handle, tmp_path / "snap-clonefile-empty")
+    assert err.value.code == 2
+
+
+def test_send_file_to_host_streams_frame_and_surfaces_errors(tmp_path):
+    raw = b"abcdef01" * 200_000  # 1.6 MB (> 1 MiB stream chunk)
+    payload_file = tmp_path / "audio.pcm"
+    payload_file.write_bytes(raw)
+    out = io.BytesIO()
+    send_file_to_host(out, payload_file, len(raw))
+    out.seek(0)
+    assert receive(out) == raw and out.read() == b""
+
+    class BrokenWriter(io.BytesIO):
+        def write(self, b):
+            raise BrokenPipeError
+
+    queued = io.BytesIO()
+    send(queued, json.dumps({"message": "policy denied", "code": 77}).encode())
+    queued.seek(0)
+    with pytest.raises(Failure, match="policy denied") as err:
+        send_file_to_host(BrokenWriter(), payload_file, len(raw), queued)
+    assert err.value.code == 77
+
+    for bad_size in (0, MAX_MEDIA + 1):
+        with pytest.raises(Failure, match="exceeds 1 GiB") as err:
+            send_file_to_host(io.BytesIO(), payload_file, bad_size)
+        assert err.value.code == 2
+
+
+def test_lazy_imports_skip_pdfium_bs4_and_markdownify():
+    check = (
+        "import sys, transcribe.cli\n"
+        "mods = ('transcribe.media', 'transcribe.render', 'pypdfium2', 'PIL', 'bs4', 'markdownify')\n"
+        "for mod in mods:\n"
+        "    assert mod not in sys.modules, f'eagerly imported {mod}'\n"
+        "import transcribe.media\n"
+        "assert 'pypdfium2' not in sys.modules, 'media eagerly imported pypdfium2'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", check],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_exchange_streams_speech_via_temp_file_with_track_index(
+    tmp_path, monkeypatch, capsysbinary
+):
+    seen: list[tuple[int | None, Path]] = []
+
+    def fake_pcm_file(
+        _path: Path,
+        dest: Path,
+        *,
+        track_index: int | None = None,
+        limit: int = MAX_MEDIA,
+    ) -> int:
+        assert limit == MAX_MEDIA
+        seen.append((track_index, dest))
+        dest.write_bytes(b"\x01\x02" * 64)
+        return 128
+
+    monkeypatch.setattr(media, "pcm_file", fake_pcm_file)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    req = Request(protocol=1, digest="5" * 64, kind="speech", pages=(1,), duration=2.0)
+    incoming = replies(
+        {"kind": "need", "page": 1},
+        {
+            "page": 1,
+            "result": {
+                "language": "en",
+                "segments": [{"start": 0.0, "end": 1.0, "text": "hello", "words": []}],
+            },
+        },
+    )
+    outgoing = io.BytesIO()
+    exchange(
+        req,
+        tmp_path / "audio.mkv",
+        False,
+        incoming,
+        outgoing,
+        track_index=2,
+        work_dir=work_dir,
+    )
+    assert len(seen) == 1 and seen[0][0] == 2
+    assert seen[0][1].is_relative_to(work_dir)
+    assert not seen[0][1].exists()
+    outgoing.seek(0)
+    assert json.loads(receive(outgoing))["kind"] == "speech"
+    assert receive(outgoing) == b"\x01\x02" * 64
+    assert receive(outgoing) == b"" and outgoing.read() == b""
+    assert capsysbinary.readouterr().out == b"[00:00:00] hello\n"

@@ -2,17 +2,23 @@ import io
 import math
 import re
 import subprocess
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
-from typing import Annotated, NamedTuple
+from typing import TYPE_CHECKING, Annotated, NamedTuple
 
-import pypdfium2 as pdfium
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from transcribe.model import Failure, Language, Request
+from transcribe.wire import MAX_MEDIA
+
+if TYPE_CHECKING:
+    import pypdfium2 as pdfium
 
 DPI = 300
 PIXELS = 2**25
+PCM_CHUNK = 1024 * 1024
 IMAGES = ["PNG", "JPEG", "WEBP", "TIFF"]
 DEMUXERS = "mov,matroska,ogg,mp3,wav,flac,aac,avi,asf,flv,mpegts,mpeg,aiff,caf,amr,w64"
 GUARD = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
@@ -20,6 +26,7 @@ LANGUAGES: dict[str, Language] = {"auto": "auto", "es": "es", "en": "en"}
 UNSUPPORTED = "unsupported input: expected a PDF, a PNG, JPEG, WebP or TIFF image, or audio or video"
 PAGES_ONLY = "--pages applies only to PDF input"
 LANG_ONLY = "--lang applies only to audio and video input"
+PAYLOAD_BOUNDS = "media payload is empty or exceeds 1 GiB"
 
 
 def _probe_float(value: object) -> object:
@@ -55,13 +62,18 @@ class Track(NamedTuple):
     duration: float
 
 
-def prepare(
+class Prepared(NamedTuple):
+    request: Request
+    track_index: int | None = None
+
+
+def prepare_media(
     path: Path,
     digest: str,
     pages: str | None,
     lang: str | None,
     scope: tuple[str, ...] | None,
-) -> Request:
+) -> Prepared:
     if lang is not None and lang not in LANGUAGES:
         raise Failure(f"unsupported language {lang!r}: use auto, es or en", 2)
     if is_image(path):
@@ -69,7 +81,9 @@ def prepare(
             raise Failure(PAGES_ONLY, 2)
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
-        return Request(protocol=1, digest=digest, kind="image", pages=(1,), scope=scope)
+        return Prepared(
+            Request(protocol=1, digest=digest, kind="image", pages=(1,), scope=scope)
+        )
     with path.open("rb") as source:
         head = source.read(1024)
     if b"%PDF-" in head:
@@ -77,36 +91,66 @@ def prepare(
             count = len(pdf)
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
-        return Request(
-            protocol=1,
-            digest=digest,
-            kind="pdf",
-            pages=select(pages, count),
-            scope=scope,
+        return Prepared(
+            Request(
+                protocol=1,
+                digest=digest,
+                kind="pdf",
+                pages=select(pages, count),
+                scope=scope,
+            )
         )
     track = default_track(path)
     if pages is not None:
         raise Failure(PAGES_ONLY, 2)
-    return Request(
-        protocol=1,
-        digest=digest,
-        kind="speech",
-        pages=(1,),
-        lang=LANGUAGES[lang or "auto"],
-        scope=scope,
-        offset=track.offset,
-        duration=track.duration,
+    return Prepared(
+        Request(
+            protocol=1,
+            digest=digest,
+            kind="speech",
+            pages=(1,),
+            lang=LANGUAGES[lang or "auto"],
+            scope=scope,
+            offset=track.offset,
+            duration=track.duration,
+        ),
+        track_index=track.index,
     )
 
 
-def payload(path: Path, request: Request, page: int) -> bytes:
+def prepare(
+    path: Path,
+    digest: str,
+    pages: str | None,
+    lang: str | None,
+    scope: tuple[str, ...] | None,
+) -> Request:
+    return prepare_media(path, digest, pages, lang, scope).request
+
+
+def payload(
+    path: Path,
+    request: Request,
+    page: int,
+    *,
+    pdf: "pdfium.PdfDocument | None" = None,
+    track_index: int | None = None,
+) -> bytes:
     match request.kind:
         case "pdf":
-            return png(render_page(path, page))
+            image = render_page(path, page, pdf=pdf)
+            try:
+                return png(image)
+            finally:
+                image.close()
         case "image":
-            return png(load_image(path))
+            image = load_image(path)
+            try:
+                return png(image)
+            finally:
+                image.close()
         case "speech":
-            return pcm(path)
+            return pcm(path, track_index=track_index)
 
 
 def select(spec: str | None, count: int) -> tuple[int, ...]:
@@ -134,21 +178,43 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
     return tuple(sorted(chosen))
 
 
-def open_pdf(path: Path) -> pdfium.PdfDocument:
+def open_pdf(path: Path, *, forms: bool = False) -> "pdfium.PdfDocument":
+    import pypdfium2 as pdfium
+
     try:
-        return pdfium.PdfDocument(path)
+        doc = pdfium.PdfDocument(path)
     except pdfium.PdfiumError as error:
         raise Failure(f"unreadable PDF: {error}", 2) from None
+    if forms:
+        try:
+            doc.init_forms()
+        except BaseException:
+            doc.close()
+            raise
+    return doc
 
 
-def render_page(path: Path, page: int) -> Image.Image:
-    with open_pdf(path) as pdf:
-        pdf.init_forms()
-        sheet = pdf[page - 1]
+def _render_pdf(pdf: "pdfium.PdfDocument", page: int) -> Image.Image:
+    sheet = pdf[page - 1]
+    try:
         width, height = sheet.get_size()
-        return sheet.render(
-            scale=DPI / 72 * fit(width * DPI / 72, height * DPI / 72)
-        ).to_pil()
+        scale = DPI / 72 * fit(width * DPI / 72, height * DPI / 72)
+        bitmap = sheet.render(scale=scale)
+        try:
+            return bitmap.to_pil()
+        finally:
+            bitmap.close()
+    finally:
+        sheet.close()
+
+
+def render_page(
+    path: Path, page: int, *, pdf: "pdfium.PdfDocument | None" = None
+) -> Image.Image:
+    if pdf is not None:
+        return _render_pdf(pdf, page)
+    with open_pdf(path, forms=True) as doc:
+        return _render_pdf(doc, page)
 
 
 def is_image(path: Path) -> bool:
@@ -174,25 +240,51 @@ def load_image(path: Path) -> Image.Image:
                     max(1, round(image.height * scale)),
                 )
             )
-            picture = ImageOps.exif_transpose(image)
+            image.load()
+            ImageOps.exif_transpose(image, in_place=True)
+            picture: Image.Image = image
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise Failure(f"cannot decode the image: {error}", 2) from None
     if picture.mode == "F":
         lo, hi = picture.getextrema()
         if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
             if hi <= 1.0 and lo >= 0.0:
-                picture = picture.point(lambda v: v * 255.0).convert("L")
+                scaled = picture.point(lambda v: v * 255.0)
+                picture.close()
+                picture = scaled.convert("L")
+                scaled.close()
             elif hi > lo:
                 span = hi - lo
-                picture = picture.point(lambda v: (v - lo) * 255.0 / span).convert("L")
+                scaled = picture.point(lambda v: (v - lo) * 255.0 / span)
+                picture.close()
+                picture = scaled.convert("L")
+                scaled.close()
             else:
-                picture = picture.convert("L")
+                gray = picture.convert("L")
+                picture.close()
+                picture = gray
     elif picture.mode.startswith("I"):
-        picture = picture.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+        int32 = picture if picture.mode == "I" else picture.convert("I")
+        if int32 is not picture:
+            picture.close()
+        scaled = int32.point(lambda v: v * (1 / 256))
+        int32.close()
+        picture = scaled.convert("L")
+        scaled.close()
     if picture.has_transparency_data:
-        white = Image.new("RGBA", picture.size, "white")
-        picture = Image.alpha_composite(white, picture.convert("RGBA"))
-    return picture.convert("RGB")
+        rgba = picture if picture.mode == "RGBA" else picture.convert("RGBA")
+        if rgba is not picture:
+            picture.close()
+        white = Image.new("RGBA", rgba.size, "white")
+        composited = Image.alpha_composite(white, rgba)
+        white.close()
+        rgba.close()
+        picture = composited
+    if picture.mode != "RGB":
+        rgb = picture.convert("RGB")
+        picture.close()
+        picture = rgb
+    return picture
 
 
 def fit(width: float, height: float) -> float:
@@ -201,14 +293,29 @@ def fit(width: float, height: float) -> float:
     return min(1.0, math.sqrt(PIXELS / (width * height)))
 
 
-def is_white(path: Path, request: Request, page: int) -> bool:
-    image = render_page(path, page) if request.kind == "pdf" else load_image(path)
-    return image.convert("RGB").getextrema() == ((255, 255),) * 3
+def is_white(
+    path: Path,
+    request: Request,
+    page: int,
+    *,
+    pdf: "pdfium.PdfDocument | None" = None,
+) -> bool:
+    image = (
+        render_page(path, page, pdf=pdf) if request.kind == "pdf" else load_image(path)
+    )
+    try:
+        if image.mode != "RGB":
+            rgb = image.convert("RGB")
+            image.close()
+            image = rgb
+        return image.getextrema() == ((255, 255),) * 3
+    finally:
+        image.close()
 
 
 def png(image: Image.Image) -> bytes:
     buffer = io.BytesIO()
-    image.save(buffer, "PNG")
+    image.save(buffer, "PNG", compress_level=1)
     return buffer.getvalue()
 
 
@@ -230,15 +337,88 @@ def default_track(path: Path) -> Track:
     return Track(track.index, max(0.0, start - origin), max(0.0, duration))
 
 
-def pcm(path: Path) -> bytes:
-    track = default_track(path)
+def _pcm_command(path: Path, track_index: int | None) -> list[str]:
+    index = default_track(path).index if track_index is None else track_index
     decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *GUARD]
     mono = "-af aresample=async=1 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le pipe:1"
-    command = [*decode, "-i", f"file:{path}", "-map", f"0:{track.index}", *mono.split()]
-    audio = run(command, "cannot decode the audio track")
-    if not audio:
+    return [*decode, "-i", f"file:{path}", "-map", f"0:{index}", *mono.split()]
+
+
+def _terminate(proc: subprocess.Popen[bytes]) -> None:
+    if proc.stdout is not None:
+        with suppress(OSError):
+            proc.stdout.close()
+    if proc.poll() is None:
+        with suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                proc.kill()
+            proc.wait(timeout=5)
+
+
+def _stream_pcm(
+    path: Path,
+    sink: Callable[[bytes], object],
+    *,
+    track_index: int | None = None,
+    limit: int = MAX_MEDIA,
+) -> int:
+    command = _pcm_command(path, track_index)
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise Failure(f"{command[0]} is not installed", 1) from None
+    total = 0
+    try:
+        assert proc.stdout is not None
+        while True:
+            want = min(PCM_CHUNK, (limit - total) + 1)
+            chunk = proc.stdout.read(want)
+            if not chunk:
+                break
+            if total + len(chunk) > limit:
+                raise Failure(PAYLOAD_BOUNDS, 2)
+            sink(chunk)
+            total += len(chunk)
+        proc.stdout.close()
+        if proc.wait():
+            raise Failure("cannot decode the audio track", 2)
+    except BaseException:
+        _terminate(proc)
+        raise
+    if total == 0:
         raise Failure("the audio track has no samples", 2)
-    return audio
+    return total
+
+
+def pcm(path: Path, *, track_index: int | None = None, limit: int = MAX_MEDIA) -> bytes:
+    chunks: list[bytes] = []
+    _stream_pcm(path, chunks.append, track_index=track_index, limit=limit)
+    return b"".join(chunks)
+
+
+def pcm_file(
+    path: Path,
+    dest: Path,
+    *,
+    track_index: int | None = None,
+    limit: int = MAX_MEDIA,
+) -> int:
+    try:
+        with dest.open("wb") as out:
+            return _stream_pcm(path, out.write, track_index=track_index, limit=limit)
+    except BaseException:
+        with suppress(OSError):
+            dest.unlink()
+        raise
 
 
 def run(command: list[str], failure: str) -> bytes:

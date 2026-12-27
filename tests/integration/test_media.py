@@ -556,3 +556,79 @@ def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monke
     with pytest.raises(Failure, match="not installed") as err:
         prepare(webm, DIGEST, None, None, None)
     assert err.value.code == 1
+
+
+def test_png_compress_level_is_pixel_identical_rgb():
+    from transcribe import media
+
+    raw = bytes(
+        (x * 7 + y * 13 + c * 53) % 256
+        for y in range(48)
+        for x in range(64)
+        for c in range(3)
+    )
+    source = Image.frombytes("RGB", (64, 48), raw)
+    fast_bytes = media.png(source)
+    ref_buf = io.BytesIO()
+    source.save(ref_buf, "PNG", compress_level=6)
+    with (
+        Image.open(io.BytesIO(fast_bytes)) as fast_img,
+        Image.open(io.BytesIO(ref_buf.getvalue())) as ref_img,
+    ):
+        assert fast_img.format == "PNG" and fast_img.mode == "RGB"
+        assert fast_img.size == ref_img.size == (64, 48)
+        assert fast_img.tobytes() == ref_img.tobytes() == raw
+
+
+def test_pcm_streaming_fails_fast_at_limit_and_cleans_up(tmp_path, monkeypatch):
+    from transcribe import media
+
+    flood = (
+        "import sys\n"
+        "chunk = b'\\x01' * 8192\n"
+        "try:\n"
+        "    while True:\n"
+        "        sys.stdout.buffer.write(chunk)\n"
+        "        sys.stdout.buffer.flush()\n"
+        "except BrokenPipeError:\n"
+        "    pass\n"
+    )
+    monkeypatch.setattr(
+        media, "_pcm_command", lambda _p, _i: [sys.executable, "-c", flood]
+    )
+    dummy = tmp_path / "dummy.wav"
+    dest = tmp_path / "out.pcm"
+    with pytest.raises(Failure, match="exceeds 1 GiB") as err:
+        media.pcm_file(dummy, dest, track_index=0, limit=10_000)
+    assert err.value.code == 2
+    assert not dest.exists()
+
+    with pytest.raises(Failure, match="exceeds 1 GiB") as err:
+        media.pcm(dummy, track_index=0, limit=10_000)
+    assert err.value.code == 2
+
+    exact = "import sys; sys.stdout.buffer.write(b'\\x02' * 10000)"
+    monkeypatch.setattr(
+        media, "_pcm_command", lambda _p, _i: [sys.executable, "-c", exact]
+    )
+    assert media.pcm_file(dummy, dest, track_index=0, limit=10_000) == 10_000
+    assert dest.read_bytes() == b"\x02" * 10_000
+
+
+def test_prepare_media_reuses_track_index_without_second_ffprobe(
+    lecture, tmp_path, monkeypatch
+):
+    from transcribe import media
+
+    prepared = media.prepare_media(lecture, DIGEST, None, "es", None)
+    assert prepared.request.kind == "speech"
+    assert prepared.track_index is not None
+
+    def fail_probe(_path: Path):
+        raise AssertionError("unexpected second ffprobe")
+
+    monkeypatch.setattr(media, "default_track", fail_probe)
+    dest = tmp_path / "speech.pcm"
+    size = media.pcm_file(lecture, dest, track_index=prepared.track_index)
+    assert size == 3 * 16000 * 2
+    assert onsets(dest.read_bytes()) == [pytest.approx(1.0, abs=0.005)]
