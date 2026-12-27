@@ -9,6 +9,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+import pytest
 from bs4 import BeautifulSoup
 
 from transcribe.model import Layout, Segment, Word
@@ -192,6 +193,37 @@ def test_scorer_catches_dropped_table_cell():
     assert check_table_preservation(src, corrupted) == [
         "table 0: missing cell token 'flux'"
     ]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        "<tr><td>Flux</td><td>-42</td></tr><tr><td>Size</td><td>12</td></tr>",
+        "<tr><td>42</td><td>Flux</td></tr><tr><td>Size</td><td>12</td></tr>",
+        "<tr><td>Flux 42</td></tr><tr><td>Size</td><td>12</td></tr>",
+        "<tr><td>Size</td><td>12</td></tr><tr><td>Flux</td><td>42</td></tr>",
+    ],
+    ids=["sign", "swapped-cells", "merged-cells", "reordered-rows"],
+)
+def test_table_scorer_rejects_damage_with_all_tokens_present(rows):
+    src = "<table><tr><td>Flux</td><td>42</td></tr><tr><td>Size</td><td>12</td></tr></table>"
+    assert check_table_preservation(src, f"<table>{rows}</table>")
+
+
+@pytest.mark.parametrize(
+    ("text", "timed", "expected"),
+    [
+        ("the blue notebook", 2, []),
+        ("the notebook", 3, ["word recall 2/3 (66.7%) below 85%"]),
+    ],
+)
+def test_speech_omissions_follow_text_even_when_alignment_differs(text, timed, expected):
+    words = [
+        {"word": word, "start": i, "end": i + 1}
+        for i, word in enumerate(["the", "blue", "notebook"][:timed])
+    ]
+    clip = [{"start": 0, "end": 3, "text": text, "words": words}]
+    assert detect_internal_speech_omissions(3, clip, expected_words=3) == expected
 
 
 # --- $0 replay of saved real Chandra & WhisperX probe artifacts ---
