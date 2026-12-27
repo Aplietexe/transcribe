@@ -100,7 +100,6 @@ def test_replay_only_the_selected_pages_without_config(private):
     hello, replies = _run_serve(req, *(b"" for _ in req.pages))
     assert hello.protocol == 1
     assert hello.cache_root == str(private / "transcribe")
-    assert len(replies) == len(req.pages)
     for page, body in zip(req.pages, replies, strict=True):
         assert body["page"] == page
         assert body["result"]["html"] == f"á {page}"
@@ -341,8 +340,6 @@ def test_empty_media_and_invalid_ack_rejected_by_channel(private):
 def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
     tmp_path, monkeypatch, capsysbinary
 ):
-    """End-to-end real OS-pipe duplex cold miss with PYTHONUNBUFFERED=1,
-    ambient MODAL_* poison, 0o077 umask check, and real loopback gRPC server."""
     home = tmp_path / "home"
     home.mkdir()
     write_workspace_config(home / ".config")
@@ -383,6 +380,7 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
         assert "page " in done["result"]["html"]
         assert len(srv.service.accepted) == 1
         assert srv.service.accepted[0].workspace == "owner"
+        assert srv.service.accepted[0].sha256 == req.digest
 
         key = req.key(1)
         cache_file = home / ".cache/transcribe" / key[:2] / f"{key}.json"
@@ -394,7 +392,6 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
         ):
             assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
 
-        # Now run cli.transcribe() against the cached file and prove full cache hit
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
         monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
@@ -406,14 +403,19 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
         assert "page " in out and len(srv.service.accepted) == 1
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+@pytest.mark.parametrize(
+    "packet,banner",
+    [
+        ("No distribución\r\n".encode() + hello_frame(), "No distribución"),
+        ("No distribución\r\n".encode("utf-16-le") + hello_frame(), "No distribución"),
+        (b"T!", "T!"),
+    ],
+)
 def test_cli_rejects_banner_while_host_waits_for_request(
-    private, monkeypatch, capsysbinary, encoding
+    private, monkeypatch, capsysbinary, packet, banner
 ):
     photo = private / "p.png"
     Image.new("RGB", (8, 8), "red").save(photo)
-    banner = "No distribución"
-    packet = (banner + "\r\n").encode(encoding) + hello_frame()
     observed = private / "request"
     helper = (
         "import os, select, sys\n"
@@ -437,7 +439,6 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
     Image.new("RGB", (8, 8), "red").save(photo, format="PNG")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
-    # 1. Helper prints non-protocol banner and exits -> exit 75 with snippet
     banner_script = tmp_path / "banner.py"
     banner_script.write_text(
         'import sys; sys.stdout.buffer.write("No distro\\r\\n".encode("utf-16-le")); sys.exit(255)\n'
@@ -447,12 +448,11 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
         transcribe(args, command=[sys.executable, str(banner_script)])
     assert err.value.code == 75
 
-    # 2. Helper exits non-zero AFTER completing output -> warns on stderr, does not fail!
     nonzero_script = tmp_path / "nonzero.py"
     nonzero_script.write_text(
-        "import json, sys\n"
-        "from transcribe.wire import Hello, receive, send, send_hello\n"
-        'send_hello(sys.stdout.buffer, Hello(version="0.1.3", cache_root="/c", config_path="/cfg"))\n'
+        "import json, os, sys\n"
+        "from transcribe.wire import receive, send\n"
+        f"os.write(1, {hello_frame()!r})\n"
         "receive(sys.stdin.buffer)\n"
         'send(sys.stdout.buffer, json.dumps({"page": 1, "result": {"html": "<p>ok</p>", "width": 8, "height": 8}}).encode())\n'
         "receive(sys.stdin.buffer, 0)\n"
@@ -461,14 +461,14 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
     transcribe(args, command=[sys.executable, str(nonzero_script)])
     assert "warning: WSL helper exited 3" in capsys.readouterr().err
 
-    # 3. Source file mutated mid-run after snapshot() -> peer still gets original pixels!
+    # Change the source after the snapshot but before the helper requests pixels.
     mutator = tmp_path / "mutate.py"
     mutator.write_text(
-        "import json, sys\n"
+        "import json, os, sys\n"
         "from pathlib import Path\n"
         "from PIL import Image\n"
-        "from transcribe.wire import Hello, receive, send, send_hello\n"
-        'send_hello(sys.stdout.buffer, Hello(version="0.1.3", cache_root="/c", config_path="/cfg"))\n'
+        "from transcribe.wire import receive, send\n"
+        f"os.write(1, {hello_frame()!r})\n"
         "receive(sys.stdin.buffer)\n"
         f'Image.new("RGB", (8, 8), "blue").save(Path({str(photo)!r}), format="PNG")\n'
         'send(sys.stdout.buffer, json.dumps({"kind": "need", "page": 1}).encode())\n'

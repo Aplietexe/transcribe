@@ -48,13 +48,12 @@ def write_workspace_config(
     return cfg
 
 
-def seed_raw_cache(root: Path, req: Request, page: int, result: dict[str, Any]) -> Path:
+def seed_raw_cache(root: Path, req: Request, page: int, result: dict[str, Any]) -> None:
     key = req.key(page)
     shard = root / key[:2]
     shard.mkdir(parents=True, exist_ok=True)
     path = shard / f"{key}.json"
     path.write_text(json.dumps({"key": key, "result": result}), encoding="utf-8")
-    return path
 
 
 @contextmanager
