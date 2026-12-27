@@ -110,7 +110,13 @@ async def serve(
     *,
     connect_factory: Callable[[Workspace, AsyncExitStack], Awaitable[Account]]
     | None = None,
+    signals: tuple[signal.Signals, ...] = (),
 ) -> None:
+    session = asyncio.current_task()
+    assert session is not None
+    # The initial request read blocks the event loop. There is no work to drain yet.
+    for signum in signals:
+        signal.signal(signum, signal.default_int_handler)
     root = cache_root()
     hello = Hello(
         version=package_version(),
@@ -122,6 +128,8 @@ async def serve(
 
     async def handle() -> None:
         request = Request.model_validate_json(receive(reader, 1024**2))
+        for signum in signals:
+            asyncio.get_running_loop().add_signal_handler(signum, session.cancel)
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
         async with account_lifetime(require_clean_close=False) as lifetime:
@@ -156,14 +164,6 @@ async def serve(
     send(writer, error.model_dump_json().encode())
 
 
-async def session() -> None:
-    task = asyncio.current_task()
-    assert task is not None
-    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
-    await serve(sys.stdin.buffer, sys.stdout.buffer)
-
-
 def main() -> int:
     os.umask(0o077)
     for variable in tuple(os.environ):
@@ -171,7 +171,13 @@ def main() -> int:
             del os.environ[variable]
     os.environ["MODAL_MAX_THROTTLE_WAIT"] = "10"
     try:
-        asyncio.run(session())
+        asyncio.run(
+            serve(
+                sys.stdin.buffer,
+                sys.stdout.buffer,
+                signals=(signal.SIGTERM, signal.SIGHUP, signal.SIGINT),
+            )
+        )
     except BrokenPipeError:
         with open(os.devnull, "wb") as devnull:
             os.dup2(devnull.fileno(), sys.stdout.fileno())
