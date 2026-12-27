@@ -89,8 +89,7 @@ class ModalAccount:
         self.client = client
         self.workspace = workspace
         self.app_name = app_name
-        self._workers: dict[str, modal.Cls] = {}
-        self._worker_lock = asyncio.Lock()
+        self._workers: dict[str, asyncio.Task[modal.Cls]] = {}
 
     @classmethod
     async def connect(
@@ -121,7 +120,9 @@ class ModalAccount:
             raise Failure(f"could not verify profile {route.profile}", 77) from e
         if workspace.name != route.name:
             raise Failure("authenticated workspace differs from enrollment", 77)
-        return cls(client, workspace, app_name)
+        account = cls(client, workspace, app_name)
+        lifetime.push_async_callback(account._close_lookups)
+        return account
 
     async def remaining(self) -> Decimal:
         try:
@@ -133,20 +134,27 @@ class ModalAccount:
             raise Failure("unable to verify billing", 77) from e
         return balance(summary.billed_cost, summary.adjustments)
 
-    async def _worker(self, name: str) -> modal.Cls:
-        async with self._worker_lock:
-            if name not in self._workers:
-                worker = modal.Cls.from_name(
-                    self.app_name, name, environment_name="main", client=self.client
-                )
-                await worker.hydrate.aio()
-                self._workers[name] = worker
-            return self._workers[name]
+    async def _close_lookups(self) -> None:
+        for lookup in self._workers.values():
+            lookup.cancel()
+        await asyncio.gather(*self._workers.values(), return_exceptions=True)
+        self._workers.clear()
+
+    async def _lookup(self, name: str) -> modal.Cls:
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            worker = modal.Cls.from_name(
+                self.app_name, name, environment_name="main", client=self.client
+            )
+            await worker.hydrate.aio()
+            return worker
 
     async def submit(self, request: Request, data: bytes) -> str:
         name = "Speech" if request.kind == "speech" else "OCR"
+        lookup = self._workers.get(name)
+        if lookup is None or (lookup.done() and lookup.exception() is not None):
+            lookup = self._workers[name] = asyncio.create_task(self._lookup(name))
         try:
-            worker = await self._worker(name)
+            worker = await asyncio.shield(lookup)
         except Exception as e:
             raise NotSubmitted(
                 f"{self.app_name}/{name} unavailable in {self.workspace.name}", 75
@@ -158,7 +166,7 @@ class ModalAccount:
         except Exception as e:
             if (
                 isinstance(e, modal.exception.NotFoundError)
-                and self._workers.get(name) is worker
+                and self._workers.get(name) is lookup
             ):
                 del self._workers[name]
             classified = classify_submit(e)

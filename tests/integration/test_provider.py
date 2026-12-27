@@ -378,3 +378,35 @@ def test_concurrent_submissions_share_lookups_until_deployment_disappears(
                 assert srv.service.class_lookups == ["OCR", "Speech", "OCR"]
 
         asyncio.run(scenario())
+
+
+def test_missing_worker_fails_all_waiters_before_submission_and_allows_retry(
+    tmp_path, monkeypatch
+):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        pdf = Request(protocol=1, digest="7" * 64, kind="pdf", pages=(1, 2, 3, 4))
+        workers = srv.service.workspaces["owner"].apps[("transcribe-v1", "main")]
+        workers.remove("OCR")
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(_route(), stack)
+                failures = await asyncio.gather(
+                    *(acct.submit(pdf, bytes([n])) for n in pdf.pages),
+                    return_exceptions=True,
+                )
+                assert all(
+                    isinstance(err, NotSubmitted) and err.code == 75 for err in failures
+                )
+                assert srv.service.class_lookups == ["OCR"]
+                assert not srv.service.submit_attempts and not srv.service.accepted
+
+                workers.add("OCR")
+                calls = await asyncio.gather(
+                    *(acct.submit(pdf, bytes([n])) for n in pdf.pages)
+                )
+                assert len(set(calls)) == len(srv.service.accepted) == 4
+                assert srv.service.class_lookups == ["OCR", "OCR"]
+
+        asyncio.run(scenario())
