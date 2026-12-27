@@ -255,6 +255,7 @@ def test_integer_tiff_keeps_distinct_tones(tmp_path, tones):
         assert near(image, (x, 0), (gray, gray, gray))
 
 
+@pytest.mark.parametrize("rotated", [False, True])
 @pytest.mark.parametrize(
     ("tones", "expected"),
     [
@@ -264,13 +265,18 @@ def test_integer_tiff_keeps_distinct_tones(tmp_path, tones):
     ],
 )
 def test_unsigned_tiff_keeps_tone_order_and_blank_pages(
-    tmp_path, monkeypatch, tones, expected
+    tmp_path, monkeypatch, tones, expected, rotated
 ):
     path = tmp_path / "unsigned.tif"
     scan = Image.new("I", (30, 10))
     for i, tone in enumerate(tones):
         scan.paste(tone, (10 * i, 0, 10 * (i + 1), 10))
-    scan.save(path)
+    if rotated:
+        xmp = b'<tiff:Image xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/>'
+        scan = scan.transpose(Image.Transpose.ROTATE_90)
+        scan.save(path, tiffinfo={700: xmp})
+    else:
+        scan.save(path)
     # Pillow writes signed samples. Change only the TIFF SampleFormat tag.
     signed = struct.pack("<HHII", 339, 3, 1, 2)
     unsigned = struct.pack("<HHII", 339, 3, 1, 1)
@@ -403,6 +409,7 @@ def test_invalid_bigtiff_strip_offset_is_an_input_error(tmp_path):
 
 def test_image_exceeding_pillow_decode_limit_is_refused(inputs, monkeypatch):
     assert Image.MAX_IMAGE_PIXELS is not None
+    assert 2 * Image.MAX_IMAGE_PIXELS < 20_000**2
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 30)
     with pytest.raises(Failure, match="too large") as err:
         request_for(inputs / "photo")
