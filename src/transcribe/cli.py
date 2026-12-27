@@ -1,21 +1,17 @@
+from __future__ import annotations
+
 import argparse
-import hashlib
 import os
-import subprocess
 import sys
-import tempfile
 from contextlib import suppress
 from functools import partial
-from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
-from pydantic import ValidationError
+if TYPE_CHECKING:
+    from pathlib import Path
 
-from . import media, render
-from .config import Settings, settings
-from .model import Failure, Request, Speech, validate_result
-from .wire import MAX_MEDIA, Error, Need, message, receive, receive_hello, send
+    from .config import Settings
+    from .model import Request
 
 WAIT_EXIT_SECONDS = 20.0
 WAIT_CLOSE_SECONDS = 5.0
@@ -23,10 +19,45 @@ WAIT_TERM_SECONDS = 60.0
 
 
 def _package_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
     try:
         return version("transcribe-filter")
     except PackageNotFoundError:
         return "0.0.0"
+
+
+class _VersionAction(argparse.Action):
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str = "show program's version number and exit",
+    ) -> None:
+        super().__init__(
+            option_strings=option_strings,
+            dest=dest,
+            default=default,
+            nargs=0,
+            help=help,
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        print(f"{parser.prog} {_package_version()}")
+        parser.exit(0)
+
+
+def _is_white(path: Path, request: Request, page: int) -> bool:
+    from . import media
+
+    return media.is_white(path, request, page)
 
 
 def helper_command(cfg: Settings, platform: str = sys.platform) -> list[str]:
@@ -57,12 +88,16 @@ def helper_command(cfg: Settings, platform: str = sys.platform) -> list[str]:
 
 
 def snapshot(source: IO[bytes], path: Path) -> str:
+    import hashlib
+
     digest = hashlib.sha256()
     with path.open("xb") as out:
         while chunk := source.read(1024 * 1024):
             digest.update(chunk)
             out.write(chunk)
     if path.stat().st_size == 0:
+        from .model import Failure
+
         raise Failure("empty input", 2)
     return digest.hexdigest()
 
@@ -70,9 +105,16 @@ def snapshot(source: IO[bytes], path: Path) -> str:
 def send_to_host(
     writer: IO[bytes], data: bytes, reader: IO[bytes] | None = None
 ) -> None:
+    from .wire import send
+
     try:
         send(writer, data)
     except (BrokenPipeError, OSError) as exc:
+        from pydantic import ValidationError
+
+        from .model import Failure
+        from .wire import Error, message, receive
+
         if reader is not None:
             pending = None
             with suppress(Failure, ValidationError, OSError):
@@ -85,6 +127,10 @@ def send_to_host(
 def exchange(
     request: Request, path: Path, jsonl: bool, reader: IO[bytes], writer: IO[bytes]
 ) -> None:
+    from . import render
+    from .model import Failure, Speech, validate_result
+    from .wire import MAX_MEDIA, Error, Need, message, receive, receive_hello
+
     receive_hello(reader)
     send_to_host(writer, request.model_dump_json().encode(), reader)
     pages = set(request.pages)
@@ -103,6 +149,8 @@ def exchange(
                     file=sys.stderr,
                     flush=True,
                 )
+                from . import media
+
                 data = media.payload(path, request, event.page)
                 if not 0 < len(data) <= MAX_MEDIA:
                     raise Failure("media payload is empty or exceeds 1 GiB", 2)
@@ -120,7 +168,7 @@ def exchange(
                 page,
                 event.result,
                 jsonl,
-                is_white=partial(media.is_white, path, request, page),
+                is_white=partial(_is_white, path, request, page),
             ).encode("utf-8")
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
@@ -129,6 +177,13 @@ def exchange(
 
 
 def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) -> None:
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from .config import settings
+    from .model import Failure
+
     cfg = settings()
     source = None if args.file == "-" else Path(args.file)
     scope = cfg.scope(source)
@@ -143,6 +198,8 @@ def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) ->
                 raise Failure("expected an existing local file or '-' for stdin", 2)
             with source.open("rb") as f:
                 digest = snapshot(f, path)
+        from . import media
+
         request = media.prepare(path, digest, args.pages, args.lang, scope)
         launch = command if command is not None else helper_command(cfg)
         try:
@@ -195,11 +252,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Write a searchable transcript to stdout.", allow_abbrev=False
     )
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s {_package_version()}",
-    )
+    parser.add_argument("--version", action=_VersionAction)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--pages", metavar="RANGE", help="PDF pages, for example 2,5-8")
     group.add_argument("--lang", choices=("auto", "es", "en"), help="speech language")
@@ -212,6 +265,12 @@ def main() -> int:
         "file", metavar="FILE", help="one PDF, image, recording, or - for stdin"
     )
     args = parser.parse_args()
+    import subprocess
+
+    from pydantic import ValidationError
+
+    from .model import Failure
+
     try:
         transcribe(args)
     except Failure as e:
