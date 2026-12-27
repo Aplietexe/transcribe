@@ -323,7 +323,9 @@ def encode_flac(path: Path, index: int, output: Path) -> int:
         # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
         size = output.stat().st_size
         with output.open("rb") as audio:
-            header = audio.read(26)
+            header = audio.read(42)
+        if len(header) < 42 or not header.startswith(b"fLaC"):
+            raise Failure("invalid FLAC output from ffmpeg")
         samples = int.from_bytes(header[21:26]) & ((1 << 36) - 1)
         if size > MAX_MEDIA or samples * 2 > MAX_MEDIA:
             raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
@@ -331,8 +333,6 @@ def encode_flac(path: Path, index: int, output: Path) -> int:
             raise Failure("cannot decode the audio track", 2)
         if not samples:
             raise Failure("the audio track has no samples", 2)
-        if size < 42 or not header.startswith(b"fLaC"):
-            raise Failure("invalid FLAC output from ffmpeg")
         return size
 
 
