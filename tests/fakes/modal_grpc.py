@@ -147,6 +147,8 @@ class _BlobStore:
         self.uploads: list[tuple[str, int]] = []
         self.put_attempts = 0
         self.fail_put: bool = False
+        self.get_attempts: list[str] = []
+        self.fail_get = False
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -158,6 +160,19 @@ class _BlobStore:
         store = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                blob_id = self.path.lstrip("/")
+                with store._lock:
+                    store.get_attempts.append(blob_id)
+                    body = store.blobs.get(blob_id)
+                if store.fail_get or body is None:
+                    self.send_error(503 if store.fail_get else 404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_PUT(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length)
@@ -233,6 +248,12 @@ class FakeModalService:
                 Cardinality.UNARY_UNARY,
                 api_pb2.BlobCreateRequest,
                 api_pb2.BlobCreateResponse,
+            ),
+            "/modal.client.ModalClient/BlobGet": Handler(
+                self.BlobGet,
+                Cardinality.UNARY_UNARY,
+                api_pb2.BlobGetRequest,
+                api_pb2.BlobGetResponse,
             ),
             "/modal.client.ModalClient/FunctionMap": Handler(
                 self.FunctionMap,
@@ -402,6 +423,16 @@ class FakeModalService:
                 blob_ids=[blob_id],
                 upload_urls=api_pb2.UploadUrlList(items=[url]),
             )
+        )
+
+    async def BlobGet(self, stream: Stream[Any, Any]) -> None:
+        req = await stream.recv_message()
+        assert req is not None
+        self._auth(stream)
+        if self.blobs.base_url is None:
+            raise GRPCError(Status.UNAVAILABLE, "blob store unavailable")
+        await stream.send_message(
+            api_pb2.BlobGetResponse(download_url=f"{self.blobs.base_url}/{req.blob_id}")
         )
 
     def _decode_input(

@@ -50,11 +50,25 @@ def classify_submit(exc: BaseException) -> NotSubmitted | None:
 def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
     if isinstance(exc, modal.exception.InputCancellation):
         return TerminalFailure(f"call {call_id} was cancelled")
-    if isinstance(exc, modal.exception.ExecutionError):
-        if isinstance(exc.__cause__, ModuleNotFoundError):
+    frames = traceback.extract_tb(exc.__traceback__)
+    remote_traceback = hasattr(exc, "__line_cache__") or any(
+        frame.filename.startswith("<ta-") for frame in frames
+    )
+    # Modal 1.7.1 downloads blobs inside _process_result before checking worker status.
+    if not remote_traceback and any(
+        frame.filename.endswith("blob_utils.py") for frame in frames
+    ):
+        return None
+    if isinstance(exc.__cause__, ModuleNotFoundError):
+        if isinstance(exc, modal.exception.DeserializationError):
             return None
-        return TerminalFailure(f"call {call_id} ended with ExecutionError")
+        # Only a failed worker's unreadable exception gets both SDK wrappers.
+        if isinstance(exc, modal.exception.ExecutionError) and not isinstance(
+            exc.__context__, modal.exception.DeserializationError
+        ):
+            return None
     terminal_types = (
+        modal.exception.ExecutionError,
         modal.exception.FunctionTimeoutError,
         modal.exception.OutputExpiredError,
         modal.exception.RemoteError,
@@ -64,19 +78,13 @@ def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
     )
     if isinstance(exc, terminal_types):
         return TerminalFailure(f"call {call_id} ended with {type(exc).__name__}")
-    if isinstance(exc, Exception) and not _is_transient(exc):
-        if hasattr(exc, "__line_cache__"):
-            return TerminalFailure(f"worker failed in {call_id} ({type(exc).__name__})")
-        frames = traceback.extract_tb(exc.__traceback__)
-        if any(
-            frame.filename.startswith("<ta-")
-            or (
-                frame.name == "_process_result"
-                and frame.filename.endswith("function_utils.py")
-            )
-            for frame in frames
-        ):
-            return TerminalFailure(f"worker failed in {call_id} ({type(exc).__name__})")
+    raised_by_processor = (
+        bool(frames)
+        and frames[-1].name == "_process_result"
+        and frames[-1].filename.endswith("function_utils.py")
+    )
+    if isinstance(exc, Exception) and (remote_traceback or raised_by_processor):
+        return TerminalFailure(f"worker failed in {call_id} ({type(exc).__name__})")
     return None
 
 
