@@ -1,6 +1,7 @@
 """Offline installed-wheel system tests (client-only + full host with loopback Modal gRPC)."""
 
 import hashlib
+import io
 import json
 import os
 import stat
@@ -16,16 +17,16 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
+from grpclib.const import Status
 from PIL import Image
 
-from tests.fakes.modal_grpc import FakeModalServer
+from tests.fakes.modal_grpc import CallRecord, FakeModalServer, default_handler
 from tests.wire_helpers import (
     host_wire_session,
     seed_raw_cache,
     write_workspace_config,
 )
-from transcribe import media
-from transcribe.model import APP, ASR, OCR, SPEECH_SETTINGS, Kind, Request
+from transcribe.model import Kind, Request
 from transcribe.wire import receive, receive_hello, send
 
 pytestmark = pytest.mark.timeout(240)
@@ -118,7 +119,7 @@ def installed_envs(tmp_path_factory):
 
 @pytest.fixture
 def invoke(installed_envs, tmp_path):
-    def call(*args, data=None, binary=None, extra_env=None, stdout=None):
+    def call(*args, data=None, binary=None, extra_env=None, stdout=subprocess.PIPE):
         env = {
             "HOME": str(tmp_path),
             "PATH": os.environ["PATH"],
@@ -129,7 +130,7 @@ def invoke(installed_envs, tmp_path):
         return subprocess.run(
             [binary or installed_envs["client"], *args],
             input=data,
-            stdout=subprocess.PIPE if stdout is None else stdout,
+            stdout=stdout,
             stderr=subprocess.PIPE,
             cwd=tmp_path,
             env=env,
@@ -150,19 +151,30 @@ def _file_request(path: Path, kind: Kind, pages: tuple[int, ...] = (1,)) -> Requ
     )
 
 
-def _provenance(sha256: str, *, settings: str, revision: str) -> dict[str, str]:
-    return {
-        "app": APP,
-        "settings": settings,
-        "revision": revision,
-        "sha256": sha256,
-    }
-
-
 def _make_pdf(path: Path) -> Path:
     images = [Image.new("RGB", (100, 90), color) for color in ("red", "white", "green")]
     images[0].save(path, format="PDF", save_all=True, append_images=images[1:])
     return path
+
+
+def _pdf_marker(call: CallRecord) -> tuple[int, str]:
+    with Image.open(io.BytesIO(call.data)) as image:
+        pixel = image.convert("RGB").getpixel((image.width // 2, image.height // 2))
+    # Pillow embeds JPEGs in the PDF, so allow small channel rounding errors.
+    colors = [(255, 0, 0), (255, 255, 255), (0, 128, 0)]
+    for page, color in enumerate(colors, 1):
+        if pixel == pytest.approx(color, abs=3):
+            return page, f"page {call.sha256[:8]} rgb={pixel}"
+    raise AssertionError(f"unexpected PDF page color {pixel}")
+
+
+def _check_pages(stdout: bytes, pages: list[int], markers: dict[int, str]):
+    records = [json.loads(line) for line in stdout.splitlines()]
+    assert [r["page"] for r in records] == pages
+    for record, page in zip(records, pages, strict=True):
+        assert record["text"] == markers[page]
+        assert markers[page] in record["html"]
+    return records
 
 
 def _make_wav(path: Path, seconds: int = 2, *, silent: bool = False) -> Path:
@@ -228,11 +240,11 @@ def test_version_flag_and_host_entry_point_direct(installed_envs, invoke, tmp_pa
             tmp_path / ".cache/transcribe",
             req,
             1,
-            {"html": "<p>v013</p>", "width": 8, "height": 8},
+            {"html": "<p>cached</p>", "width": 8, "height": 8},
         )
         send(stdin, req.model_dump_json().encode())
         done = json.loads(receive(stdout))
-        assert done["result"]["html"] == "<p>v013</p>"
+        assert done["result"]["html"] == "<p>cached</p>"
         send(stdin, b"")
 
 
@@ -280,9 +292,12 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
 
         md = invoke(pdf, binary=host_cli)
         assert md.returncode == 0, md.stderr
-        assert len(srv.service.accepted) == 3
-        headers = subprocess.check_output(["rg", "^## Page"], input=md.stdout)
-        assert headers.splitlines() == [b"## Page 1", b"## Page 2", b"## Page 3"]
+        assert srv.service.submit_attempts == len(srv.service.accepted) == 3
+        markers = dict(_pdf_marker(call) for call in srv.service.accepted)
+        assert markers.keys() == {1, 2, 3}
+        assert md.stdout.decode() == "\n".join(
+            f"## Page {page}\n\n{markers[page]}\n" for page in (1, 2, 3)
+        )
         cache_files = list((tmp_path / ".cache/transcribe").rglob("*.json"))
         assert len(cache_files) == 3
         assert all(stat.S_IMODE(f.stat().st_mode) & 0o077 == 0 for f in cache_files)
@@ -299,13 +314,10 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         )
         assert stdin_replay.returncode == 0, stdin_replay.stderr
         assert stdin_replay.stdout == renamed_replay.stdout
-        assert len(srv.service.accepted) == 3
+        _check_pages(renamed_replay.stdout, [1, 3], markers)
+        assert srv.service.submit_attempts == len(srv.service.accepted) == 3
         assert len(srv.service.lookups) == lookups_before
         assert len(srv.service.billing_reads) == billing_before
-        jq_pages = subprocess.check_output(
-            ["jq", "-c", ".page"], input=renamed_replay.stdout
-        )
-        assert jq_pages.splitlines() == [b"1", b"3"]
 
         write_workspace_config(tmp_path / ".config")
         srv.write_modal_toml(tmp_path)
@@ -325,16 +337,16 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
 
         silent_wav = _make_wav(tmp_path / "silent.wav", seconds=1, silent=True)
 
-        settings = "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
-
         def silent_handler(call):
-            return {
-                "language": None,
-                "segments": [],
-                "warnings": ["no speech detected"],
-                "provenance": _provenance(call.sha256, settings=settings, revision=ASR),
-            }
+            reply = default_handler(call)
+            reply.update(language=None, segments=[], warnings=["no speech detected"])
+            if stale_settings:
+                reply["provenance"]["settings"] = (
+                    "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
+                )
+            return reply
 
+        stale_settings = True
         srv.service.handler = silent_handler
         stale = invoke(silent_wav, binary=host_cli)
         assert stale.returncode == 75 and stale.stdout == b""
@@ -344,7 +356,7 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         failed = json.loads(entry.read_bytes())
         assert failed["code"] == 75 and "result" not in failed
 
-        settings = SPEECH_SETTINGS
+        stale_settings = False
         sil = invoke(silent_wav, binary=host_cli)
         assert len(srv.service.accepted) == 7
         assert sil.returncode == 0 and sil.stdout == b""
@@ -388,12 +400,6 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
     host_cli = installed_envs["host_cli"]
     write_workspace_config(tmp_path / ".config")
     pdf = _make_pdf(tmp_path / "overlap.pdf")
-    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
-    with media.prepare(pdf, digest, "2-3", None, None) as source:
-        with source.payload(2) as frame:
-            page2_sha = hashlib.sha256(b"".join(frame.chunks)).hexdigest()
-        with source.payload(3) as frame:
-            page3_sha = hashlib.sha256(b"".join(frame.chunks)).hexdigest()
 
     with FakeModalServer(tmp_path) as srv:
         srv.write_modal_toml(tmp_path)
@@ -402,10 +408,11 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
         release = threading.Event()
 
         def on_submit(rec):
-            if rec.sha256 == page2_sha:
+            page, _ = _pdf_marker(rec)
+            if page == 2:
                 srv.service.fetch_gate_events[rec.call_id] = release
                 gate_hit.set()
-            elif rec.sha256 == page3_sha:
+            elif page == 3:
                 page3_submitted.set()
 
         srv.service.on_submit = on_submit
@@ -427,19 +434,16 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
 
         assert p1.returncode == 0, p1.stderr
         assert p2.returncode == 0, p2.stderr
-        assert b"waiting for another caller's result" in p2.stderr
-        assert len(srv.service.accepted) == 3
-        assert sum(call.sha256 == page2_sha for call in srv.service.accepted) == 1
-        recs1 = [json.loads(line) for line in p1.stdout.splitlines()]
-        recs2 = [json.loads(line) for line in p2.stdout.splitlines()]
-        assert [r["page"] for r in recs1] == [1, 2]
-        assert [r["page"] for r in recs2] == [2, 3]
+        assert srv.service.submit_attempts == len(srv.service.accepted) == 3
+        markers = dict(_pdf_marker(call) for call in srv.service.accepted)
+        assert markers.keys() == {1, 2, 3}
+        recs1 = _check_pages(p1.stdout, [1, 2], markers)
+        recs2 = _check_pages(p2.stdout, [2, 3], markers)
         assert recs1[1] == recs2[0]
+        assert b"waiting for another caller's result" in p2.stderr
 
 
-def test_installed_spend_policy_provenance_and_lost_reply_recovery(
-    installed_envs, invoke, tmp_path
-):
+def test_installed_spend_policy_and_provenance(installed_envs, invoke, tmp_path):
     host_cli = installed_envs["host_cli"]
     restricted = tmp_path / "private-course"
     restricted.mkdir()
@@ -482,16 +486,13 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
         srv.set_credit("owner", Decimal("25.00"))
         srv.set_credit("alt", Decimal("25.00"))
 
-        orig_handler = srv.service.handler
-        srv.service.handler = lambda call: {
-            "html": "<p>stale</p>",
-            "width": 20,
-            "height": 20,
-            "warnings": [],
-            "provenance": _provenance(
-                call.sha256, settings="outdated-settings", revision=OCR
-            ),
-        }
+        def stale_handler(call):
+            reply = default_handler(call)
+            reply["html"] = "<p>stale</p>"
+            reply["provenance"]["settings"] = "outdated-settings"
+            return reply
+
+        srv.service.handler = stale_handler
         accepted_before = len(srv.service.accepted)
         mismatch = invoke(img2, binary=host_cli)
         assert mismatch.returncode == 75 and mismatch.stdout == b""
@@ -504,35 +505,161 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
         assert "stale" not in entry2_raw
         entry2 = json.loads(entry2_raw)
         assert entry2["code"] == 75 and "attempt" in entry2 and "result" not in entry2
-        srv.service.handler = orig_handler
+        srv.service.handler = default_handler
         fixed = invoke(img2, binary=host_cli)
         assert fixed.returncode == 0, fixed.stderr
         assert b"page " in fixed.stdout
         assert len(srv.service.accepted) == accepted_before + 2
 
-        img3 = tmp_path / "p3.png"
-        Image.new("RGB", (20, 20), "purple").save(img3, format="PNG")
-        srv.service.workspaces["owner"].accept_then_drop = True
-        before = len(srv.service.accepted)
-        lost = invoke(img3, binary=host_cli)
-        assert lost.returncode == 1 and b"uncertain" in lost.stderr
-        assert len(srv.service.accepted) == before + 1
 
-        srv.service.workspaces["owner"].accept_then_drop = False
-        blocked = invoke(img3, binary=host_cli)
-        assert blocked.returncode == 1 and b"unresolved" in blocked.stderr
-        assert len(srv.service.accepted) == before + 1
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
+def test_lost_reply_blocks_until_confirmed_rejection(
+    installed_envs, invoke, tmp_path, accepted
+):
+    host_cli = installed_envs["host_cli"]
+    write_workspace_config(tmp_path / ".config")
+    image = tmp_path / "purple.png"
+    Image.new("RGB", (20, 20), "purple").save(image)
+    key = _file_request(image, "image").key(1)
+    receipt = tmp_path / ".cache/transcribe" / key[:2] / f"{key}.json"
+    lock = receipt.with_suffix(".lock")
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        owner = srv.service.workspaces["owner"]
+        if accepted:
+            owner.accept_then_drop = True
+        else:
+            owner.submit_error = (Status.UNAVAILABLE, "lost before acceptance")
+        lost = invoke(image, binary=host_cli)
+        assert lost.returncode == 1 and lost.stdout == b""
+        assert b"uncertain" in lost.stderr and b"owner" in lost.stderr
+        attempts = srv.service.submit_attempts
+        assert attempts > 0 and len(srv.service.accepted) == int(accepted)
+        pending = json.loads(receipt.read_bytes())
+        assert pending["key"] == key and pending["workspace"] == "owner"
+        assert pending["call"] is None and "result" not in pending
+        inode = lock.stat().st_ino
 
-        # README manual recovery step: move only the .json file out, keep .lock
-        key3 = _file_request(img3, "image").key(1)
-        json_file = tmp_path / ".cache/transcribe" / key3[:2] / f"{key3}.json"
-        lock_file = json_file.with_suffix(".lock")
-        assert json_file.is_file() and lock_file.is_file()
-        json_file.rename(tmp_path / "unresolved.json")
-        recovered = invoke(img3, binary=host_cli)
-        assert recovered.returncode == 0, recovered.stderr
-        assert lock_file.is_file()
-        assert len(srv.service.accepted) == before + 2
+        owner.accept_then_drop = False
+        owner.submit_error = None
+        blocked = invoke(image, binary=host_cli)
+        assert blocked.returncode == 1 and blocked.stdout == b""
+        assert b"unresolved" in blocked.stderr and b"owner" in blocked.stderr
+        assert json.loads(receipt.read_bytes()) == pending
+        assert lock.stat().st_ino == inode
+        assert srv.service.submit_attempts == attempts
+        assert len(srv.service.accepted) == int(accepted)
+
+        if not accepted:
+            receipt.rename(tmp_path / "rejected.json")
+            recovered = invoke(image, binary=host_cli)
+            assert recovered.returncode == 0, recovered.stderr
+            assert b"rgb=(128, 0, 128)" in recovered.stdout
+            assert lock.stat().st_ino == inode
+            assert len(srv.service.accepted) == 1
+
+
+@pytest.fixture
+def v013_image(tmp_path):
+    # Frozen input and key from 0.1.3 (f4abad9), independent of today's encoder and key.
+    image = tmp_path / "red.png"
+    image.write_bytes(
+        bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73"
+            "0000001649444154789c63fccfc0c0c0c0c0c4c0c0c0c0c000000d1d01036ac29be9"
+            "0000000049454e44ae426082"
+        )
+    )
+    key = "3dae93ad891e92433e3a3f6bda479d78688a6eeda66431b1aa65a80542976f2d"
+    path = tmp_path / ".cache/transcribe/3d" / f"{key}.json"
+    path.parent.mkdir(parents=True)
+    return image, path
+
+
+def test_v013_complete_without_credentials(invoke, v013_image):
+    image, path = v013_image
+    result = {"html": "<p>archived</p>", "width": 2, "height": 2, "warnings": []}
+    path.write_text(json.dumps({"key": path.stem, "result": result}))
+    hit = invoke(image)
+    assert hit.returncode == 0, hit.stderr
+    assert hit.stdout == b"archived\n"
+
+
+@pytest.mark.parametrize("call_id", [None, "fc-013"])
+def test_v013_pending_never_publishes_unverified_output(
+    installed_envs, invoke, tmp_path, v013_image, call_id
+):
+    image, path = v013_image
+    pending = {"key": path.stem, "workspace": "alt", "call": call_id}
+    path.write_text(json.dumps(pending))
+    write_workspace_config(
+        tmp_path / ".config", workspaces=(("primary", "owner"), ("alt", "alt"))
+    )
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        data = image.read_bytes()
+        layout = {"html": "<p>old worker</p>", "width": 2, "height": 2, "warnings": []}
+        call = CallRecord(
+            call_id="fc-013",
+            workspace="alt",
+            app_name="transcribe-v1",
+            worker="OCR",
+            lang="auto",
+            data=data,
+            sha256=hashlib.sha256(data).hexdigest(),
+            blob_backed=False,
+            reply=layout,
+        )
+        srv.service.calls[call.call_id] = call
+        resumed = invoke(image, binary=installed_envs["host_cli"])
+        assert resumed.stdout == b""
+        assert srv.service.submit_attempts == 0 and not srv.service.accepted
+        entry = json.loads(path.read_bytes())
+        if call_id is None:
+            assert resumed.returncode == 1 and b"unresolved" in resumed.stderr
+            assert entry == pending and call.fetches == 0
+        else:
+            assert set(srv.service.lookups) == {"alt"} and call.fetches > 0
+            assert resumed.returncode == 75 and b"provenance" in resumed.stderr
+            assert entry["code"] == 75 and "result" not in entry
+
+
+def test_resume_saved_call_after_workspace_preference_changes(
+    installed_envs, invoke, tmp_path, v013_image
+):
+    image, path = v013_image
+    host_cli = installed_envs["host_cli"]
+    config = tmp_path / ".config"
+    write_workspace_config(config, workspaces=(("alt", "alt"),))
+
+    def interrupt_fetch(call):
+        call.fetch_error = (Status.UNAVAILABLE, "temporary network drop")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        srv.service.on_submit = interrupt_fetch
+        interrupted = invoke(image, binary=host_cli)
+        assert interrupted.returncode == 1 and interrupted.stdout == b""
+        (call,) = srv.service.accepted
+        assert call.workspace == "alt" and call.fetches > 0
+        pending = json.loads(path.read_bytes())
+        assert pending["workspace"] == call.workspace
+        assert pending["call"] == call.call_id
+        assert pending["payload"] == call.sha256
+
+        write_workspace_config(
+            config, workspaces=(("primary", "owner"), ("alt", "alt"))
+        )
+        fetches = call.fetches
+        call.fetch_error = None
+        resumed = invoke(image, binary=host_cli)
+        assert resumed.returncode == 0, resumed.stderr
+        assert resumed.stdout == f"page {call.sha256[:8]} rgb=(255, 0, 0)\n".encode()
+        assert call.fetches > fetches
+        assert srv.service.submit_attempts == len(srv.service.accepted) == 1
+        assert set(srv.service.lookups) == {"alt"}
+        assert isinstance(call.reply, dict)
+        assert json.loads(path.read_bytes())["result"]["html"] == call.reply["html"]
 
 
 def test_simulated_remote_ssh_host_and_banner_error(installed_envs, invoke, tmp_path):
@@ -554,19 +681,12 @@ def test_simulated_remote_ssh_host_and_banner_error(installed_envs, invoke, tmp_
         1,
         {"html": "<p>remote hit</p>", "width": 12, "height": 12},
     )
-    res = invoke(
-        photo,
-        binary=installed_envs["client"],
-        extra_env={"PATH": f"{shim_dir}:{os.environ['PATH']}"},
-    )
+    env = {"PATH": f"{shim_dir}:{os.environ['PATH']}"}
+    res = invoke(photo, extra_env=env)
     assert res.returncode == 0 and res.stdout == b"remote hit\n"
 
     ssh_shim.write_text("#!/bin/sh\necho 'MOTD banner noise'\nexit 255\n")
-    bad = invoke(
-        photo,
-        binary=installed_envs["client"],
-        extra_env={"PATH": f"{shim_dir}:{os.environ['PATH']}"},
-    )
+    bad = invoke(photo, extra_env=env)
     assert bad.returncode == 75 and bad.stdout == b"" and b"MOTD banner" in bad.stderr
 
 
@@ -575,17 +695,11 @@ def test_partial_and_missing_grant(invoke, book, tmp_path):
     (
         tmp_path / ".cache" / "transcribe" / req.key(2)[:2] / (req.key(2) + ".json")
     ).unlink()
-    existing = tmp_path / "notes.md"
-    existing.write_bytes(b"KEEP ME\n")
     pending = tmp_path / "notes.md.tmp"
     with pending.open("wb") as stdout:
         result = invoke(book, stdout=stdout)
-    if result.returncode == 0:
-        pending.replace(existing)
-    assert existing.read_bytes() == b"KEEP ME\n"
     assert result.returncode == 77, result.stderr
-    partial = pending.read_bytes()
-    assert b"## Page 1" in partial and b"## Page 3" not in partial
+    assert pending.read_bytes() == "## Page 1\n\nprimera edición\n".encode()
     assert b"unit 2" in result.stderr
 
 
