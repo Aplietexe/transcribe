@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
@@ -238,6 +239,73 @@ def test_unmapped_helper_exceptions_and_teardown_warning(private, capsys):
     assert "teardown warning" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("code", [75, 77])
+def test_teardown_cannot_replace_workspace_refusal(private, capsys, code):
+    write_workspace_config(private)
+    req = Request(protocol=1, kind="image", digest="4" * 64, pages=(1,))
+
+    def bad_close():
+        raise RuntimeError("close failed")
+
+    async def refuse(route: Workspace, lifetime: AsyncExitStack) -> Account:
+        lifetime.callback(bad_close)
+        raise Failure("workspace unavailable", code)
+
+    _, replies = _run_serve(req, connect_factory=refuse)
+    (error,) = replies
+    assert error["code"] == code
+    assert "unit 1" in error["message"]
+    assert "teardown warning" in capsys.readouterr().err
+
+
+def test_repeated_cancellation_waits_for_accepted_receipt(private):
+    write_workspace_config(private)
+    req = Request(protocol=1, kind="image", digest="6" * 64, pages=(1,))
+    frames = io.BytesIO()
+    send(frames, req.model_dump_json().encode())
+    send(frames, b"accepted")
+    frames.seek(0)
+    out = io.BytesIO()
+    accepted = asyncio.Event()
+    release = asyncio.Event()
+
+    class GatedPeer(_StubPeer):
+        async def submit(self, request: Request, data: bytes) -> str:
+            handle = await super().submit(request, data)
+            accepted.set()
+            await release.wait()
+            return handle
+
+    peer = GatedPeer()
+
+    async def connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
+        return peer
+
+    async def interrupt():
+        task = asyncio.create_task(serve(frames, out, connect_factory=connect))
+        await accepted.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(interrupt())
+    out.seek(0)
+    receive_hello(out)
+    assert json.loads(receive(out)) == {"kind": "need", "page": 1}
+    assert out.read() == b""
+    key = req.key(1)
+    receipt = private / "transcribe" / key[:2] / f"{key}.json"
+    assert json.loads(receipt.read_bytes())["call"] == "fc-1"
+    _, replies = _run_serve(req, b"", connect_factory=connect)
+    assert replies[0]["result"]["html"] == peer.html
+    assert peer.uploads == [b"accepted"]
+
+
 @pytest.mark.parametrize("teardown_raises", [False, True])
 def test_serve_cancellation_completes_teardown_without_error_frame(
     private, capsys, teardown_raises
@@ -401,6 +469,41 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
         transcribe(args)
         out = capsysbinary.readouterr().out.decode()
         assert "page " in out and len(srv.service.accepted) == 1
+
+
+@pytest.mark.parametrize("bad_config", ["[broken", 'loglevel = "bad"'])
+def test_malformed_modal_config_keeps_policy_frame_clean(tmp_path, bad_config):
+    write_workspace_config(tmp_path / ".config")
+    req = Request(protocol=1, kind="image", digest="3" * 64, pages=(1,))
+    with FakeModalServer(tmp_path) as srv:
+        toml = srv.write_modal_toml(tmp_path)
+        toml.write_text(
+            toml.read_text().replace("[primary]", f"[primary]\n{bad_config}")
+        )
+        with host_wire_session(
+            [sys.executable, "-m", "transcribe.host"], {"HOME": str(tmp_path)}
+        ) as (stdin, stdout):
+            receive_hello(stdout)
+            send(stdin, req.model_dump_json().encode())
+            assert json.loads(receive(stdout))["code"] == 77
+        assert not srv.service.lookups and not srv.service.billing_reads
+        assert not srv.service.accepted
+
+
+def test_disconnected_client_does_not_change_host_exit_during_flush(tmp_path):
+    with subprocess.Popen(
+        [sys.executable, "-m", "transcribe.host"],
+        env={"HOME": str(tmp_path)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        assert proc.stdout is not None
+        receive_hello(proc.stdout)
+        proc.stdout.close()
+        _, err = proc.communicate(input=b"", timeout=10)
+        assert proc.returncode == 1
+        assert err == b""
 
 
 @pytest.mark.parametrize(
