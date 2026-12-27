@@ -222,6 +222,16 @@ def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path, format):
     assert scan.getpixel((5, 5)) == (117, 117, 117)
 
 
+def test_rotated_sixteen_bit_tiff_keeps_its_rows(tmp_path):
+    path = tmp_path / "scan.tiff"
+    scan = Image.new("I;16", (3, 2))
+    scan.putdata((0, 30000, 65535) * 2)
+    scan.save(path, tiffinfo={0x0112: 6})
+    upright = decoded(load(path)[1])
+    assert upright.size == (2, 3)
+    assert upright.convert("L").tobytes() == bytes([0, 0, 117, 117, 255, 255])
+
+
 @pytest.mark.parametrize(
     "tones",
     [
