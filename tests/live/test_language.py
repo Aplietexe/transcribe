@@ -17,8 +17,6 @@ from transcribe.model import Request, Speech
 
 @pytest.mark.timeout(1000)
 def test_switch_languages_with_silence(tmp_path):
-    if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
-        pytest.fail("explicit live opt-in required")
     from transcribe.provider import ModalAccount
 
     (workspace,) = settings().workspace

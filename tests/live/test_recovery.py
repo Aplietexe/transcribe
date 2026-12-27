@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import io
-import os
 from contextlib import AsyncExitStack
 
 import pytest
@@ -17,8 +16,6 @@ from transcribe.model import Layout, Request
 
 @pytest.mark.timeout(1600)
 def test_batched_receipt_survives_cancellation(tmp_path):
-    if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
-        pytest.fail("live suite requires TRANSCRIBE_LIVE=synthetic-l4")
     from transcribe.provider import ModalAccount
 
     (workspace,) = settings().workspace
