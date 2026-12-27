@@ -24,8 +24,8 @@ from .model import (
     Result,
     Speech,
     Token,
-    validate_result,
 )
+from .model import validate_result as validate
 
 
 class Pending(Record):
@@ -53,9 +53,15 @@ state = TypeAdapter(Entry)
 
 def read(path: Path, key: str) -> Entry | None:
     try:
-        entry = state.validate_json(path.read_bytes())
+        data = path.read_bytes()
     except FileNotFoundError:
         return None
+    return decode(data, key)
+
+
+def decode(data: bytes, key: str) -> Entry:
+    try:
+        entry = state.validate_json(data)
     except ValidationError as exc:
         raise Failure(f"invalid cache entry {key}, inspect before retrying") from exc
     if entry.key != key:
@@ -92,29 +98,52 @@ def record_failure(path: Path, key: str, exc: Failure) -> None:
     )
 
 
+def hand_off_failure(current: Path, failure: Failed) -> None:
+    # Callers that already saw this failure are waiting for the retry.
+    for slot in current.parent.iterdir():
+        if slot.name.startswith(f"{failure.key}.wait.") and slot != current:
+            fd = os.open(slot, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+            with os.fdopen(fd, "wb") as f:
+                f.write(failure.model_dump_json().encode())
+            slot.unlink()
+
+
 @asynccontextmanager
 async def claim(
-    path: Path, transfer: asyncio.Lock | None
+    path: Path, slot: Path, transfer: asyncio.Lock | None
 ) -> AsyncGenerator[AsyncExitStack]:
     reported = False
     delay = 0.01
-    with path.with_suffix(".lock").open("ab") as f:
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW
+    with (
+        path.with_suffix(".lock").open("ab") as f,
+        os.fdopen(os.open(slot, flags, 0o600), "rb") as waiter,
+    ):
         while True:
             async with AsyncExitStack() as turn:
                 if transfer is not None:
                     await turn.enter_async_context(transfer)
                 try:
                     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
                 except BlockingIOError:
-                    if not reported:
-                        print(
-                            "transcribe: waiting for another caller's result",
-                            file=sys.stderr,
-                        )
-                        reported = True
-                else:
+                    acquired = False
+                # Only read after unlink. Later retries cannot overwrite this inode.
+                if os.fstat(waiter.fileno()).st_nlink == 0 and (data := waiter.read()):
+                    failure = decode(data, path.stem)
+                    if not isinstance(failure, Failed):
+                        raise Failure(f"invalid failure for {path.stem}")
+                    raise Failure(failure.message, failure.code)
+                if acquired:
                     yield turn
+                    slot.unlink(missing_ok=True)
                     return
+                if not reported:
+                    print(
+                        "transcribe: waiting for another caller's result",
+                        file=sys.stderr,
+                    )
+                    reported = True
             await asyncio.sleep(delay)
             delay = min(delay * 2, 0.1)
 
@@ -151,10 +180,6 @@ async def submit(
             f"unable to save receipt {call} for {pending.key} on {pending.workspace}"
         ) from exc
     return entry
-
-
-def validate(request: Request, result: Result) -> Result:
-    return validate_result(request, result)
 
 
 def worker_result(request: Request, entry: Pending, raw: object) -> Result:
@@ -211,7 +236,9 @@ class Cache:
             return validate(request, hit.result)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         folder.mkdir(exist_ok=True, mode=0o700)
-        async with claim(path, self.transfer) as turn:
+        generation = f"after-{hit.attempt}" if isinstance(hit, Failed) else "pending"
+        slot = path.with_suffix(f".wait.{generation}")
+        async with claim(path, slot, self.transfer) as turn:
             entry = read(path, key)
             if isinstance(entry, Complete):
                 return validate(request, entry.result)
@@ -220,6 +247,8 @@ class Cache:
                     raise Failure(entry.message, entry.code)
                 entry = None
             if entry is None:
+                if isinstance(hit, Failed):
+                    hand_off_failure(slot, hit)
                 if self.stopped:
                     raise self.stopped
                 try:
