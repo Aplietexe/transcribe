@@ -6,20 +6,27 @@ import json
 import os
 import stat
 import struct
-import subprocess
 import sys
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from PIL import Image
 
 from tests.fakes.modal_grpc import FakeModalServer
+from tests.wire_helpers import (
+    host_wire_session,
+    seed_raw_cache,
+    write_workspace_config,
+)
+from transcribe.billing import Account
 from transcribe.cli import transcribe
+from transcribe.config import Workspace
 from transcribe.host import serve
-from transcribe.model import APP, OCR, OCR_SETTINGS, Request
-from transcribe.wire import receive, receive_hello, send
+from transcribe.model import APP, OCR, OCR_SETTINGS, Failure, Request
+from transcribe.wire import Hello, receive, receive_hello, send
 
 
 @pytest.fixture
@@ -29,32 +36,74 @@ def private(tmp_path, monkeypatch):
     return tmp_path
 
 
+class _StubPeer:
+    def __init__(self, html: str = "<p>ok</p>") -> None:
+        self.html = html
+        self.uploads: list[bytes] = []
+        self._digests: dict[str, str] = {}
+
+    async def remaining(self) -> Decimal:
+        return Decimal(10)
+
+    async def submit(self, request: Request, data: bytes) -> str:
+        self.uploads.append(data)
+        handle = f"fc-{len(self.uploads)}"
+        self._digests[handle] = hashlib.sha256(data).hexdigest()
+        return handle
+
+    async def fetch(self, call_id: str) -> dict[str, Any]:
+        return {
+            "width": 40,
+            "height": 50,
+            "html": self.html,
+            "provenance": {
+                "app": APP,
+                "settings": OCR_SETTINGS,
+                "revision": OCR,
+                "sha256": self._digests[call_id],
+            },
+        }
+
+
+def _run_serve(
+    req: Request,
+    *extra: bytes,
+    connect_factory: Callable[[Workspace, AsyncExitStack], Awaitable[Account]]
+    | None = None,
+) -> tuple[Hello, list[dict[str, Any]]]:
+    frames = io.BytesIO()
+    send(frames, req.model_dump_json().encode())
+    for chunk in extra:
+        send(frames, chunk)
+    frames.seek(0)
+    out = io.BytesIO()
+    asyncio.run(serve(frames, out, connect_factory=connect_factory))
+    end = out.tell()
+    out.seek(0)
+    hello = receive_hello(out)
+    replies: list[dict[str, Any]] = []
+    while out.tell() < end:
+        replies.append(json.loads(receive(out)))
+    assert out.read() == b""
+    return hello, replies
+
+
 def test_replay_only_the_selected_pages_without_config(private):
     req = Request(protocol=1, kind="pdf", digest="9" * 64, pages=(3, 7))
-    frames = io.BytesIO()
-    output = io.BytesIO()
-    send(frames, req.model_dump_json().encode())
     for page in req.pages:
-        key = req.key(page)
-        folder = private / "transcribe" / key[:2]
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / (key + ".json")).write_text(
-            json.dumps(
-                {"key": key, "result": {"html": f"á {page}", "width": 12, "height": 20}}
-            )
+        seed_raw_cache(
+            private / "transcribe",
+            req,
+            page,
+            {"html": f"á {page}", "width": 12, "height": 20},
         )
-        send(frames, b"")
-    frames.seek(0)
-    asyncio.run(serve(frames, output))
-    output.seek(0)
-    hello = receive_hello(output)
+    hello, replies = _run_serve(req, *(b"" for _ in req.pages))
     assert hello.protocol == 1
     assert hello.cache_root == str(private / "transcribe")
-    for page in req.pages:
-        body = json.loads(receive(output))
+    assert len(replies) == len(req.pages)
+    for page, body in zip(req.pages, replies, strict=True):
         assert body["page"] == page
         assert body["result"]["html"] == f"á {page}"
-    assert output.read() == b""
 
 
 @pytest.mark.parametrize(
@@ -76,84 +125,65 @@ def test_corrupt_frames(private, packet, code):
 
 
 def test_unavailable_route_and_empty_scope_never_request_media(private):
-    for scope, expected_code in [(None, 77), ((), 77)]:
-        req = Request(
-            protocol=1,
-            kind="speech",
-            lang="en",
-            digest="f" * 64,
-            pages=(1,),
-            scope=scope,
-        )
-        frames = io.BytesIO()
-        send(frames, req.model_dump_json().encode())
-        frames.seek(0)
-        out = io.BytesIO()
-        asyncio.run(serve(frames, out))
-        out.seek(0)
-        receive_hello(out)
-        assert json.loads(receive(out))["code"] == expected_code
-        assert out.read() == b""
+    unconfigured = Request(
+        protocol=1,
+        kind="speech",
+        lang="en",
+        digest="f" * 64,
+        pages=(1,),
+        scope=None,
+    )
+    _, replies = _run_serve(unconfigured)
+    assert len(replies) == 1
+    assert replies[0]["code"] == 77
+    assert "no authorized workspace" in replies[0]["message"]
+
+    write_workspace_config(private)
+    forbidden = Request(
+        protocol=1,
+        kind="speech",
+        lang="en",
+        digest="f" * 64,
+        pages=(1,),
+        scope=(),
+    )
+    seed_raw_cache(
+        private / "transcribe",
+        forbidden,
+        1,
+        {"language": "en", "segments": []},
+    )
+
+    async def forbid_connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
+        raise AssertionError("must not connect")
+
+    _, replies = _run_serve(forbidden, connect_factory=forbid_connect)
+    assert len(replies) == 1
+    assert replies[0]["code"] == 77
+    assert "forbids" in replies[0]["message"]
 
 
 def test_cold_handshake_and_verified_reuse(private):
-    folder = private / "transcribe"
-    folder.mkdir()
-    (folder / "config.toml").write_text(
-        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
-        f"verified_on={datetime.now(UTC).date()}\n"
-    )
+    cfg = write_workspace_config(private)
     media = b"unique synthetic payload"
-    digest = hashlib.sha256(media).hexdigest()
-    calls = []
+    peer = _StubPeer("<p>marker</p>")
 
-    class Peer:
-        async def remaining(self):
-            return Decimal(9)
-
-        async def submit(self, request, data):
-            assert data == media
-            calls.append(data)
-            return "fc-test"
-
-        async def fetch(self, handle):
-            assert handle == "fc-test"
-            return {
-                "width": 40,
-                "height": 50,
-                "html": "<p>marker</p>",
-                "provenance": {
-                    "app": APP,
-                    "settings": OCR_SETTINGS,
-                    "revision": OCR,
-                    "sha256": digest,
-                },
-            }
-
-    async def connect(route, lifetime: AsyncExitStack):
+    async def connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
         assert route.name == "owner"
-        return Peer()
+        return peer
 
     req = Request(protocol=1, kind="image", digest="d" * 64, pages=(1,))
-    for first in (True, False):
-        frames = io.BytesIO()
-        out = io.BytesIO()
-        send(frames, req.model_dump_json().encode())
-        if first:
-            send(frames, media)
-        else:
-            (folder / "config.toml").unlink()
-        send(frames, b"")
-        frames.seek(0)
-        asyncio.run(serve(frames, out, connect_factory=connect))
-        out.seek(0)
-        receive_hello(out)
-        if first:
-            assert json.loads(receive(out)) == {"kind": "need", "page": 1}
-        done = json.loads(receive(out))
-        assert done["result"]["html"] == "<p>marker</p>"
-        assert out.read() == b""
-        assert calls == [media]
+    _, cold = _run_serve(req, media, b"", connect_factory=connect)
+    assert len(cold) == 2
+    assert cold[0] == {"kind": "need", "page": 1}
+    assert cold[1]["result"]["html"] == "<p>marker</p>"
+    assert peer.uploads == [media]
+
+    cfg.unlink()
+    _, warm = _run_serve(req, b"", connect_factory=connect)
+    assert len(warm) == 1
+    assert warm[0]["result"]["html"] == "<p>marker</p>"
+    assert peer.uploads == [media]
 
 
 @pytest.mark.parametrize("damage", ["truncated", "wrongkey"])
@@ -171,83 +201,39 @@ def test_damaged_cache_cannot_trigger_replacement_upload(private, damage):
         ).encode()
     )
     path.write_bytes(bad)
-    frames = io.BytesIO()
-    out = io.BytesIO()
-    send(frames, req.model_dump_json().encode())
-    frames.seek(0)
-    asyncio.run(serve(frames, out))
-    out.seek(0)
-    receive_hello(out)
-    response = json.loads(receive(out))
-    assert response["code"] == 1 and key in response["message"]
+    _, replies = _run_serve(req)
+    assert len(replies) == 1
+    assert replies[0]["code"] == 1 and key in replies[0]["message"]
     assert path.read_bytes() == bad
 
 
 def test_unmapped_helper_exceptions_and_teardown_warning(private, capsys):
-    folder = private / "transcribe"
-    folder.mkdir()
-    (folder / "config.toml").write_text(
-        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
-        f"verified_on={datetime.now(UTC).date()}\n"
-    )
+    write_workspace_config(private)
     req = Request(protocol=1, kind="image", digest="e" * 64, pages=(1,))
 
-    async def exploding_connect(route, lifetime):
+    async def exploding_connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
         raise RuntimeError("unexpected internal bug")
 
-    frames = io.BytesIO()
-    send(frames, req.model_dump_json().encode())
-    frames.seek(0)
-    out = io.BytesIO()
-    asyncio.run(serve(frames, out, connect_factory=exploding_connect))
-    out.seek(0)
-    receive_hello(out)
-    err = json.loads(receive(out))
-    assert err["code"] == 1 and "RuntimeError" in err["message"]
+    _, replies = _run_serve(req, connect_factory=exploding_connect)
+    assert len(replies) == 1
+    assert replies[0]["code"] == 1 and "RuntimeError" in replies[0]["message"]
 
     # Teardown error after complete output must not emit an Error frame
-    media = b"teardown-ok"
-    digest = hashlib.sha256(media).hexdigest()
-
-    class GoodPeer:
-        async def remaining(self):
-            return Decimal(10)
-
-        async def submit(self, request, data):
-            return "fc-td"
-
-        async def fetch(self, handle):
-            return {
-                "width": 10,
-                "height": 10,
-                "html": "<p>done</p>",
-                "provenance": {
-                    "app": APP,
-                    "settings": OCR_SETTINGS,
-                    "revision": OCR,
-                    "sha256": digest,
-                },
-            }
-
-    async def flaky_close():
+    async def flaky_close() -> None:
         raise RuntimeError("socket already closed")
 
-    async def connect_with_bad_close(route, lifetime: AsyncExitStack):
+    async def connect_with_bad_close(
+        route: Workspace, lifetime: AsyncExitStack
+    ) -> Account:
         lifetime.push_async_callback(flaky_close)
-        return GoodPeer()
+        return _StubPeer("<p>done</p>")
 
-    frames2 = io.BytesIO()
-    send(frames2, req.model_dump_json().encode())
-    send(frames2, media)
-    send(frames2, b"")
-    frames2.seek(0)
-    out2 = io.BytesIO()
-    asyncio.run(serve(frames2, out2, connect_factory=connect_with_bad_close))
-    out2.seek(0)
-    receive_hello(out2)
-    assert json.loads(receive(out2)) == {"kind": "need", "page": 1}
-    assert json.loads(receive(out2))["result"]["html"] == "<p>done</p>"
-    assert out2.read() == b""
+    _, replies2 = _run_serve(
+        req, b"teardown-ok", b"", connect_factory=connect_with_bad_close
+    )
+    assert len(replies2) == 2
+    assert replies2[0] == {"kind": "need", "page": 1}
+    assert replies2[1]["result"]["html"] == "<p>done</p>"
     assert "teardown warning" in capsys.readouterr().err
 
 
@@ -255,12 +241,7 @@ def test_unmapped_helper_exceptions_and_teardown_warning(private, capsys):
 def test_serve_cancellation_completes_teardown_without_error_frame(
     private, capsys, teardown_raises
 ):
-    folder = private / "transcribe"
-    folder.mkdir()
-    (folder / "config.toml").write_text(
-        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
-        f"verified_on={datetime.now(UTC).date()}\n"
-    )
+    write_workspace_config(private)
     req = Request(protocol=1, kind="image", digest="7" * 64, pages=(1,))
     frames = io.BytesIO()
     send(frames, req.model_dump_json().encode())
@@ -272,14 +253,8 @@ def test_serve_cancellation_completes_teardown_without_error_frame(
         in_fetch = asyncio.Event()
         closed = False
 
-        class BlockingPeer:
-            async def remaining(self):
-                return Decimal(10)
-
-            async def submit(self, request, data):
-                return "fc-cancel"
-
-            async def fetch(self, handle):
+        class BlockingPeer(_StubPeer):
+            async def fetch(self, call_id: str) -> dict[str, Any]:
                 in_fetch.set()
                 await asyncio.sleep(60)
                 return {}
@@ -291,7 +266,7 @@ def test_serve_cancellation_completes_teardown_without_error_frame(
             if teardown_raises:
                 raise RuntimeError("close during cancel")
 
-        async def connect(route, lifetime: AsyncExitStack):
+        async def connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
             lifetime.push_async_callback(close_cb)
             return BlockingPeer()
 
@@ -318,19 +293,14 @@ def test_serve_reraises_non_exception_base_exception(private):
     class RemoteCancellation(BaseException):
         pass
 
-    folder = private / "transcribe"
-    folder.mkdir()
-    (folder / "config.toml").write_text(
-        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
-        f"verified_on={datetime.now(UTC).date()}\n"
-    )
+    write_workspace_config(private)
     req = Request(protocol=1, kind="image", digest="8" * 64, pages=(1,))
     frames = io.BytesIO()
     send(frames, req.model_dump_json().encode())
     frames.seek(0)
     out = io.BytesIO()
 
-    async def interrupt_connect(route, lifetime):
+    async def interrupt_connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
         raise RemoteCancellation("input cancelled")
 
     with pytest.raises(RemoteCancellation, match="input cancelled"):
@@ -341,73 +311,39 @@ def test_serve_reraises_non_exception_base_exception(private):
 
 
 def test_empty_media_and_invalid_ack_rejected_by_channel(private):
-    folder = private / "transcribe"
-    folder.mkdir()
-    (folder / "config.toml").write_text(
-        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
-        f"verified_on={datetime.now(UTC).date()}\n"
-    )
+    write_workspace_config(private)
     req = Request(protocol=1, kind="image", digest="c" * 64, pages=(1,))
 
-    class Peer:
-        async def remaining(self):
-            return Decimal(10)
-
-        async def submit(self, request, data):
-            return "fc-1"
-
-        async def fetch(self, handle):
-            return {}
-
-    async def connect(route, lifetime):
-        return Peer()
+    async def connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
+        return _StubPeer()
 
     # Empty media frame -> code 2
-    frames = io.BytesIO()
-    send(frames, req.model_dump_json().encode())
-    send(frames, b"")
-    frames.seek(0)
-    out = io.BytesIO()
-    asyncio.run(serve(frames, out, connect_factory=connect))
-    out.seek(0)
-    receive_hello(out)
-    assert json.loads(receive(out)) == {"kind": "need", "page": 1}
-    assert json.loads(receive(out))["code"] == 2
+    _, replies = _run_serve(req, b"", connect_factory=connect)
+    assert len(replies) == 2
+    assert replies[0] == {"kind": "need", "page": 1}
+    assert replies[1]["code"] == 2
 
     # Non-empty ack after cache hit -> code 1
-    key = req.key(1)
-    shard = private / "transcribe" / key[:2]
-    shard.mkdir(parents=True, exist_ok=True)
-    (shard / (key + ".json")).write_text(
-        json.dumps(
-            {"key": key, "result": {"html": "<p>ok</p>", "width": 5, "height": 5}}
-        )
+    seed_raw_cache(
+        private / "transcribe",
+        req,
+        1,
+        {"html": "<p>ok</p>", "width": 5, "height": 5},
     )
-    frames2 = io.BytesIO()
-    send(frames2, req.model_dump_json().encode())
-    send(frames2, b"bad-ack")
-    frames2.seek(0)
-    out2 = io.BytesIO()
-    asyncio.run(serve(frames2, out2))
-    out2.seek(0)
-    receive_hello(out2)
-    assert json.loads(receive(out2))["page"] == 1
-    assert json.loads(receive(out2))["code"] == 1
+    _, replies2 = _run_serve(req, b"bad-ack")
+    assert len(replies2) == 2
+    assert replies2[0]["page"] == 1
+    assert replies2[1]["code"] == 1
 
 
-def test_real_os_pipe_unbuffered_env_scrub_permissions_and_snapshot_toctou(
+def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
     tmp_path, monkeypatch, capsysbinary
 ):
     """End-to-end real OS-pipe duplex cold miss with PYTHONUNBUFFERED=1,
     ambient MODAL_* poison, 0o077 umask check, and real loopback gRPC server."""
     home = tmp_path / "home"
     home.mkdir()
-    cfg_dir = home / ".config/transcribe"
-    cfg_dir.mkdir(parents=True)
-    (cfg_dir / "config.toml").write_text(
-        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
-        f"verified_on={datetime.now(UTC).date()}\n"
-    )
+    write_workspace_config(home / ".config")
     # Create a large (>128 KiB) noisy PNG to force multi-buffer pipe transfers AND blob upload
     img_path = tmp_path / "noisy.png"
     raw_rgb = os.urandom(320 * 320 * 3)
@@ -427,16 +363,6 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_snapshot_toctou(
             MODAL_PROFILE="evil-profile",
         )
         # Launch real transcribe.host without -I so PYTHONUNBUFFERED=1 truly takes effect!
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "transcribe.host"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        assert proc.stdin and proc.stdout
-        hello = receive_hello(proc.stdout)
-        assert hello.cache_root == str(home / ".cache/transcribe")
         img_bytes = img_path.read_bytes()
         req = Request(
             protocol=1,
@@ -444,22 +370,30 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_snapshot_toctou(
             kind="image",
             pages=(1,),
         )
-        send(proc.stdin, req.model_dump_json().encode())
-        assert json.loads(receive(proc.stdout)) == {"kind": "need", "page": 1}
-        send(proc.stdin, img_bytes)
-        done = json.loads(receive(proc.stdout))
-        send(proc.stdin, b"")
-        proc.stdin.close()
-        assert proc.wait(timeout=30) == 0, proc.stderr.read() if proc.stderr else b""
+        with host_wire_session(
+            [sys.executable, "-m", "transcribe.host"], env, umask=0o022
+        ) as (stdin, stdout):
+            hello = receive_hello(stdout)
+            assert hello.cache_root == str(home / ".cache/transcribe")
+            send(stdin, req.model_dump_json().encode())
+            assert json.loads(receive(stdout)) == {"kind": "need", "page": 1}
+            send(stdin, img_bytes)
+            done = json.loads(receive(stdout))
+            send(stdin, b"")
         assert "page " in done["result"]["html"]
         assert len(srv.service.accepted) == 1
         assert srv.service.accepted[0].workspace == "owner"
 
-        # Verify cache file and directory permissions are private (0o700 / 0o600)
+        # Verify cache file, lock, shard dir, and umask-created ~/.cache are private (0o700 / 0o600)
         key = req.key(1)
         cache_file = home / ".cache/transcribe" / key[:2] / f"{key}.json"
-        assert stat.S_IMODE(cache_file.stat().st_mode) & 0o077 == 0
-        assert stat.S_IMODE(cache_file.parent.stat().st_mode) & 0o077 == 0
+        for path in (
+            cache_file,
+            cache_file.with_suffix(".lock"),
+            cache_file.parent,
+            home / ".cache",
+        ):
+            assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
 
         # Now run cli.transcribe() against the cached file and prove full cache hit
         monkeypatch.setenv("HOME", str(home))
@@ -484,9 +418,9 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
         'import sys; sys.stdout.buffer.write("No distro\\r\\n".encode("utf-16-le")); sys.exit(255)\n'
     )
     args = argparse.Namespace(file=str(photo), pages=None, lang=None, jsonl=False)
-    with pytest.raises(Exception, match="No distro") as err:
+    with pytest.raises(Failure, match="No distro") as err:
         transcribe(args, command=[sys.executable, str(banner_script)])
-    assert getattr(err.value, "code", None) == 75
+    assert err.value.code == 75
 
     # 2. Helper exits non-zero AFTER completing output -> warns on stderr, does not fail!
     nonzero_script = tmp_path / "nonzero.py"
