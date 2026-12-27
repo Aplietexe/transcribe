@@ -79,25 +79,45 @@ def test_unknown_summary():
         ),
         (
             Request(
-                protocol=1, digest="a" * 64, kind="speech", pages=(1,), duration=0.0
+                protocol=1,
+                digest="a" * 64,
+                kind="speech",
+                audio_format="flac",
+                pages=(1,),
+                duration=0.0,
             ),
             Decimal("1.10"),
         ),
         (
             Request(
-                protocol=1, digest="a" * 64, kind="speech", pages=(1,), duration=299.9
+                protocol=1,
+                digest="a" * 64,
+                kind="speech",
+                audio_format="flac",
+                pages=(1,),
+                duration=299.9,
             ),
             Decimal("1.10"),
         ),
         (
             Request(
-                protocol=1, digest="a" * 64, kind="speech", pages=(1,), duration=300.0
+                protocol=1,
+                digest="a" * 64,
+                kind="speech",
+                audio_format="flac",
+                pages=(1,),
+                duration=300.0,
             ),
             Decimal("1.10"),
         ),
         (
             Request(
-                protocol=1, digest="a" * 64, kind="speech", pages=(1,), duration=3600.9
+                protocol=1,
+                digest="a" * 64,
+                kind="speech",
+                audio_format="flac",
+                pages=(1,),
+                duration=3600.9,
             ),
             Decimal("2.75"),
         ),
@@ -206,7 +226,14 @@ def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
     async def connect(w: Workspace) -> StubAccount:
         return accounts[w.name]
 
-    req = Request(protocol=1, digest="a" * 64, kind="speech", pages=(1,), duration=60.0)
+    req = Request(
+        protocol=1,
+        digest="a" * 64,
+        kind="speech",
+        audio_format="flac",
+        pages=(1,),
+        duration=60.0,
+    )
 
     async def scenario():
         # Workspace 1 expired (77), Workspace 2 transient failure (75) -> 75 wins

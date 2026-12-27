@@ -81,8 +81,7 @@ def default_handler(call: CallRecord) -> dict[str, Any]:
     """Produce a valid worker reply (with provenance) from the submitted bytes."""
     if call.worker == "Speech":
         lang = "es" if call.lang == "es" else "en"
-        dur = round(len(call.data) / 32000, 3)
-        word_end = max(0.1, min(dur, 1.0)) if dur else 0.5
+        word_end = 1.0
         return {
             "language": lang,
             "segments": [

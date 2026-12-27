@@ -2,6 +2,7 @@ import io
 import math
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
@@ -10,6 +11,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from transcribe.model import Failure, Language, Request
+from transcribe.wire import MAX_MEDIA
 
 DPI = 300
 PIXELS = 2**25
@@ -91,6 +93,7 @@ def prepare(
         protocol=1,
         digest=digest,
         kind="speech",
+        audio_format="flac",
         pages=(1,),
         lang=LANGUAGES[lang or "auto"],
         scope=scope,
@@ -230,31 +233,35 @@ def default_track(path: Path) -> Track:
     return Track(track.index, max(0.0, start - origin), max(0.0, duration))
 
 
-def has_flac_frames(audio: bytes) -> bool:
-    if not audio.startswith(b"fLaC"):
-        return False
-    pos = 4
-    while pos + 4 <= len(audio):
-        header = audio[pos : pos + 4]
-        size = int.from_bytes(header[1:4], "big")
-        pos += 4 + size
-        if header[0] & 0x80:
-            return pos < len(audio)
-    return False
-
-
 def flac(path: Path) -> bytes:
     track = default_track(path)
     decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *GUARD]
-    mono = (
-        "-map_metadata -1 -af aresample=async=1 "
-        "-ac 1 -ar 16000 -sample_fmt s16 -c:a flac -f flac pipe:1"
-    )
-    command = [*decode, "-i", f"file:{path}", "-map", f"0:{track.index}", *mono.split()]
-    audio = run(command, "cannot decode the audio track")
-    if not has_flac_frames(audio):
-        raise Failure("the audio track has no samples", 2)
-    return audio
+    filters = f"aresample=16000:async=1,atrim=end_sample={MAX_MEDIA // 2 + 1}"
+    mono = "-map_metadata -1 -ac 1 -sample_fmt s16 -c:a flac -f flac"
+    with tempfile.TemporaryDirectory() as folder:
+        output = Path(folder) / "speech.flac"
+        command = [
+            *decode,
+            "-i",
+            f"file:{path}",
+            "-map",
+            f"0:{track.index}",
+            "-af",
+            filters,
+            *mono.split(),
+            "-fs",
+            str(MAX_MEDIA + 1),
+            f"file:{output}",
+        ]
+        run(command, "cannot decode the audio track")
+        # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
+        with output.open("rb") as audio:
+            samples = int.from_bytes(audio.read(26)[21:26]) & ((1 << 36) - 1)
+        if not samples:
+            raise Failure("the audio track has no samples", 2)
+        if samples * 2 > MAX_MEDIA or output.stat().st_size > MAX_MEDIA:
+            raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
+        return output.read_bytes()
 
 
 def run(command: list[str], failure: str) -> bytes:

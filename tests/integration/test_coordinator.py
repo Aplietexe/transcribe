@@ -324,7 +324,13 @@ def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_
 
 def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
     sp_req = Request(
-        protocol=1, kind="speech", pages=(1,), digest="5" * 64, lang="es", duration=5.0
+        protocol=1,
+        kind="speech",
+        audio_format="flac",
+        pages=(1,),
+        digest="5" * 64,
+        lang="es",
+        duration=5.0,
     )
     bad_payloads = [
         {"html": "wrong-kind", "width": 10, "height": 10},

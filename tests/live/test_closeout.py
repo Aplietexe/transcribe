@@ -12,6 +12,7 @@ import modal
 import pytest
 from PIL import Image
 
+from tests.fakes.audio import speech_flac
 from transcribe.config import settings
 from transcribe.model import APP, ASR, OCR, OCR_SETTINGS, SPEECH_SETTINGS, Request
 from transcribe.provider import ModalAccount
@@ -62,7 +63,7 @@ def test_live_workspaces_idle_and_zero_billed():
 
 
 @pytest.mark.timeout(900)
-def test_live_worker_provenance_contract():
+def test_live_worker_provenance_contract(tmp_path):
     """Optionally verify live deployed OCR & Speech workers echo expected provenance."""
     if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
         pytest.fail("provenance check requires TRANSCRIBE_LIVE=synthetic-l4")
@@ -77,10 +78,15 @@ def test_live_worker_provenance_contract():
     png = buf.getvalue()
     ocr_req = Request(protocol=1, digest="a" * 64, kind="image", pages=(1,))
     speech_req = Request(
-        protocol=1, digest="b" * 64, kind="speech", pages=(1,), lang="en", duration=1.0
+        protocol=1,
+        digest="b" * 64,
+        kind="speech",
+        audio_format="flac",
+        pages=(1,),
+        lang="en",
+        duration=1.0,
     )
-    # 1 second of 16 kHz mono silence (PCM16) -> fast Speech provenance check
-    pcm = bytes(16000 * 2)
+    silence = speech_flac(tmp_path, bytes(16000 * 2))
 
     async def verify() -> None:
         async with AsyncExitStack() as stack:
@@ -95,7 +101,7 @@ def test_live_worker_provenance_contract():
             assert ocr_prov["revision"] == OCR
             assert ocr_prov["settings"] == OCR_SETTINGS
 
-            sp_cid = await acct.submit(speech_req, pcm)
+            sp_cid = await acct.submit(speech_req, silence)
             sp_raw = await acct.fetch(sp_cid)
             assert isinstance(sp_raw, dict)
             sp_prov = sp_raw.get("provenance")

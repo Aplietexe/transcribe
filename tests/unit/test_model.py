@@ -19,7 +19,7 @@ from transcribe.model import (
 
 GOLDEN_PDF = "ce9bf0f532df72bd7843f198584bb2a85b6ed07f7f2ac24a09b82e43fd19ac5d"
 GOLDEN_IMAGE = "781558159ab7c8b7452262489226f26a03ca8554d8cd2a78e574f2424699f46a"
-GOLDEN_SPEECH_ES = "02339b5bbd32e02cd9c87eeb165f2c7d446d24976c4810891c8c9b5f7f5e595a"
+GOLDEN_SPEECH_ES = "f8c21926350689ccfd384053fe1df578d8f5366a8be78b56ea25d891067872d0"
 
 
 def test_frozen_golden_cache_keys():
@@ -27,7 +27,14 @@ def test_frozen_golden_cache_keys():
     image = Request(
         protocol=1, digest="b" * 64, kind="image", pages=(1,), scope=("alt",)
     )
-    speech = Request(protocol=1, digest="c" * 64, kind="speech", pages=(1,), lang="es")
+    speech = Request(
+        protocol=1,
+        digest="c" * 64,
+        kind="speech",
+        audio_format="flac",
+        pages=(1,),
+        lang="es",
+    )
     assert pdf.key(1) == GOLDEN_PDF
     assert image.key(1) == GOLDEN_IMAGE
     assert speech.key(1) == GOLDEN_SPEECH_ES
@@ -47,6 +54,7 @@ def test_cache_key_sensitivity_and_invariance(monkeypatch):
         protocol=1,
         digest="a" * 64,
         kind="speech",
+        audio_format="flac",
         pages=(1,),
         lang="auto",
         offset=0.0,
@@ -79,6 +87,14 @@ def test_cache_key_sensitivity_and_invariance(monkeypatch):
 @pytest.mark.parametrize(
     "payload",
     [
+        {"protocol": 1, "digest": "a" * 64, "kind": "speech", "pages": [1]},
+        {
+            "protocol": 1,
+            "digest": "a" * 64,
+            "kind": "pdf",
+            "audio_format": "flac",
+            "pages": [1],
+        },
         {"protocol": True, "digest": "a" * 64, "kind": "image", "pages": [1]},
         {"protocol": 1.0, "digest": "a" * 64, "kind": "image", "pages": [1]},
         {"protocol": 2, "digest": "a" * 64, "kind": "image", "pages": [1]},
@@ -143,6 +159,7 @@ def test_validate_result_checks_kind_language_order_and_duration():
         protocol=1,
         digest="a" * 64,
         kind="speech",
+        audio_format="flac",
         pages=(1,),
         lang="es",
         duration=9.0,

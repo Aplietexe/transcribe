@@ -15,6 +15,7 @@ import pytest
 from modal._utils.async_utils import synchronizer
 from PIL import Image
 
+from tests.fakes.audio import speech_flac
 from transcribe.model import (
     APP,
     ASR,
@@ -247,17 +248,23 @@ SPANISH = [
 ]
 
 
-def test_speech_detects_language_and_returns_aligned_relative_times(capsys):
+@pytest.fixture(scope="module")
+def recording(tmp_path_factory):
+    pcm = bytes(range(256)) * 125
+    return pcm, speech_flac(tmp_path_factory.mktemp("speech"), pcm)
+
+
+def test_speech_detects_language_and_returns_aligned_relative_times(recording, capsys):
     listener = Listener("es", SPANISH)
-    pcm = b"\x01\x00" * 16000
-    reply = listener.hear({"data": pcm, "lang": "auto"})
+    pcm, data = recording
+    reply = listener.hear({"data": data, "lang": "auto"})
     assert builtin_only(reply)
     prov = Provenance.model_validate(reply.pop("provenance"))
     assert prov == Provenance(
         app=APP,
         settings=SPEECH_SETTINGS,
         revision=ASR,
-        sha256=hashlib.sha256(pcm).hexdigest(),
+        sha256=hashlib.sha256(data).hexdigest(),
         input_id="in-1",
     )
     speech = Speech.model_validate(reply)
@@ -270,46 +277,42 @@ def test_speech_detects_language_and_returns_aligned_relative_times(capsys):
     assert speech.warnings == [
         "words without aligned times left out of the word list: 1"
     ]
+    assert listener.detected == [pcm]
     assert listener.transcribed == [(pcm, "es")]
     [event] = logged(capsys)
-    assert event["sha256"] == sha(pcm) and event["audio_seconds"] == 1.0
+    assert event["sha256"] == sha(data) and event["bytes"] == len(data)
+    assert event["audio_seconds"] == 1.0
     assert (event["segments"], event["words"], event["language"]) == (2, 4, "es")
     assert "Hola" not in json.dumps(event)
 
 
-def test_speech_with_explicit_language_skips_detection():
+def test_speech_with_explicit_language_skips_detection(recording):
     listener = Listener("fr", SPANISH[:1])
-    reply = listener.hear({"data": b"\x00\x00" * 8, "lang": "en"})
+    reply = listener.hear({"data": recording[1], "lang": "en"})
     reply.pop("provenance")
     assert Speech.model_validate(reply).language == "en"
     assert listener.detected == []
 
 
-def test_speech_refuses_an_unsupported_detected_language():
+def test_speech_refuses_an_unsupported_detected_language(recording):
     listener = Listener("fr", SPANISH)
-    assert listener.hear({"data": b"\x00\x00", "lang": "auto"}) == {
+    assert listener.hear({"data": recording[1], "lang": "auto"}) == {
         "error": "unsupported language: fr"
     }
     assert listener.transcribed == []
 
 
-@pytest.mark.parametrize(
-    ("unit", "language"),
-    [
-        ({"data": b"\x00\x00" * 4, "lang": "auto"}, None),
-        ({"data": b"", "lang": "auto"}, None),
-        ({"data": b"", "lang": "es"}, "es"),
-    ],
-)
-def test_speech_without_speech_is_an_empty_result(unit, language):
-    listener = Listener(None, SPANISH)
-    reply = listener.hear(unit)
+@pytest.mark.parametrize(("lang", "language"), [("auto", None), ("es", "es")])
+def test_speech_without_speech_is_an_empty_result(tmp_path, lang, language):
+    listener = Listener(None)
+    silence = speech_flac(tmp_path, bytes(32000))
+    reply = listener.hear({"data": silence, "lang": lang})
     assert "provenance" in reply
     reply.pop("provenance")
     assert Speech.model_validate(reply) == Speech(
         language=language, segments=[], warnings=["no speech detected"]
     )
-    assert listener.transcribed == []
+    assert listener.transcribed == ([] if lang == "auto" else [(bytes(32000), lang)])
 
 
 def test_ocr_prepare_error_is_isolated_to_single_unit():
@@ -361,7 +364,13 @@ def test_speech_reply_clamps_negative_sorts_and_drops_nonfinite_segments():
     shaped = workers.speech_reply("es", messy)
     speech = Speech.model_validate(shaped)
     req = Request(
-        protocol=1, digest="a" * 64, kind="speech", pages=(1,), lang="es", duration=5.0
+        protocol=1,
+        digest="a" * 64,
+        kind="speech",
+        audio_format="flac",
+        pages=(1,),
+        lang="es",
+        duration=5.0,
     )
     validate_result(req, speech)
     assert [s.text for s in speech.segments] == ["first", "second"]
@@ -384,6 +393,7 @@ def test_fetch_verifies_sha256(tmp_path):
 @pytest.mark.parametrize(
     "unit",
     [
+        {"data": b"", "lang": "auto"},
         {"data": b"\x00\x00\x00", "lang": "auto"},
         {"data": b"\x00\x00", "lang": "auto"},
         {"data": b"\x00\x00", "lang": "de"},
@@ -398,146 +408,24 @@ def test_speech_rejects_malformed_units(unit):
     assert listener.detected == listener.transcribed == []
 
 
-def test_speech_decodes_lossless_flac_bit_identically_and_hashes_wire_bytes(
-    tmp_path, capsys
-):
-    import math
-    import wave
-    from array import array
-
-    from transcribe.media import payload, prepare
-
-    rate, seconds = 16000, 3
-    samples = array(
-        "h",
-        [
-            int(
-                9000 * math.sin(2 * math.pi * 440 * i / rate)
-                + 2500 * math.sin(2 * math.pi * 1100 * i / rate)
-            )
-            if (i // 4000) % 2 == 0
-            else 0
-            for i in range(rate * seconds)
-        ],
-    )
-    raw_pcm = samples.tobytes()
-    wav = tmp_path / "clip.wav"
-    with wave.open(str(wav), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(rate)
-        out.writeframes(raw_pcm)
-
-    req = prepare(wav, "a" * 64, None, None, None)
-    flac_data = payload(wav, req, 1)
-    assert flac_data.startswith(b"fLaC")
-    assert len(flac_data) * 2 < len(raw_pcm)
-
-    listener = Listener("es", SPANISH)
-    reply = listener.hear({"data": flac_data, "lang": "auto"})
-    assert builtin_only(reply)
-    prov = Provenance.model_validate(reply.pop("provenance"))
-    assert prov == Provenance(
-        app=APP,
-        settings=SPEECH_SETTINGS,
-        revision=ASR,
-        sha256=hashlib.sha256(flac_data).hexdigest(),
-        input_id="in-1",
-    )
-    assert Speech.model_validate(reply).language == "es"
-    assert listener.detected == [raw_pcm]
-    assert listener.transcribed == [(raw_pcm, "es")]
-    [event] = logged(capsys)
-    assert event["sha256"] == sha(flac_data)
-    assert event["bytes"] == len(flac_data)
-    assert event["audio_seconds"] == float(seconds)
-
-
-def test_speech_rejects_corrupt_and_truncated_flac(tmp_path):
-    import math
-    import wave
-    from array import array
-
-    from transcribe.media import payload, prepare
-
-    samples = array(
-        "h",
-        [
-            int(10000 * math.sin(2 * math.pi * 440 * i / 16000))
-            for i in range(16000 * 2)
-        ],
-    )
-    wav = tmp_path / "tone.wav"
-    with wave.open(str(wav), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(16000)
-        out.writeframes(samples.tobytes())
-
-    req = prepare(wav, "b" * 64, None, None, None)
-    good_flac = payload(wav, req, 1)
-
-    pos = 4
-    while pos + 4 <= len(good_flac):
-        header = good_flac[pos : pos + 4]
-        pos += 4 + int.from_bytes(header[1:4], "big")
-        if header[0] & 0x80:
-            break
-    assert pos < len(good_flac)
-
-    flipped = (
-        good_flac[: pos + 40]
-        + bytes([good_flac[pos + 40] ^ 0xFF])
-        + good_flac[pos + 41 :]
-    )
-    truncated = good_flac[: pos + 40]
-
-    for bad in (b"fLaC", b"fLaC" + b"\x00" * 64, truncated, flipped):
-        listener = Listener("es", SPANISH)
+def test_speech_rejects_damaged_flac_before_inference(recording):
+    _, data = recording
+    flipped = data[:-3] + bytes([data[-3] ^ 1]) + data[-2:]
+    wrong_rate = data[:18] + (8000 << 4).to_bytes(3) + data[21:]
+    for bad in (b"fLaC", b"fLaC" + bytes(64), data[:-10], flipped, wrong_rate):
+        listener = Listener()
         reply = listener.hear({"data": bad, "lang": "auto"})
         assert set(reply) == {"error"} and "FLAC" in reply["error"]
         assert listener.detected == listener.transcribed == []
 
 
-def test_speech_accepts_empty_flac_stream_as_no_speech(tmp_path):
-    import wave
-
-    empty_wav = tmp_path / "empty.wav"
-    with wave.open(str(empty_wav), "wb") as out:
-        out.setnchannels(1)
-        out.setsampwidth(2)
-        out.setframerate(16000)
-        out.writeframes(b"")
-    empty_flac = subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            f"file:{empty_wav}",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-sample_fmt",
-            "s16",
-            "-c:a",
-            "flac",
-            "-f",
-            "flac",
-            "pipe:1",
-        ],
-        capture_output=True,
-        check=True,
-    ).stdout
-    assert empty_flac.startswith(b"fLaC")
-    listener = Listener("es", SPANISH)
-    reply = listener.hear({"data": empty_flac, "lang": "auto"})
-    prov = Provenance.model_validate(reply.pop("provenance"))
-    assert prov.sha256 == hashlib.sha256(empty_flac).hexdigest()
-    assert Speech.model_validate(reply) == Speech(
-        language=None, segments=[], warnings=["no speech detected"]
-    )
-    assert listener.detected == listener.transcribed == []
+def test_worker_checks_declared_and_decoded_size(recording, monkeypatch):
+    pcm, data = recording
+    monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm))
+    assert workers.decode_audio(data) == pcm
+    monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm) - 2)
+    with pytest.raises(workers.Rejected, match="exceeds"):
+        workers.decode_audio(data)
+    understated = data[:22] + (len(pcm) // 2 - 1).to_bytes(4) + data[26:]
+    with pytest.raises(workers.Rejected, match="FLAC"):
+        workers.decode_audio(understated)

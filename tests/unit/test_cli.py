@@ -150,7 +150,9 @@ def test_send_to_host_surfaces_queued_error_over_broken_pipe():
 
 
 def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbinary):
-    req = Request(protocol=1, digest="3" * 64, kind="speech", pages=(1,))
+    req = Request(
+        protocol=1, digest="3" * 64, kind="speech", audio_format="flac", pages=(1,)
+    )
     incoming = replies(
         {
             "page": 1,
@@ -161,7 +163,10 @@ def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbin
             },
         }
     )
-    exchange(req, tmp_path / "absent", True, incoming, io.BytesIO())
+    outgoing = io.BytesIO()
+    exchange(req, tmp_path / "absent", True, incoming, outgoing)
+    outgoing.seek(0)
+    assert json.loads(receive(outgoing))["audio_format"] == "flac"
     captured = capsysbinary.readouterr()
     assert captured.out == b"" and b"no speech detected" in captured.err
 

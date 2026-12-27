@@ -277,6 +277,7 @@ class Histories(RuleBasedStateMachine):
             req = Request(
                 protocol=1,
                 kind="speech",
+                audio_format="flac",
                 digest=version * 64,
                 pages=(1,),
                 lang=lang,

@@ -12,7 +12,14 @@ from transcribe.render import markdown, render
 DIGEST = "d" * 64
 BOOK = Request(protocol=1, digest=DIGEST, kind="pdf", pages=(1, 2, 3))
 PHOTO = Request(protocol=1, digest=DIGEST, kind="image", pages=(1,))
-LECTURE = Request(protocol=1, digest=DIGEST, kind="speech", pages=(1,), offset=3598.5)
+LECTURE = Request(
+    protocol=1,
+    digest=DIGEST,
+    kind="speech",
+    audio_format="flac",
+    pages=(1,),
+    offset=3598.5,
+)
 
 THEOREM = (
     '<div data-bbox="10 10 90 20" data-label="Section-Header"><h1>Teorema 1</h1></div>'

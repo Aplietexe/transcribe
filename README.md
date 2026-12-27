@@ -26,13 +26,15 @@ fi
 
 ## Install
 
-Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Audio travels as one lossless mono 16 kHz 16-bit FLAC stream with a 1 GiB transfer limit, decoded back to bit-identical 16 kHz s16le PCM on the Speech worker (which also accepts legacy raw PCM during upgrades).
+Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Speech uses lossless FLAC with one 16-bit channel at 16 kHz. Both the upload and the decoded PCM must fit in 1 GiB, about 9 hours of audio.
 
 1. In the checkout on WSL, run `uv sync --locked --extra host` and `uv build --wheel`. Export the exact dependency versions with `uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o constraints.txt`.
 2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.4-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.
 3. Copy the wheel and constraints to Windows and macOS. Run `uv tool install --python 3.12 -c constraints.txt transcribe_filter-0.1.4-py3-none-any.whl`.
 4. On macOS, verify that `ssh -T -o BatchMode=yes wsl 'test -x ~/.local/bin/transcribe-host'` succeeds. On Windows, verify `wsl.exe --distribution Ubuntu --cd "~" --exec /usr/bin/test -x .local/bin/transcribe-host` in PowerShell. Windows calls the Ubuntu distribution directly because Windows OpenSSH can stall on interactive binary pipes. Set `wsl_distribution` in the Windows client config if the helper lives in a differently named distribution.
-5. Configure the host and each client, then deploy the workers as described below. When upgrading across speech transport changes (such as lossless FLAC), deploy the updated workers to every enrolled workspace and verify them before upgrading clients on WSL, Windows, and macOS; the Speech worker remains backward-compatible with legacy raw-PCM clients during rollout. A cache hit requires the WSL helper but no provider connection.
+5. Configure the host and each client, then deploy the workers as described below. A cache hit requires the WSL helper but no provider connection.
+
+For speech, use a client, WSL helper, and worker that all support FLAC. The helper rejects replies from older workers. The format change gives speech a new cache key, so the first run on a recording needs credit even if you transcribed it before. PDF and image cache keys stay the same.
 
 ## Enroll a workspace
 

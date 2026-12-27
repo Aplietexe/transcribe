@@ -80,6 +80,7 @@ def test_unavailable_route_and_empty_scope_never_request_media(private):
         req = Request(
             protocol=1,
             kind="speech",
+            audio_format="flac",
             lang="en",
             digest="f" * 64,
             pages=(1,),

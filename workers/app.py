@@ -4,11 +4,10 @@
 
 `OCR().recognize` and `Speech().recognize` take one unit, {"data": bytes, "lang": str}.
 OCR reads a PNG with lang "auto". Speech reads a whole recording as lossless 16 kHz mono
-16-bit FLAC (or legacy s16le mono 16 kHz PCM) with lang "auto", "es" or "en". Each
-returns a dict that validates as transcribe.model.Layout or transcribe.model.Speech,
-with times in seconds from the first sample, or {"error": str} when that unit can never
-be recognized. A raised exception is a worker failure, not a verdict on the unit. Logs
-carry digests, sizes and timings, never text or media.
+16-bit FLAC with lang "auto", "es" or "en". Successful replies include provenance
+and a Layout or Speech result. Speech times are seconds from the first sample.
+A rejected unit returns {"error": str}. Worker failures raise exceptions.
+Logs carry digests, sizes and timings, never text or media.
 """
 
 import hashlib
@@ -34,7 +33,7 @@ OCR_ID = f"{OCR_MODEL}@{OCR_REVISION}"
 ASR_ID = f"{ASR_MODEL}@{ASR_REVISION}"
 OCR_SETTINGS = "pdfium-300dpi/rgb/chandra0.2.0/layout/vllm0.25.1/bf16/12384"
 SPEECH_SETTINGS = (
-    "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
+    "flac16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
 )
 SPEECH_BATCH = 16
 
@@ -75,6 +74,7 @@ OCR_WAIT_MS = 100
 MAX_TOKENS = 12384
 RETRIES = 1
 SAMPLE_RATE = 16000
+MAX_PCM_BYTES = 1024**3
 
 HERE = Path(__file__).resolve().parent
 OCR_DIR = Path("/models/chandra-ocr-2")
@@ -126,43 +126,35 @@ def decode_png(data: bytes):
 
 
 def decode_audio(data: bytes) -> bytes:
-    if data.startswith(b"fLaC"):
-        command = [
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-xerror",
-            "-err_detect",
-            "+crccheck+explode",
-            "-protocol_whitelist",
-            "pipe",
-            "-format_whitelist",
-            "flac",
-            "-f",
-            "flac",
-            "-i",
-            "pipe:0",
-            "-ac",
-            "1",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-c:a",
-            "pcm_s16le",
+    if not data.startswith(b"fLaC") or len(data) < 42:
+        raise Rejected("expected a FLAC recording")
+    # STREAMINFO packs rate, channels minus one, bit depth minus one and sample count.
+    info = int.from_bytes(data[18:26])
+    if info >> 36 != (SAMPLE_RATE << 8) | 15:
+        raise Rejected("expected 16 kHz mono 16-bit FLAC")
+    declared_pcm_bytes = 2 * (info & ((1 << 36) - 1))
+    if not 0 < declared_pcm_bytes <= MAX_PCM_BYTES:
+        raise Rejected("FLAC audio is empty or exceeds 1 GiB decoded")
+    decode = "ffmpeg -nostdin -v error -xerror -err_detect +crccheck+explode"
+    source = "-protocol_whitelist pipe -format_whitelist flac -f flac -i pipe:0"
+    done = subprocess.run(
+        [
+            *decode.split(),
+            *source.split(),
             "-f",
             "s16le",
+            "-fs",
+            str(declared_pcm_bytes + 1),
             "pipe:1",
-        ]
-        done = subprocess.run(command, input=data, capture_output=True, check=False)
-        if done.returncode:
-            raise Rejected("not a readable FLAC audio stream")
-        pcm = done.stdout
-    else:
-        pcm = data
-    if len(pcm) % 2:
-        raise Rejected("PCM data must hold whole 16-bit samples")
-    return pcm
+        ],
+        input=data,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if done.returncode or len(done.stdout) != declared_pcm_bytes:
+        raise Rejected("not a readable FLAC audio stream")
+    return done.stdout
 
 
 def read_pages(units: list, prepare, generate, looping, context: dict) -> list[dict]:
@@ -251,10 +243,10 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
         pcm = decode_audio(data)
         language = lang
         if lang == "auto":
-            language = detect(pcm) if pcm else None
+            language = detect(pcm)
             if language is not None and language not in ALIGNERS:
                 raise Rejected(f"unsupported language: {language}")
-        segments = transcribe(pcm, language) if pcm and language else []
+        segments = transcribe(pcm, language) if language else []
         reply = speech_reply(language, segments)
         reply["provenance"] = {
             "app": APP,

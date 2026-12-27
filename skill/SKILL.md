@@ -37,7 +37,9 @@ fi
 
 ## Shared cache and timing
 
-`transcribe` dispatches work through `~/.local/bin/transcribe-host` on WSL (`wsl.exe` from `pc`, `ssh -T` from `mac`) and stores raw results in `~/.cache/transcribe` on WSL. Speech audio is sent as lossless 16 kHz mono 16-bit FLAC (decoded back to bit-identical s16le PCM on the Speech worker, which also accepts legacy raw PCM during worker-first upgrades — always deploy updated Modal workers to every enrolled workspace before upgrading clients on `wsl`, `pc`, and `mac`).
+`transcribe` dispatches work through `~/.local/bin/transcribe-host` on WSL (`wsl.exe` from `pc`, `ssh -T` from `mac`) and stores raw results in `~/.cache/transcribe` on WSL.
+
+Speech requires a FLAC-capable client, WSL helper, and worker. The client sends lossless 16 kHz mono 16-bit FLAC. Both the upload and decoded audio must fit in 1 GiB, about 9 hours. Speech cache entries from the raw PCM version no longer match, so the next run needs credit.
 
 The cache is keyed by file bytes, page number, language, model revision, inference settings, and the workspaces allowed for that folder. Renaming or copying a file reuses the cached result. Requesting `--jsonl` after Markdown, or requesting a subset or superset of pages, skips GPU work for pages already stored. If two agents request overlapping pages at the same time, the second waits on the file lock and receives the first agent's result once the first run finishes.
 

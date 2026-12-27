@@ -1,6 +1,7 @@
 import io
 import json
 import math
+import random
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
+from tests.fakes.audio import speech_flac
 from transcribe import media
 from transcribe.media import PIXELS, payload, prepare
 from transcribe.model import Failure, Request
@@ -45,35 +47,10 @@ def tone(path: Path, onset: float, rate: int = 48000, channels: int = 2) -> Path
 
 def decode_flac(data: bytes) -> bytes:
     assert data.startswith(b"fLaC")
-    done = subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-xerror",
-            "-err_detect",
-            "+crccheck+explode",
-            "-f",
-            "flac",
-            "-i",
-            "pipe:0",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            "-f",
-            "s16le",
-            "pipe:1",
-        ],
+    return subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "s16le", "pipe:1"],
         input=data,
-        capture_output=True,
-        check=True,
     )
-    return done.stdout
 
 
 def onsets(audio: bytes) -> list[float]:
@@ -339,7 +316,7 @@ def test_speech_limit_applies_to_decoded_samples(tmp_path, monkeypatch):
     path = tone(tmp_path / "clip.wav", 1.0, rate=16000, channels=1)
     request = prepare(path, DIGEST, None, None, None)
     size = 3 * 16000 * 2
-    monkeypatch.setattr(media, "MAX_MEDIA", size, raising=False)
+    monkeypatch.setattr(media, "MAX_MEDIA", size)
     assert len(payload(path, request, 1)) < size
     monkeypatch.setattr(media, "MAX_MEDIA", size - 2)
     with pytest.raises(Failure, match="exceeds") as err:
@@ -347,33 +324,16 @@ def test_speech_limit_applies_to_decoded_samples(tmp_path, monkeypatch):
     assert err.value.code == 2
 
 
-def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
-    rate, channels, seconds = 48000, 2, 6
-    samples = array("h", [0] * (rate * channels * seconds))
-    for i in range(rate * seconds):
-        t = i / rate
-        if int(t * 2) % 2 == 0:
-            env = 0.5 * (1 - math.cos(2 * math.pi * ((t * 2) % 1)))
-            level = int(
-                env
-                * (
-                    5000
-                    * math.sin(
-                        2 * math.pi * (150 + 40 * math.sin(2 * math.pi * 3 * t)) * t
-                    )
-                    + 2500 * math.sin(2 * math.pi * 450 * t)
-                    + 1200 * math.sin(2 * math.pi * 1200 * t)
-                )
-            )
-            samples[i * channels] = level
-            samples[i * channels + 1] = level
-    wav = tmp_path / "speech.wav"
-    with wave.open(str(wav), "wb") as out:
-        out.setnchannels(channels)
-        out.setsampwidth(2)
-        out.setframerate(rate)
-        out.writeframes(samples.tobytes())
+def test_encoded_limit_still_applies_to_incompressible_audio(tmp_path, monkeypatch):
+    pcm = random.Random(1).randbytes(32000)
+    monkeypatch.setattr(media, "MAX_MEDIA", len(pcm))
+    with pytest.raises(Failure, match="exceeds") as err:
+        speech_flac(tmp_path, pcm)
+    assert err.value.code == 2
 
+
+def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
+    wav = tone(tmp_path / "speech.wav", 1.0)
     mp3 = tmp_path / "tagged.mp3"
     ffmpeg(
         "-i",
@@ -382,55 +342,30 @@ def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
         "title=SECRET_TITLE",
         "-metadata",
         "artist=SECRET_ARTIST",
-        "-c:a",
-        "libmp3lame",
         mp3,
     )
-
     for source in (wav, mp3):
-        raw_pcm = subprocess.run(
+        mono = ["-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
+        expected = subprocess.check_output(
             [
                 "ffmpeg",
                 "-nostdin",
-                "-hide_banner",
-                "-loglevel",
+                "-v",
                 "error",
                 "-i",
-                f"file:{source}",
-                "-map",
-                "0:0",
+                str(source),
                 "-af",
                 "aresample=async=1",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                "-f",
-                "s16le",
-                "pipe:1",
-            ],
-            capture_output=True,
-            check=True,
-        ).stdout
-        req = prepare(source, DIGEST, None, None, None)
-        flac_audio = payload(source, req, 1)
-        assert flac_audio.startswith(b"fLaC")
-        assert decode_flac(flac_audio) == raw_pcm
-        assert len(flac_audio) * 2 < len(raw_pcm)
-        if source == mp3:
-            assert b"SECRET_TITLE" not in flac_audio
-            assert b"SECRET_ARTIST" not in flac_audio
+                *mono,
+            ]
+        )
+        data = payload(source, prepare(source, DIGEST, None, None, None), 1)
+        assert decode_flac(data) == expected
+        assert len(data) * 2 < len(expected)
+        assert b"SECRET_TITLE" not in data and b"SECRET_ARTIST" not in data
 
 
-def test_zero_sample_audio_track_and_empty_flac_checks_are_refused(tmp_path):
-    from transcribe.media import has_flac_frames
-
-    assert not has_flac_frames(b"")
-    assert not has_flac_frames(b"fLaC")
-    assert not has_flac_frames(b"fLaC\x00\x00\x00\x22" + b"\x00" * 10)
-
+def test_zero_sample_audio_track_is_refused(tmp_path):
     empty = tmp_path / "empty.wav"
     with wave.open(str(empty), "wb") as out:
         out.setnchannels(1)
@@ -534,7 +469,9 @@ def test_ffmpeg_does_not_follow_playlists(playlist_media, name, text):
     with pytest.raises(Failure) as refused:
         prepare(playlist, DIGEST, None, None, None)
     assert refused.value.code == 2
-    forged = Request(protocol=1, digest=DIGEST, kind="speech", pages=(1,))
+    forged = Request(
+        protocol=1, digest=DIGEST, kind="speech", audio_format="flac", pages=(1,)
+    )
     with pytest.raises(Failure):
         payload(playlist, forged, 1)
 
