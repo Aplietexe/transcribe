@@ -3,9 +3,11 @@
 Nothing here imports a GPU library or contacts Modal.
 """
 
+import array
 import hashlib
 import importlib.util
 import json
+import struct
 import subprocess
 import sys
 from io import BytesIO
@@ -395,3 +397,366 @@ def test_speech_rejects_malformed_units(unit):
     listener = Listener("es", SPANISH)
     assert set(listener.hear(unit)) == {"error"}
     assert listener.detected == listener.transcribed == []
+
+
+def _reference_ocr_size(
+    width: int, height: int, min_dim: int = 1536
+) -> tuple[int, int]:
+    """Exact dimension math of legacy MIN_IMAGE_DIM upscale + chandra scale_to_fit."""
+    if width <= 0 or height <= 0:
+        return width, height
+    short = min(width, height)
+    if short < min_dim:
+        k = min_dim / short
+        width, height = int(width * k), int(height * k)
+    original_ar = width / height
+    current_pixels = width * height
+    max_pixels = 3072 * 2048
+    min_pixels = 1792 * 28
+    grid_size = 28
+    scale = 1.0
+    if current_pixels > max_pixels:
+        scale = (max_pixels / current_pixels) ** 0.5
+    elif current_pixels < min_pixels:
+        scale = (min_pixels / current_pixels) ** 0.5
+    w_blocks = max(1, round((width * scale) / grid_size))
+    h_blocks = max(1, round((height * scale) / grid_size))
+    while (w_blocks * h_blocks * grid_size * grid_size) > max_pixels:
+        if w_blocks == 1 and h_blocks == 1:
+            break
+        if w_blocks == 1:
+            h_blocks -= 1
+            continue
+        if h_blocks == 1:
+            w_blocks -= 1
+            continue
+        ar_w_loss = abs(((w_blocks - 1) / h_blocks) - original_ar)
+        ar_h_loss = abs((w_blocks / (h_blocks - 1)) - original_ar)
+        if ar_w_loss < ar_h_loss:
+            w_blocks -= 1
+        else:
+            h_blocks -= 1
+    return w_blocks * grid_size, h_blocks * grid_size
+
+
+def test_ocr_prepare_single_pass_matches_scale_to_fit_and_avoids_huge_intermediate():
+    shapes = [
+        (1, 1),
+        (10, 10),
+        (28, 28),
+        (400, 600),
+        (600, 400),
+        (1536, 1536),
+        (1540, 1540),
+        (2044, 2912),
+        (2480, 3508),
+        (4000, 3000),
+        (6000, 8000),
+        (200, 2000),
+        (100, 4000),
+        (50, 5000),
+        (10, 5000),
+        (5000, 10),
+        (1, 50000),
+        (50000, 1),
+    ]
+    for size in shapes:
+        expected = _reference_ocr_size(*size)
+        got = workers.ocr_target_size(size)
+        assert got == expected, f"{size}: {got} != {expected}"
+        assert got[0] * got[1] <= 3072 * 2048
+        assert got[0] % 28 == 0 and got[1] % 28 == 0
+
+    class SpyImage:
+        def __init__(self, image: Image.Image):
+            self._image = image
+            self.resizes: list[tuple[tuple[int, int], object]] = []
+
+        @property
+        def size(self) -> tuple[int, int]:
+            return self._image.size
+
+        def resize(self, size: tuple[int, int], resample=None):
+            self.resizes.append((size, resample))
+            return self._image.resize(size, resample=resample)
+
+    for size in [(400, 600), (50, 5000), (10, 5000)]:
+        spy = SpyImage(Image.new("RGB", size, "white"))
+        out = workers.prepare_ocr_image(spy)
+        expected = _reference_ocr_size(*size)
+        assert out.size == expected
+        assert spy.resizes == [(expected, Image.Resampling.LANCZOS)]
+
+    exact = SpyImage(Image.new("RGB", (1540, 1540), "white"))
+    assert workers.prepare_ocr_image(exact) is exact
+    assert exact.resizes == []
+
+
+def test_decode_png_avoids_redundant_rgb_copy_and_handles_modes(monkeypatch):
+    rgb_buf = BytesIO()
+    Image.new("RGB", (16, 12), (10, 20, 30)).save(rgb_buf, "PNG")
+    rgb_bytes = rgb_buf.getvalue()
+
+    real_convert = Image.Image.convert
+    convert_calls: list[tuple[str, str | None]] = []
+
+    def tracked_convert(self, mode=None, *args, **kwargs):
+        convert_calls.append((self.mode, mode))
+        return real_convert(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "convert", tracked_convert)
+    decoded_rgb = workers.decode_png(rgb_bytes)
+    assert decoded_rgb.mode == "RGB"
+    assert decoded_rgb.size == (16, 12)
+    assert decoded_rgb.getpixel((0, 0)) == (10, 20, 30)
+    assert convert_calls == []
+
+    gray_buf = BytesIO()
+    Image.new("L", (8, 8), 128).save(gray_buf, "PNG")
+    decoded_gray = workers.decode_png(gray_buf.getvalue())
+    assert decoded_gray.mode == "RGB"
+    assert decoded_gray.getpixel((0, 0)) == (128, 128, 128)
+    assert convert_calls == [("L", "RGB")]
+
+    with pytest.raises(workers.Rejected, match="not a readable PNG image"):
+        workers.decode_png(rgb_bytes[: len(rgb_bytes) // 2])
+
+
+def test_pcm_samples_in_place_and_bit_exact():
+    class FakeNumpy:
+        def __init__(self):
+            self.empty_calls: list[tuple[int, object]] = []
+            self.multiply_outs: list[object] = []
+
+        @staticmethod
+        def float32(value: float) -> float:
+            return struct.unpack("<f", struct.pack("<f", value))[0]
+
+        @staticmethod
+        def frombuffer(buf, dtype=None):
+            assert dtype == "<i2"
+            arr = array.array("h")
+            arr.frombytes(buf)
+            if sys.byteorder != "little":
+                arr.byteswap()
+            return arr
+
+        def empty(self, n: int, dtype=None):
+            assert dtype is self.float32
+            self.empty_calls.append((n, dtype))
+            return array.array("f", [0.0]) * n
+
+        def multiply(self, raw, scale, *, out=None):
+            assert out is not None
+            self.multiply_outs.append(out)
+            scale_f32 = self.float32(scale)
+            for i, sample in enumerate(raw):
+                out[i] = self.float32(self.float32(float(sample)) * scale_f32)
+            return out
+
+    fake_np = FakeNumpy()
+    values = [
+        -32768,
+        -32767,
+        -16384,
+        -1,
+        0,
+        1,
+        16384,
+        32767,
+        *range(-32000, 32001, 257),
+    ]
+    pcm = struct.pack(f"<{len(values)}h", *values)
+    out = workers.pcm_samples(pcm, fake_np)
+    assert len(fake_np.empty_calls) == 1
+    assert fake_np.empty_calls[0][0] == len(values)
+    assert fake_np.multiply_outs == [out]
+    for sample, got in zip(values, out, strict=True):
+        expected_bits = struct.pack("<f", float(sample) / 32768.0)
+        got_bits = struct.pack("<f", got)
+        assert got_bits == expected_bits
+
+    sliced = workers.pcm_samples(memoryview(pcm)[4:12], fake_np)
+    assert list(sliced) == list(out[2:6])
+    assert list(workers.pcm_samples(b"", fake_np)) == []
+
+
+def _pcm_with_speech(total_s: int, spans: list[tuple[float, float, int]]) -> bytes:
+    """Create s16le 16 kHz PCM where speech spans hold a constant int16 marker."""
+    sr = workers.SAMPLE_RATE
+    samples = array.array("h", [0]) * (total_s * sr)
+    for start_s, end_s, marker in spans:
+        lo = int(start_s * sr)
+        hi = int(end_s * sr)
+        samples[lo:hi] = array.array("h", [marker]) * (hi - lo)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
+
+
+class FakeSpeechPipeline:
+    """Lightweight stub matching WhisperX VAD/ASR/align interfaces without numpy."""
+
+    def __init__(self):
+        self.sample_calls: list[int] = []
+        self.vad_lengths: list[int] = []
+        self.detected_chunks: list[tuple[int, int]] = []
+        self.transcribe_lengths: list[int] = []
+        self._vad_params = {"vad_onset": 0.5, "vad_offset": 0.363}
+
+    def samples(self, pcm):
+        self.sample_calls.append(len(pcm) // 2)
+        arr = array.array("h")
+        arr.frombytes(pcm)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr
+
+    @staticmethod
+    def preprocess_audio(audio):
+        return audio
+
+    def __call__(self, payload: dict):
+        audio = payload["waveform"]
+        self.vad_lengths.append(len(audio))
+        sr = workers.SAMPLE_RATE
+        step = sr // 2  # 0.5s frame resolution
+        active: list[tuple[float, float]] = []
+        start = None
+        for idx in range(0, len(audio), step):
+            nonzero = audio[idx] != 0
+            t = idx / sr
+            if nonzero and start is None:
+                start = t
+            elif not nonzero and start is not None:
+                active.append((start, t))
+                start = None
+        if start is not None:
+            active.append((start, len(audio) / sr))
+        return active
+
+    @staticmethod
+    def merge_chunks(scores, chunk_size, onset, offset):
+        del onset, offset
+        return [{"start": s, "end": min(e, s + chunk_size)} for s, e in scores if e > s]
+
+    def detect_language(self, chunk):
+        marker = next((v for v in chunk[::800] if v != 0), 0)
+        self.detected_chunks.append((len(chunk), marker))
+        return {1000: "es", 2000: "en"}.get(marker, "fr")
+
+    def transcribe(self, audio, batch_size, language):
+        del batch_size
+        self.transcribe_lengths.append(len(audio))
+        return {
+            "segments": [{"start": 0.0, "end": 1.0, "text": f"spoken {language}"}],
+            "language": language,
+        }
+
+    @staticmethod
+    def align(segments, model, metadata, audio, device, return_char_alignments=False):
+        del model, metadata, audio, device, return_char_alignments
+        return {
+            "segments": [
+                s
+                | {"words": [{"word": s["text"], "start": s["start"], "end": s["end"]}]}
+                for s in segments
+            ]
+        }
+
+    def hear(self, pcm: bytes, lang: str = "auto") -> dict:
+        aligners = {"es": ("m-es", "meta-es"), "en": ("m-en", "meta-en")}
+        detect, transcribe = workers.speech_handlers(
+            self.samples, self, self, aligners, self.align
+        )
+        return workers.hear(
+            {"data": pcm, "lang": lang},
+            detect,
+            transcribe,
+            {"worker": "w", "input": "i"},
+        )
+
+
+def test_progressive_detect_immediate_speech_skips_full_file_vad():
+    sr = workers.SAMPLE_RATE
+    pcm = _pcm_with_speech(300, [(1.0, 12.0, 1000)])
+    pipe = FakeSpeechPipeline()
+    reply = pipe.hear(pcm, "auto")
+    assert reply["language"] == "es"
+    # Only the 30s prefix was run through VAD during detect (not all 300s).
+    assert pipe.vad_lengths == [30 * sr]
+    assert pipe.sample_calls == [30 * sr, 300 * sr]
+    assert pipe.transcribe_lengths == [300 * sr]
+
+
+def test_progressive_detect_expands_for_silent_intro_and_edge_clipped_speech():
+    sr = workers.SAMPLE_RATE
+    # 32s silent intro (mirrors tests/live/test_language.py) inside a 300s recording.
+    pcm_intro = _pcm_with_speech(300, [(32.0, 42.0, 1000)])
+    pipe_intro = FakeSpeechPipeline()
+    reply_intro = pipe_intro.hear(pcm_intro, "auto")
+    assert reply_intro["language"] == "es"
+    assert pipe_intro.vad_lengths == [30 * sr, 120 * sr]
+    assert pipe_intro.detected_chunks == [(10 * sr, 1000)]
+
+    # Speech starting at 29.5s (0.5s clipped at the 30s edge) triggers a 30s follow-up.
+    pcm_edge = _pcm_with_speech(90, [(29.5, 42.0, 2000)])
+    pipe_edge = FakeSpeechPipeline()
+    reply_edge = pipe_edge.hear(pcm_edge, "auto")
+    assert reply_edge["language"] == "en"
+    assert len(pipe_edge.vad_lengths) == 2
+    assert pipe_edge.detected_chunks == [(int(12.5 * sr), 2000)]
+
+
+def test_progressive_detect_pure_silence_bounds_window_size_and_skips_transcribe():
+    sr = workers.SAMPLE_RATE
+    pcm_silent = _pcm_with_speech(900, [])
+    pipe = FakeSpeechPipeline()
+    reply = pipe.hear(pcm_silent, "auto")
+    assert reply["language"] is None
+    assert reply["segments"] == []
+    assert reply["warnings"] == ["no speech detected"]
+    assert max(pipe.vad_lengths) == 600 * sr
+    assert pipe.transcribe_lengths == []
+
+
+def test_hear_reuses_samples_on_short_auto_and_explicit_lang():
+    sr = workers.SAMPLE_RATE
+    short_pcm = _pcm_with_speech(10, [(1.0, 5.0, 1000)])
+    pipe_auto = FakeSpeechPipeline()
+    reply_auto = pipe_auto.hear(short_pcm, "auto")
+    assert reply_auto["language"] == "es"
+    assert pipe_auto.sample_calls == [10 * sr]
+    assert pipe_auto.transcribe_lengths == [10 * sr]
+
+    long_pcm = _pcm_with_speech(90, [(1.0, 5.0, 2000)])
+    pipe_explicit = FakeSpeechPipeline()
+    reply_explicit = pipe_explicit.hear(long_pcm, "en")
+    assert reply_explicit["language"] == "en"
+    assert pipe_explicit.vad_lengths == []
+    assert pipe_explicit.sample_calls == [90 * sr]
+
+
+def test_hear_and_read_pages_hash_each_unit_once(monkeypatch):
+    real_sha256 = hashlib.sha256
+    calls: list[int] = []
+
+    def counting_sha256(data=b""):
+        calls.append(len(data))
+        return real_sha256(data)
+
+    monkeypatch.setattr(workers.hashlib, "sha256", counting_sha256)
+
+    pcm = b"\x01\x00" * 1600
+    listener = Listener("es", SPANISH)
+    reply = listener.hear({"data": pcm, "lang": "auto"})
+    assert reply["provenance"]["sha256"] == real_sha256(pcm).hexdigest()
+    assert calls == [len(pcm)]
+
+    calls.clear()
+    p1, p2 = png(24, 24), png(32, 32)
+    engine = Pages()
+    replies = engine.read([{"data": p1, "lang": "auto"}, {"data": p2, "lang": "auto"}])
+    assert replies[0]["provenance"]["sha256"] == real_sha256(p1).hexdigest()
+    assert replies[1]["provenance"]["sha256"] == real_sha256(p2).hexdigest()
+    assert calls == [len(p1), len(p2)]

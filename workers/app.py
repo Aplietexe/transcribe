@@ -74,6 +74,14 @@ OCR_WAIT_MS = 100
 MAX_TOKENS = 12384
 RETRIES = 1
 SAMPLE_RATE = 16000
+OCR_MIN_DIM = 1536
+OCR_MAX_SIZE = (3072, 2048)
+OCR_MIN_SIZE = (1792, 28)
+OCR_GRID = 28
+DETECT_WINDOWS_S = (30, 120, 600)
+DETECT_OVERLAP_S = 2
+DETECT_CHUNK_S = 30
+DETECT_MIN_EDGE_CHUNK_S = 15
 
 HERE = Path(__file__).resolve().parent
 OCR_DIR = Path("/models/chandra-ocr-2")
@@ -96,11 +104,20 @@ def emit(event: dict) -> None:
     print(json.dumps(event, separators=(",", ":")), flush=True)
 
 
-def fingerprint(unit) -> dict:
+def unit_digest(unit) -> str | None:
+    data = unit.get("data") if isinstance(unit, dict) else None
+    if not isinstance(data, bytes):
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
+def fingerprint(unit, digest: str | None = None) -> dict:
     data = unit.get("data") if isinstance(unit, dict) else None
     if not isinstance(data, bytes):
         return {}
-    return {"sha256": hashlib.sha256(data).hexdigest()[:16], "bytes": len(data)}
+    if digest is None:
+        digest = hashlib.sha256(data).hexdigest()
+    return {"sha256": digest[:16], "bytes": len(data)}
 
 
 def checked(unit, langs: tuple[str, ...]) -> tuple[bytes, str]:
@@ -118,10 +135,75 @@ def decode_png(data: bytes):
     from PIL import Image
 
     try:
-        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        image = Image.open(io.BytesIO(data), formats=["PNG"])
+        if image.mode == "RGB":
+            image.load()
+            return image
+        with image:
             return image.convert("RGB")
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise Rejected(f"not a readable PNG image: {error}") from None
+
+
+def ocr_target_size(
+    size: tuple[int, int],
+    *,
+    min_dim: int = OCR_MIN_DIM,
+    max_size: tuple[int, int] = OCR_MAX_SIZE,
+    min_size: tuple[int, int] = OCR_MIN_SIZE,
+    grid_size: int = OCR_GRID,
+) -> tuple[int, int]:
+    """Final (width, height) matching MIN_IMAGE_DIM floor + chandra scale_to_fit."""
+    width, height = size
+    if width <= 0 or height <= 0:
+        return size
+    short = min(width, height)
+    if short < min_dim:
+        k = min_dim / short
+        width, height = int(width * k), int(height * k)
+
+    original_ar = width / height
+    current_pixels = width * height
+    max_pixels = max_size[0] * max_size[1]
+    min_pixels = min_size[0] * min_size[1]
+
+    scale = 1.0
+    if current_pixels > max_pixels:
+        scale = (max_pixels / current_pixels) ** 0.5
+    elif current_pixels < min_pixels:
+        scale = (min_pixels / current_pixels) ** 0.5
+
+    w_blocks = max(1, round((width * scale) / grid_size))
+    h_blocks = max(1, round((height * scale) / grid_size))
+    block_pixels = grid_size * grid_size
+    max_blocks = max(1, max_pixels // block_pixels)
+
+    while (w_blocks * h_blocks * block_pixels) > max_pixels:
+        if w_blocks == 1 and h_blocks == 1:
+            break
+        if w_blocks == 1:
+            h_blocks = min(h_blocks - 1, max_blocks)
+            continue
+        if h_blocks == 1:
+            w_blocks = min(w_blocks - 1, max_blocks)
+            continue
+        ar_w_loss = abs(((w_blocks - 1) / h_blocks) - original_ar)
+        ar_h_loss = abs((w_blocks / (h_blocks - 1)) - original_ar)
+        if ar_w_loss < ar_h_loss:
+            w_blocks -= 1
+        else:
+            h_blocks -= 1
+
+    return w_blocks * grid_size, h_blocks * grid_size
+
+
+def prepare_ocr_image(image, *, min_dim: int = OCR_MIN_DIM):
+    from PIL import Image
+
+    target = ocr_target_size(image.size, min_dim=min_dim)
+    if target == image.size:
+        return image
+    return image.resize(target, Image.Resampling.LANCZOS)
 
 
 def read_pages(units: list, prepare, generate, looping, context: dict) -> list[dict]:
@@ -131,7 +213,8 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
     notes: list[dict] = []
     pages = {}
     for i, unit in enumerate(units):
-        notes.append(fingerprint(unit))
+        digest = unit_digest(unit)
+        notes.append(fingerprint(unit, digest))
         try:
             data, _ = checked(unit, ("auto",))
             image = decode_png(data)
@@ -150,7 +233,7 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
                     "app": APP,
                     "settings": OCR_SETTINGS,
                     "revision": OCR_ID,
-                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "sha256": digest or hashlib.sha256(data).hexdigest(),
                     "input_id": str(context.get("first_input") or ""),
                 },
             }
@@ -200,11 +283,108 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
     return replies
 
 
+def pcm_samples(pcm: bytes | memoryview, np):
+    """Convert s16le mono PCM bytes to [-1, 1) float32 in one allocation."""
+    raw = np.frombuffer(pcm, dtype="<i2")
+    out = np.empty(len(raw), dtype=np.float32)
+    np.multiply(raw, np.float32(1.0 / 32768.0), out=out)
+    return out
+
+
+def speech_handlers(samples, vad, asr, aligners, align):
+    """Build per-request `(detect, transcribe)` handlers.
+
+    `detect` scans progressive windows (30s, 120s, then 600s steps with 2s overlap)
+    so normal recordings run VAD on only 30s, silent intros expand cleanly, and
+    peak RAM stays bounded on multi-hour silence. If `detect` already converted
+    the whole recording (<= first window), `transcribe` reuses that array.
+    """
+    full_audio = None
+
+    def detect(pcm: bytes) -> str | None:
+        nonlocal full_audio
+        full_audio = None
+        total_samples = len(pcm) // 2
+        if total_samples == 0:
+            return None
+        view = memoryview(pcm)
+        overlap = DETECT_OVERLAP_S * SAMPLE_RATE
+        onset = asr._vad_params["vad_onset"]
+        offset = asr._vad_params["vad_offset"]
+
+        def run_vad(audio):
+            scores = vad(
+                {"waveform": vad.preprocess_audio(audio), "sample_rate": SAMPLE_RATE}
+            )
+            return vad.merge_chunks(scores, DETECT_CHUNK_S, onset=onset, offset=offset)
+
+        pos = 0
+        step = 0
+        while pos < total_samples:
+            win_sec = DETECT_WINDOWS_S[min(step, len(DETECT_WINDOWS_S) - 1)]
+            end = min(total_samples, pos + win_sec * SAMPLE_RATE)
+            whole = pos == 0 and end == total_samples
+            audio = samples(pcm if whole else view[pos * 2 : end * 2])
+            chunks = run_vad(audio)
+            if chunks:
+                if whole:
+                    full_audio = audio
+                start_i = max(0, int(chunks[0]["start"] * SAMPLE_RATE))
+                end_i = min(len(audio), int(chunks[0]["end"] * SAMPLE_RATE))
+                chunk_len = end_i - start_i
+                near_edge = (len(audio) - end_i) < SAMPLE_RATE
+                if (
+                    end < total_samples
+                    and near_edge
+                    and chunk_len < DETECT_MIN_EDGE_CHUNK_S * SAMPLE_RATE
+                ):
+                    abs_start = pos + start_i
+                    ref_start = max(0, abs_start - SAMPLE_RATE)
+                    ref_end = min(
+                        total_samples, abs_start + DETECT_CHUNK_S * SAMPLE_RATE
+                    )
+                    del audio
+                    ref_audio = samples(view[ref_start * 2 : ref_end * 2])
+                    ref_chunks = run_vad(ref_audio)
+                    if ref_chunks:
+                        rs = max(0, int(ref_chunks[0]["start"] * SAMPLE_RATE))
+                        re_ = min(
+                            len(ref_audio), int(ref_chunks[0]["end"] * SAMPLE_RATE)
+                        )
+                        if re_ > rs:
+                            return asr.detect_language(ref_audio[rs:re_])
+                    return asr.detect_language(ref_audio[abs_start - ref_start :])
+                return asr.detect_language(audio[start_i:end_i])
+            if end >= total_samples:
+                return None
+            del audio
+            pos = max(pos + 1, end - overlap)
+            step += 1
+        return None
+
+    def transcribe(pcm: bytes, language: str):
+        nonlocal full_audio
+        audio = full_audio if full_audio is not None else samples(pcm)
+        full_audio = None
+        result = asr.transcribe(audio, batch_size=SPEECH_BATCH, language=language)
+        segments = result["segments"]
+        if not segments:
+            return []
+        model, metadata = aligners[language]
+        aligned = align(
+            segments, model, metadata, audio, "cuda", return_char_alignments=False
+        )
+        return aligned["segments"]
+
+    return detect, transcribe
+
+
 def hear(unit, detect, transcribe, context: dict) -> dict:
     """Recognize one recording. `detect` names the language of its first speech, or
     None without speech; `transcribe` returns aligned WhisperX segments."""
     started = time.monotonic()
-    note = {"event": "speech", **context, **fingerprint(unit)}
+    digest = unit_digest(unit)
+    note = {"event": "speech", **context, **fingerprint(unit, digest)}
     try:
         pcm, lang = checked(unit, ("auto", *ALIGNERS))
         if len(pcm) % 2:
@@ -220,7 +400,7 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
             "app": APP,
             "settings": SPEECH_SETTINGS,
             "revision": ASR_ID,
-            "sha256": hashlib.sha256(pcm).hexdigest(),
+            "sha256": digest or hashlib.sha256(pcm).hexdigest(),
             "input_id": str(context.get("input") or ""),
         }
         note |= {
@@ -375,11 +555,9 @@ class OCR:
         import torch  # ty: ignore[import-not-found]
         from chandra.model.util import (  # ty: ignore[import-not-found]
             detect_repeat_token,
-            scale_to_fit,
         )
         from chandra.prompts import PROMPT_MAPPING  # ty: ignore[import-not-found]
         from chandra.settings import settings  # ty: ignore[import-not-found]
-        from PIL import Image
         from transformers import AutoProcessor  # ty: ignore[import-not-found]
         from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
 
@@ -407,12 +585,7 @@ class OCR:
         )
 
         def prepare(image):
-            short = min(image.size)
-            if short < settings.MIN_IMAGE_DIM:
-                k = settings.MIN_IMAGE_DIM / short
-                size = (int(image.width * k), int(image.height * k))
-                image = image.resize(size, Image.Resampling.LANCZOS)
-            return scale_to_fit(image)
+            return prepare_ocr_image(image, min_dim=settings.MIN_IMAGE_DIM)
 
         def generate(images, attempt):
             sampling = (
@@ -485,37 +658,9 @@ class Speech:
         }
 
         def samples(pcm):
-            return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+            return pcm_samples(pcm, np)
 
-        def detect(pcm):
-            audio = samples(pcm)
-            scores = vad(
-                {"waveform": vad.preprocess_audio(audio), "sample_rate": SAMPLE_RATE}
-            )
-            chunks = vad.merge_chunks(
-                scores,
-                30,
-                onset=asr._vad_params["vad_onset"],
-                offset=asr._vad_params["vad_offset"],
-            )
-            if not chunks:
-                return None
-            start, end = (int(chunks[0][k] * SAMPLE_RATE) for k in ("start", "end"))
-            return asr.detect_language(audio[start:end])
-
-        def transcribe(pcm, language):
-            audio = samples(pcm)
-            result = asr.transcribe(audio, batch_size=SPEECH_BATCH, language=language)
-            segments = result["segments"]
-            if not segments:
-                return []
-            model, metadata = aligners[language]
-            aligned = whisperx.align(
-                segments, model, metadata, audio, "cuda", return_char_alignments=False
-            )
-            return aligned["segments"]
-
-        self.engine = detect, transcribe
+        self.engine = samples, vad, asr, aligners, whisperx.align
         self.worker = uuid.uuid4().hex[:8]
         emit(
             {
@@ -531,4 +676,5 @@ class Speech:
     @modal.method()
     def recognize(self, unit: dict) -> dict:
         context = {"worker": self.worker, "input": modal.current_input_id()}
-        return hear(unit, *self.engine, context)
+        detect, transcribe = speech_handlers(*self.engine)
+        return hear(unit, detect, transcribe, context)
