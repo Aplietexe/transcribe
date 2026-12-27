@@ -4,11 +4,10 @@
 
 `OCR().recognize` and `Speech().recognize` take one unit, {"data": bytes, "lang": str}.
 OCR reads a PNG with lang "auto". Speech reads a whole recording as s16le mono 16 kHz
-PCM with lang "auto", "es" or "en". Each returns a dict that validates as
-transcribe.model.Layout or transcribe.model.Speech, with times in seconds from the first
-sample, or {"error": str} when that unit can never be recognized. A raised exception is
-a worker failure, not a verdict on the unit. Logs carry digests, sizes and timings, never
-text or media.
+PCM with lang "auto", "es" or "en". A successful reply is a Layout or Speech dict
+with an extra "provenance" field. Speech times are seconds from the first sample.
+A rejected unit returns {"error": str}. Worker failures raise exceptions.
+Logs carry digests, sizes and timings, never text or media.
 """
 
 import hashlib
@@ -19,6 +18,7 @@ import time
 import urllib.request
 import uuid
 import zipfile
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
@@ -70,10 +70,14 @@ CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe
 UV = "0.11.2"
 
 OCR_BATCH = 4
-OCR_WAIT_MS = 100
+OCR_WAIT_MS = 1500
 MAX_TOKENS = 12384
 RETRIES = 1
 SAMPLE_RATE = 16000
+CHUNK_SECONDS = 30
+DETECT_INITIAL_SECONDS = 60
+DETECT_WINDOW_SECONDS = 240
+VAD_CONTEXT_SECONDS = 5
 
 HERE = Path(__file__).resolve().parent
 OCR_DIR = Path("/models/chandra-ocr-2")
@@ -96,11 +100,12 @@ def emit(event: dict) -> None:
     print(json.dumps(event, separators=(",", ":")), flush=True)
 
 
-def fingerprint(unit) -> dict:
+def fingerprint(unit) -> tuple[str, dict]:
     data = unit.get("data") if isinstance(unit, dict) else None
     if not isinstance(data, bytes):
-        return {}
-    return {"sha256": hashlib.sha256(data).hexdigest()[:16], "bytes": len(data)}
+        return "", {}
+    digest = hashlib.sha256(data).hexdigest()
+    return digest, {"sha256": digest[:16], "bytes": len(data)}
 
 
 def checked(unit, langs: tuple[str, ...]) -> tuple[bytes, str]:
@@ -119,6 +124,9 @@ def decode_png(data: bytes):
 
     try:
         with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+            if image.mode == "RGB":
+                image.load()
+                return image
             return image.convert("RGB")
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise Rejected(f"not a readable PNG image: {error}") from None
@@ -131,63 +139,58 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
     notes: list[dict] = []
     pages = {}
     for i, unit in enumerate(units):
-        notes.append(fingerprint(unit))
+        digest, note = fingerprint(unit)
+        notes.append(note)
         try:
             data, _ = checked(unit, ("auto",))
             image = decode_png(data)
             prepared = prepare(image)
         except (Rejected, ValueError) as error:
             replies.append({"error": str(error)})
-            notes[i]["error"] = str(error)
+            note["error"] = str(error)
             continue
         size = {"width": image.width, "height": image.height}
         replies.append(
             {
-                "html": "",
                 **size,
                 "warnings": [],
                 "provenance": {
                     "app": APP,
                     "settings": OCR_SETTINGS,
                     "revision": OCR_ID,
-                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "sha256": digest,
                     "input_id": str(context.get("first_input") or ""),
                 },
             }
         )
-        notes[i] |= size
+        note.update(size)
         pages[i] = prepared
-    order = list(pages)
-    done = (
-        dict(zip(order, generate([pages[i] for i in order], 0), strict=True))
-        if order
-        else {}
-    )
-    tries = dict.fromkeys(order, 0)
-    for attempt in range(1, RETRIES + 1):
-        again = [i for i in order if looping(done[i].text)]
-        if not again:
+    pending = list(pages)
+    for attempt in range(RETRIES + 1):
+        if not pending:
             break
-        done.update(
-            zip(again, generate([pages[i] for i in again], attempt), strict=True)
-        )
-        tries.update(dict.fromkeys(again, attempt))
-    for i in order:
-        reply, completion = replies[i], done[i]
-        reply["html"] = completion.text
-        if looping(completion.text):
-            reply["warnings"].append("output still repeats after retry")
-        if completion.finish == "length":
-            reply["warnings"].append(f"output stopped at the {MAX_TOKENS}-token limit")
-        if reply["warnings"] or completion.finish != "stop":
-            replies[i] = {
-                "error": "; ".join(reply["warnings"]) or "incomplete OCR output"
+        completions = generate([pages[i] for i in pending], attempt)
+        retry = []
+        for i, completion in zip(pending, completions, strict=True):
+            repeats = looping(completion.text)
+            if repeats and attempt < RETRIES:
+                retry.append(i)
+                continue
+            problems = []
+            if repeats:
+                problems.append("output still repeats after retry")
+            if completion.finish == "length":
+                problems.append(f"output stopped at the {MAX_TOKENS}-token limit")
+            if problems or completion.finish != "stop":
+                replies[i] = {"error": "; ".join(problems) or "incomplete OCR output"}
+            else:
+                replies[i]["html"] = completion.text
+            notes[i] |= {
+                "tokens": completion.tokens,
+                "finish": completion.finish,
+                "retries": attempt,
             }
-        notes[i] |= {
-            "tokens": completion.tokens,
-            "finish": completion.finish,
-            "retries": tries[i],
-        }
+        pending = retry
     emit(
         {
             "event": "ocr_batch",
@@ -200,11 +203,79 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
     return replies
 
 
+def speech_handlers(asr, whisperx, samples):
+    vad = asr.vad_model
+
+    def first_chunk(audio, *, has_prefix):
+        scores = vad(
+            {"waveform": vad.preprocess_audio(audio), "sample_rate": SAMPLE_RATE}
+        )
+        if has_prefix:
+            # PyAnnote uses five seconds of context. A cut sound can look like speech.
+            first = scores.sliding_window.closest_frame(VAD_CONTEXT_SECONDS)
+            scores.data[:first] = 0
+        chunks = vad.merge_chunks(
+            scores,
+            CHUNK_SECONDS,
+            onset=asr._vad_params["vad_onset"],
+            offset=asr._vad_params["vad_offset"],
+        )
+        if not chunks:
+            return None
+        chunk = chunks[0]
+        start = max(0, int(chunk["start"] * SAMPLE_RATE))
+        end = min(len(audio), int(chunk["end"] * SAMPLE_RATE))
+        return (start, end) if start < end else None
+
+    def detect(pcm):
+        view = memoryview(pcm).cast("h")
+        offset = 0
+        stop = DETECT_INITIAL_SECONDS * SAMPLE_RATE
+        context = VAD_CONTEXT_SECONDS * SAMPLE_RATE
+        lookahead = CHUNK_SECONDS * SAMPLE_RATE + context
+        while offset < len(view):
+            audio = samples(view[offset:stop])
+            chunk = first_chunk(audio, has_prefix=offset > 0)
+            if chunk:
+                start, end = chunk
+                if stop >= len(view) or start + lookahead <= len(audio):
+                    return asr.detect_language(audio[start:end])
+            if stop >= len(view):
+                break
+            offset = stop - lookahead - context
+            stop = offset + DETECT_WINDOW_SECONDS * SAMPLE_RATE
+        return None
+
+    @cache
+    def aligner(language):
+        return whisperx.load_align_model(
+            language,
+            "cuda",
+            model_name=ALIGNERS[language].bundle,
+            model_dir=str(ALIGN_DIR),
+        )
+
+    def transcribe(pcm, language):
+        audio = samples(pcm)
+        result = asr.transcribe(audio, batch_size=SPEECH_BATCH, language=language)
+        segments = result["segments"]
+        if not segments:
+            return []
+        model, metadata = aligner(language)
+        aligned = whisperx.align(
+            segments, model, metadata, audio, "cuda", return_char_alignments=False
+        )
+        return aligned["segments"]
+
+    return detect, transcribe
+
+
 def hear(unit, detect, transcribe, context: dict) -> dict:
     """Recognize one recording. `detect` names the language of its first speech, or
     None without speech; `transcribe` returns aligned WhisperX segments."""
     started = time.monotonic()
-    note = {"event": "speech", **context, **fingerprint(unit)}
+    digest, info = fingerprint(unit)
+    note = {"event": "speech", **context, **info}
     try:
         pcm, lang = checked(unit, ("auto", *ALIGNERS))
         if len(pcm) % 2:
@@ -220,7 +291,7 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
             "app": APP,
             "settings": SPEECH_SETTINGS,
             "revision": ASR_ID,
-            "sha256": hashlib.sha256(pcm).hexdigest(),
+            "sha256": digest,
             "input_id": str(context.get("input") or ""),
         }
         note |= {
@@ -272,8 +343,7 @@ def speech_reply(language: str | None, segments: list[dict]) -> dict:
 
 def finite(value) -> bool:
     return (
-        value is not None
-        and isinstance(value, (int, float))
+        isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(value)
     )
@@ -352,7 +422,6 @@ class _WorkerConfig(TypedDict):
     cpu: int
     min_containers: int
     max_containers: int
-    scaledown_window: int
     retries: int
 
 
@@ -361,13 +430,19 @@ WORKER: _WorkerConfig = {
     "cpu": 4,
     "min_containers": 0,
     "max_containers": 1,
-    "scaledown_window": 60,
     "retries": 0,
 }
 app = modal.App(APP)
 
 
-@app.cls(image=ocr_image, memory=24576, startup_timeout=900, timeout=1500, **WORKER)
+@app.cls(
+    image=ocr_image,
+    memory=24576,
+    startup_timeout=900,
+    timeout=1500,
+    scaledown_window=180,
+    **WORKER,
+)
 class OCR:
     @modal.enter()
     def load(self):
@@ -464,7 +539,14 @@ class OCR:
         return read_pages(units, *self.engine, context)
 
 
-@app.cls(image=speech_image, memory=12288, startup_timeout=600, timeout=1800, **WORKER)
+@app.cls(
+    image=speech_image,
+    memory=12288,
+    startup_timeout=600,
+    timeout=1800,
+    scaledown_window=60,
+    **WORKER,
+)
 class Speech:
     @modal.enter()
     def load(self):
@@ -476,53 +558,19 @@ class Speech:
         asr = whisperx.load_model(
             str(ASR_DIR), device="cuda", compute_type="float16", local_files_only=True
         )
-        vad = asr.vad_model
-        aligners = {
-            language: whisperx.load_align_model(
-                language, "cuda", model_name=aligner.bundle, model_dir=str(ALIGN_DIR)
-            )
-            for language, aligner in ALIGNERS.items()
-        }
 
         def samples(pcm):
-            return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+            audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+            audio *= 1 / 32768
+            return audio
 
-        def detect(pcm):
-            audio = samples(pcm)
-            scores = vad(
-                {"waveform": vad.preprocess_audio(audio), "sample_rate": SAMPLE_RATE}
-            )
-            chunks = vad.merge_chunks(
-                scores,
-                30,
-                onset=asr._vad_params["vad_onset"],
-                offset=asr._vad_params["vad_offset"],
-            )
-            if not chunks:
-                return None
-            start, end = (int(chunks[0][k] * SAMPLE_RATE) for k in ("start", "end"))
-            return asr.detect_language(audio[start:end])
-
-        def transcribe(pcm, language):
-            audio = samples(pcm)
-            result = asr.transcribe(audio, batch_size=SPEECH_BATCH, language=language)
-            segments = result["segments"]
-            if not segments:
-                return []
-            model, metadata = aligners[language]
-            aligned = whisperx.align(
-                segments, model, metadata, audio, "cuda", return_char_alignments=False
-            )
-            return aligned["segments"]
-
-        self.engine = detect, transcribe
+        self.engine = speech_handlers(asr, whisperx, samples)
         self.worker = uuid.uuid4().hex[:8]
         emit(
             {
                 "event": "ready",
                 "worker": self.worker,
                 "model": ASR_ID,
-                "aligners": {lang: a.bundle for lang, a in ALIGNERS.items()},
                 "device": torch.cuda.get_device_name(),
                 "seconds": round(time.monotonic() - started, 3),
             }
