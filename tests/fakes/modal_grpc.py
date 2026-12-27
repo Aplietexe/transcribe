@@ -49,6 +49,7 @@ class WorkspaceSpec:
             "Plan Cost": "0",
         }
     )
+    metered_cost_breakdown: dict[str, str] = field(default_factory=dict)
     apps: dict[tuple[str, str], set[str]] = field(
         default_factory=lambda: {(APP, "main"): {"OCR", "Speech"}}
     )
@@ -320,11 +321,12 @@ class FakeModalService:
         self.lookups: list[str] = []
         self.billing_reads: list[str] = []
         self.class_lookups: list[tuple[str, str, str, str]] = []
+        self.function_lookups: list[tuple[str, str, str, str]] = []
         self.submit_attempts: list[tuple[str, str, int]] = []
         self.calls: dict[str, CallRecord] = {}
         self.accepted: list[CallRecord] = []
         self._idempotency: dict[tuple[str, str], str] = {}
-        self._func_meta: dict[str, tuple[str, str, str]] = {}
+        self._func_meta: dict[str, tuple[str, str, str, str]] = {}
         self._seq = 0
         self._blob_seq = 0
         self._lock = threading.Lock()
@@ -368,6 +370,7 @@ class FakeModalService:
             metered_cost=ws.metered_cost,
             billed_cost=ws.billed_cost,
             adjustments=ws.adjustments,
+            metered_cost_breakdown=ws.metered_cost_breakdown,
         )
         if req is not None and req.start_timestamp.seconds != 0:
             resp.start_timestamp.CopyFrom(req.start_timestamp)
@@ -428,7 +431,8 @@ class FakeModalService:
         assert req is not None
         ws = self._auth(stream)
         cls_name = req.object_tag.removesuffix(".*")
-        classes = ws.apps.get((req.app_name, req.environment_name or "main"), set())
+        env_name = req.environment_name or "main"
+        classes = ws.apps.get((req.app_name, env_name), set())
         if cls_name not in classes:
             raise GRPCError(
                 Status.NOT_FOUND,
@@ -436,7 +440,10 @@ class FakeModalService:
             )
         func_id = f"fu-{ws.name}-{req.app_name}-{cls_name}"
         with self._lock:
-            self._func_meta[func_id] = (ws.name, req.app_name, cls_name)
+            self.function_lookups.append(
+                (ws.name, req.app_name, req.environment_name, req.object_tag)
+            )
+            self._func_meta[func_id] = (ws.name, req.app_name, env_name, cls_name)
         method_meta = api_pb2.FunctionHandleMetadata(
             function_name=f"{cls_name}.recognize",
             function_type=api_pb2.Function.FUNCTION_TYPE_FUNCTION,
@@ -523,7 +530,12 @@ class FakeModalService:
             meta = self._func_meta.get(req.function_id)
             if meta is None or meta[0] != ws.name:
                 raise GRPCError(Status.NOT_FOUND, f"Unknown function {req.function_id}")
-            _, app_name, worker = meta
+            _, app_name, env_name, worker = meta
+            if worker not in ws.apps.get((app_name, env_name), set()):
+                raise GRPCError(
+                    Status.NOT_FOUND,
+                    f"Function {req.function_id} not deployed in {app_name}/{env_name}",
+                )
             self.submit_attempts.append((ws.name, worker, len(req.pipelined_inputs)))
 
         if ws.submit_error is not None:

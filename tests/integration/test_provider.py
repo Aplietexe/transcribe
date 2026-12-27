@@ -1,6 +1,7 @@
 """Real Modal 1.7.1 SDK integration tests against the local loopback gRPC server."""
 
 import asyncio
+import tomllib
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -13,10 +14,15 @@ from modal._utils.function_utils import _process_result
 from modal_proto import api_pb2
 
 from tests.fakes.modal_grpc import FakeModalServer, WorkspaceSpec
-from transcribe.billing import NotSubmitted, TerminalFailure
+from transcribe.billing import NotSubmitted, Router, TerminalFailure
 from transcribe.config import Workspace
 from transcribe.model import Failure, Request
-from transcribe.provider import QUEUE_FULL_MESSAGE, ModalAccount, classify_fetch
+from transcribe.provider import (
+    QUEUE_FULL_MESSAGE,
+    ModalAccount,
+    ModalSession,
+    classify_fetch,
+)
 
 TODAY = datetime.now(UTC).date()
 
@@ -323,5 +329,231 @@ def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):
                 )
                 cid = await acct.submit(req, b"rc")
                 assert srv.service.calls[cid].app_name == "transcribe-rc1"
+
+        asyncio.run(scenario())
+
+
+def test_modal_session_concurrent_probing_single_toml_parse_and_cleanup(
+    tmp_path, monkeypatch
+):
+    specs = [
+        WorkspaceSpec(
+            name=f"ws-{i:02d}",
+            token_id=f"ak-{i:02d}",
+            token_secret=f"as-{i:02d}",
+            adjustments={
+                "Credits": "-29.90000000" if i in (0, 6) else "-5.00000000",
+                "Free Storage": "0",
+                "Plan Cost": "0",
+            },
+            billed_cost="0.01" if i == 4 else "0E-8",
+            lookup_error=(
+                (Status.UNAUTHENTICATED, "bad token")
+                if i == 2
+                else (Status.UNAVAILABLE, "down")
+                if i == 5
+                else None
+            ),
+        )
+        for i in range(12)
+        if i != 1
+    ]
+    routes = [
+        _route(
+            f"ws-{i:02d}",
+            "wrong-enrolled-name" if i == 3 else f"ws-{i:02d}",
+        )
+        for i in range(12)
+    ]
+    req = Request(protocol=1, digest="5" * 64, kind="image", pages=(1,))
+
+    with FakeModalServer(tmp_path, workspaces=specs) as srv:
+        toml = srv.configure_in_process(monkeypatch, tmp_path)
+        toml_loads = 0
+        real_load = tomllib.load
+
+        def counting_load(fp):
+            nonlocal toml_loads
+            toml_loads += 1
+            return real_load(fp)
+
+        monkeypatch.setattr(tomllib, "load", counting_load)
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                session = ModalSession(stack, config_path=toml)
+                router = Router(routes, session.connect, prober=session)
+                name, acct = await router.choose(req)
+                assert name == "ws-07"
+                assert toml_loads == 1
+                assert session._probe_channel_task is None
+                assert len(session._accounts) == 1
+                assert await acct.remaining() == Decimal("25.00")
+                cid = await acct.submit(req, b"winner-img")
+                res = await acct.fetch(cid)
+                assert (
+                    isinstance(res, dict)
+                    and res["provenance"]["app"] == "transcribe-v1"
+                )
+            assert len(session._accounts) == 0
+
+            # Abrupt mid-probe stream cancellation -> transient exit 75 (not 77) and clean teardown
+            orig_lookup = srv.service.WorkspaceNameLookup
+
+            async def dropping_lookup(stream):
+                meta = stream.metadata or {}
+                if meta.get("x-modal-token-id") == "ak-00":
+                    await stream.cancel()
+                    return
+                await orig_lookup(stream)
+
+            monkeypatch.setattr(srv.service, "WorkspaceNameLookup", dropping_lookup)
+            async with AsyncExitStack() as stack:
+                session = ModalSession(stack, config_path=toml)
+                router = Router(
+                    [_route("ws-00", "ws-00"), _route("ws-02", "ws-02")],
+                    session.connect,
+                    prober=session,
+                )
+                with pytest.raises(Failure) as err:
+                    await router.choose(req)
+                assert err.value.code == 75
+                assert session._probe_channel_task is None
+                assert len(session._accounts) == 0
+
+        asyncio.run(scenario())
+
+
+def test_slim_billing_skips_huge_breakdown_and_fails_closed(tmp_path, monkeypatch):
+    huge = WorkspaceSpec(
+        name="owner",
+        token_id="ak-owner",
+        token_secret="as-owner",
+        metered_cost_breakdown={f"item-{i}": "0.00010000" for i in range(10000)},
+    )
+    with FakeModalServer(tmp_path, workspaces=[huge]) as srv:
+        toml = srv.configure_in_process(monkeypatch, tmp_path)
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(
+                    _route("primary", "owner"), stack, config_path=toml
+                )
+                assert await acct.remaining() == Decimal("25.19")
+
+                ws = srv.service.workspaces["owner"]
+                # Present empty string for Plan Cost encodes zero (matches Modal SDK)
+                ws.adjustments["Plan Cost"] = ""
+                assert await acct.remaining() == Decimal("25.19")
+                ws.adjustments["Plan Cost"] = "0"
+
+                # Missing billed_cost (empty string), non-zero billed_cost, missing keys,
+                # or malformed Decimal values must ALL fail closed with exit 77.
+                for billed_cost, adjustments in (
+                    ("", {"Credits": "-4.81", "Plan Cost": "0"}),
+                    ("0.01", {"Credits": "-4.81", "Plan Cost": "0"}),
+                    ("0", {"Plan Cost": "0"}),
+                    ("0", {"Credits": "-4.81"}),
+                    ("0", {"Credits": "-4.81", "Plan Cost": "0.01"}),
+                    ("0", {"Credits": "not-a-number", "Plan Cost": "0"}),
+                ):
+                    ws.billed_cost = billed_cost
+                    ws.adjustments = dict(adjustments)
+                    with pytest.raises(Failure) as err:
+                        await acct.remaining()
+                    assert err.value.code == 77
+
+        asyncio.run(scenario())
+
+
+def test_submit_caches_hydrated_worker_and_evicts_on_not_found(tmp_path, monkeypatch):
+    with FakeModalServer(tmp_path) as srv:
+        toml = srv.configure_in_process(monkeypatch, tmp_path)
+        ocr_req = Request(protocol=1, digest="6" * 64, kind="pdf", pages=(1, 2, 3, 4))
+        sp_req = Request(protocol=1, digest="7" * 64, kind="speech", pages=(1,))
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(
+                    _route("primary", "owner"), stack, config_path=toml
+                )
+                # Concurrent OCR submissions share a single hydration (1 ClassGet + 1 FunctionGet)
+                cids = await asyncio.gather(
+                    *(acct.submit(ocr_req, f"p-{i}".encode()) for i in range(6))
+                )
+                assert len(cids) == 6
+                assert len(srv.service.class_lookups) == 1
+                assert len(srv.service.function_lookups) == 1
+
+                # Speech caches separately from OCR
+                await acct.submit(sp_req, b"pcm-1")
+                await acct.submit(sp_req, b"pcm-2")
+                assert len(srv.service.class_lookups) == 2
+                assert len(srv.service.function_lookups) == 2
+
+                # Removing deployment mid-session fails with NotSubmitted(75) and evicts cache
+                srv.service.workspaces["owner"].apps.clear()
+                with pytest.raises(NotSubmitted) as err:
+                    await acct.submit(ocr_req, b"gone")
+                assert err.value.code == 75
+
+                # Restoring deployment re-hydrates cleanly
+                srv.service.workspaces["owner"].apps[("transcribe-v1", "main")] = {
+                    "OCR",
+                    "Speech",
+                }
+                await acct.submit(ocr_req, b"back")
+                assert len(srv.service.class_lookups) == 3
+                assert len(srv.service.function_lookups) == 3
+
+        asyncio.run(scenario())
+
+
+def test_connect_closes_client_immediately_on_verification_failure(
+    tmp_path, monkeypatch
+):
+    from transcribe import provider as provider_mod
+
+    with FakeModalServer(tmp_path) as srv:
+        toml = srv.configure_in_process(monkeypatch, tmp_path)
+        closed_clients: list[modal.Client] = []
+        orig_close_safely = provider_mod._close_client_safely
+
+        async def tracking_close(client: modal.Client) -> None:
+            await orig_close_safely(client)
+            closed_clients.append(client)
+
+        monkeypatch.setattr(provider_mod, "_close_client_safely", tracking_close)
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                with pytest.raises(Failure, match="differs from enrollment") as err:
+                    await ModalAccount.connect(
+                        _route("primary", "wrong-name"), stack, config_path=toml
+                    )
+                assert err.value.code == 77
+                assert len(closed_clients) == 1
+                with pytest.raises(modal.exception.ClientClosed):
+                    await modal.Workspace.from_context(
+                        client=closed_clients[0]
+                    ).hydrate.aio()
+
+                srv.service.workspaces["owner"].lookup_error = (
+                    Status.UNAVAILABLE,
+                    "down",
+                )
+                try:
+                    with pytest.raises(Failure) as err:
+                        await ModalAccount.connect(
+                            _route("primary", "owner"), stack, config_path=toml
+                        )
+                    assert err.value.code == 75
+                    assert len(closed_clients) == 2
+                    with pytest.raises(modal.exception.ClientClosed):
+                        await modal.Workspace.from_context(
+                            client=closed_clients[1]
+                        ).hydrate.aio()
+                finally:
+                    srv.service.workspaces["owner"].lookup_error = None
 
         asyncio.run(scenario())

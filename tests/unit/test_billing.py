@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -240,5 +241,173 @@ def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
         with pytest.raises(Failure, match="ghost") as err:
             await r2.choose(req, recover="ghost")
         assert err.value.code == 77
+
+    asyncio.run(scenario())
+
+
+class ClosableAccount(StubAccount):
+    def __init__(
+        self,
+        credit: Decimal,
+        *,
+        error: Failure | None = None,
+        delay: float = 0.0,
+        gate: asyncio.Event | None = None,
+    ):
+        super().__init__(credit, error=error)
+        self.delay = delay
+        self.gate = gate
+        self.closed = 0
+
+    async def remaining(self) -> Decimal:
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return await super().remaining()
+
+    async def close(self) -> None:
+        self.closed += 1
+
+
+def test_router_concurrent_wave_priority_and_closes_rejected_and_losing_accounts():
+    req = Request(protocol=1, digest="a" * 64, kind="image", pages=(1,))
+
+    async def scenario():
+        never = asyncio.Event()
+        accounts = {
+            "w0": ClosableAccount(Decimal("0.10")),  # Wave 0 exhausted
+            "w1": ClosableAccount(
+                Decimal("10.00"), error=Failure("auth failed", 77), delay=0.02
+            ),
+            "w2": ClosableAccount(Decimal("10.00"), delay=0.04),  # slower winner
+            "w3": ClosableAccount(Decimal("10.00"), delay=0.0),  # faster loser
+            "w4": ClosableAccount(Decimal("10.00"), gate=never),  # cancelled loser
+        }
+
+        async def connect(w: Workspace) -> ClosableAccount:
+            return accounts[w.name]
+
+        router = Router(
+            [_ws(name) for name in accounts],
+            connect,
+            today=lambda: TODAY,
+        )
+        name, acct = await router.choose(req)
+        assert name == "w2" and acct is accounts["w2"]
+        assert set(router.accounts) == {"w2"}
+        assert accounts["w0"].closed == 1
+        assert accounts["w1"].closed == 1
+        assert accounts["w2"].closed == 0
+        assert accounts["w3"].closed == 1
+        assert accounts["w4"].closed == 1
+
+    asyncio.run(scenario())
+
+
+def test_router_concurrent_75_vs_77_precedence_and_prober_lifecycle():
+    req = Request(protocol=1, digest="a" * 64, kind="image", pages=(1,))
+
+    class FakeProber:
+        def __init__(self, outcomes: Mapping[str, Decimal | Failure]):
+            self.outcomes = outcomes
+            self.opened: list[str] = []
+            self.closed_probes = 0
+            self.created: dict[str, ClosableAccount] = {}
+
+        async def probe(self, workspace: Workspace) -> Decimal:
+            res = self.outcomes[workspace.name]
+            if isinstance(res, Failure):
+                raise res
+            return res
+
+        async def open_verified(self, workspace: Workspace) -> ClosableAccount:
+            self.opened.append(workspace.name)
+            acct = ClosableAccount(Decimal("20.00"))
+            self.created[workspace.name] = acct
+            return acct
+
+        async def close_probe(self) -> None:
+            self.closed_probes += 1
+
+    async def scenario():
+        # 75 wins over 77 regardless of ordering in concurrent waves
+        for outcomes in (
+            {
+                "w0": Failure("auth", 77),
+                "w1": Failure("down", 75),
+                "w2": Failure("auth", 77),
+            },
+            {
+                "w0": Failure("down", 75),
+                "w1": Failure("auth", 77),
+                "w2": Failure("auth", 77),
+            },
+        ):
+            prober = FakeProber(outcomes)
+
+            async def _unused_connect(w: Workspace) -> ClosableAccount:
+                raise AssertionError("connect should not run during probe")
+
+            r = Router(
+                [_ws("w0"), _ws("w1"), _ws("w2")],
+                _unused_connect,
+                prober=prober,
+                today=lambda: TODAY,
+            )
+            with pytest.raises(Failure) as err:
+                await r.choose(req)
+            assert err.value.code == 75
+            assert prober.opened == []
+            assert prober.closed_probes == 1
+
+        # All 77 -> exit 77 and probe channel still closed
+        prober77 = FakeProber(
+            {
+                "w0": Failure("auth", 77),
+                "w1": Failure("policy", 77),
+                "w2": Failure("mismatch", 77),
+            }
+        )
+        r77 = Router(
+            [_ws("w0"), _ws("w1"), _ws("w2")],
+            prober77.open_verified,
+            prober=prober77,
+            today=lambda: TODAY,
+        )
+        with pytest.raises(Failure) as err:
+            await r77.choose(req)
+        assert err.value.code == 77
+        assert prober77.closed_probes == 1
+
+        # Winner opens ONLY 1 verified client and closes probe channel;
+        # an existing recover account is never closed if rejected for low credit.
+        existing_recover = ClosableAccount(Decimal("0.10"))
+
+        async def connect_recover(w: Workspace) -> ClosableAccount:
+            return existing_recover
+
+        prober_ok = FakeProber(
+            {
+                "w0": Decimal("0.10"),
+                "w1": Failure("auth", 77),
+                "w2": Decimal("15.00"),
+                "w3": Decimal("25.00"),
+            }
+        )
+        r_ok = Router(
+            [_ws("w0"), _ws("w1"), _ws("w2"), _ws("w3")],
+            connect_recover,
+            prober=prober_ok,
+            today=lambda: TODAY,
+        )
+        rec_name, rec_acct = await r_ok.choose(req, recover="w0")
+        assert rec_name == "w0" and rec_acct is existing_recover
+        chosen, acct = await r_ok.choose(req)
+        assert chosen == "w2"
+        assert prober_ok.opened == ["w2"]
+        assert acct is prober_ok.created["w2"]
+        assert prober_ok.closed_probes == 1
+        assert existing_recover.closed == 0
 
     asyncio.run(scenario())

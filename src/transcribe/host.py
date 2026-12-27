@@ -4,14 +4,46 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
-from typing import IO, Literal, Protocol
+from typing import IO, TYPE_CHECKING, Literal, Protocol
 
 from .billing import Account, Router
 from .cache import Cache
 from .config import Workspace, cache_root, config_path, settings
 from .model import Failure, Request
 from .wire import MAX_MEDIA, Done, Error, Hello, Need, receive, send, send_hello
+
+if TYPE_CHECKING:
+    from .provider import ModalSession
+
+
+class _LazyModalSession:
+    """Delays importing modal until a cold cache miss or recovery actually needs it."""
+
+    def __init__(self, lifetime: AsyncExitStack):
+        self._lifetime = lifetime
+        self._inner: ModalSession | None = None
+
+    def _session(self) -> "ModalSession":
+        if self._inner is None:
+            from .provider import ModalSession
+
+            self._inner = ModalSession(self._lifetime)
+        return self._inner
+
+    async def connect(self, route: Workspace) -> Account:
+        return await self._session().connect(route)
+
+    async def probe(self, route: Workspace) -> Decimal:
+        return await self._session().probe(route)
+
+    async def open_verified(self, route: Workspace) -> Account:
+        return await self._session().open_verified(route)
+
+    async def close_probe(self) -> None:
+        if self._inner is not None:
+            await self._inner.close_probe()
 
 
 class Endpoint(Protocol):
@@ -107,15 +139,19 @@ async def serve(
         lifetime = AsyncExitStack()
         await lifetime.__aenter__()
         try:
+            if connect_factory is not None:
 
-            async def connect(route: Workspace) -> Account:
-                if connect_factory is not None:
+                async def connect(route: Workspace) -> Account:
                     return await connect_factory(route, lifetime)
-                from .provider import ModalAccount
 
-                return await ModalAccount.connect(route, lifetime)
-
-            router = Router(settings().workspace, connect)
+                router = Router(settings().workspace, connect)
+            else:
+                modal_session = _LazyModalSession(lifetime)
+                router = Router(
+                    settings().workspace,
+                    modal_session.connect,
+                    prober=modal_session,
+                )
             await run(request, Cache(root, router, channel.lock), channel)
             completed = True
         except asyncio.CancelledError:

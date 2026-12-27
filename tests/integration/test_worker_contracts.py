@@ -7,8 +7,14 @@ from pathlib import Path
 
 import modal
 import modal._functions
+import modal._grpc_client
+import modal._utils.async_utils
 import modal._utils.function_utils
+import modal._utils.grpc_utils
+import modal.client
 import modal.config
+from google.protobuf import descriptor
+from modal_proto import api_pb2
 
 from transcribe import media, model, provider
 
@@ -88,3 +94,31 @@ def test_modal_sdk_tripwires():
 
     assert hasattr(modal._utils.function_utils, "_process_result")
     assert "max_throttle_wait" in modal.config._SETTINGS
+
+    # Tripwires for slim billing summary & shared probe channel helpers in provider.py
+    billing_desc = api_pb2.WorkspaceBillingSummaryResponse.DESCRIPTOR
+    assert (
+        billing_desc.fields_by_name["billed_cost"].type
+        == descriptor.FieldDescriptor.TYPE_STRING
+    )
+    adj_entry = billing_desc.fields_by_name["adjustments"].message_type
+    assert adj_entry is not None
+    assert (
+        adj_entry.fields_by_name["key"].type == descriptor.FieldDescriptor.TYPE_STRING
+    )
+    assert (
+        adj_entry.fields_by_name["value"].type == descriptor.FieldDescriptor.TYPE_STRING
+    )
+    lookup_desc = api_pb2.WorkspaceNameLookupResponse.DESCRIPTOR
+    assert (
+        lookup_desc.fields_by_name["username"].type
+        == descriptor.FieldDescriptor.TYPE_STRING
+    )
+    assert hasattr(modal._grpc_client, "UnaryUnaryWrapper")
+    assert hasattr(modal._grpc_client, "grpc_error_converter")
+    assert hasattr(modal._utils.async_utils, "synchronizer")
+    assert hasattr(modal._utils.grpc_utils, "Retry")
+    assert hasattr(modal._utils.grpc_utils, "_retry_transient_errors")
+    assert hasattr(modal._utils.grpc_utils, "create_channel_with_fallbacks")
+    assert hasattr(modal.client, "_get_metadata")
+    assert "server_url" in modal.config._SETTINGS
