@@ -247,6 +247,7 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
     [
         (1, ()),
         (25, ()),
+        (25.5, (21,)),
         (59, ()),
         (59.5, ()),
         (90, ()),
@@ -259,6 +260,7 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
         (None, (21, 56)),
         (95, (21, 56)),
         (225, (221,)),
+        (225.5, (221,)),
         (598, (60, 260, 460)),
     ],
 )
