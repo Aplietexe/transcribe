@@ -20,7 +20,7 @@ build-backend = "uv_build"
 module-name = "transcribe"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-cov>=7", "pytest-timeout", "pytest-xdist>=3", "hypothesis>=6", "numpy", "ruff", "ty"]
+dev = ["pytest>=8", "pytest-timeout", "pytest-xdist>=3", "hypothesis>=6", "numpy", "ruff", "ty"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -28,13 +28,6 @@ testpaths = ["tests/unit", "tests/integration", "tests/system", "tests/eval"]
 addopts = "--strict-markers --strict-config -ra"
 xfail_strict = true
 timeout = 45
-
-[tool.coverage.run]
-branch = true
-patch = ["subprocess"]
-source = ["transcribe"]
-
-[tool.ruff]
 
 [tool.ty.src]
 include = ["src", "tests", "workers", "scripts"]

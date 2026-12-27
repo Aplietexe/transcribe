@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run every check. Arguments go to pytest: ./check tests/unit runs only those tests.
+set -euo pipefail
+cd "$(dirname "$0")"
+unset VIRTUAL_ENV
+
+uv sync --quiet --locked --extra host
+uv lock --quiet --check --project workers/ocr
+uv lock --quiet --check --project workers/speech
+.venv/bin/ruff format --check .
+.venv/bin/ruff check .
+.venv/bin/ty check --error-on-warning --python-platform all
+rm -rf dist
+uv build --quiet --wheel
+
+# An empty home keeps the tests away from the real logins, rules and saved text.
+UV_CACHE_DIR=$(uv cache dir) UV_PYTHON_INSTALL_DIR=$(uv python dir)
+export UV_CACHE_DIR UV_PYTHON_INSTALL_DIR
+HOME=$(mktemp -d)
+trap 'rm -rf "$HOME"' EXIT
+.venv/bin/pytest -q -n 4 --dist worksteal "$@"

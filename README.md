@@ -93,19 +93,7 @@ Callers already waiting for a failed request receive the same terminal error. A 
 
 ## Verify a change
 
-Use `scripts/vm --fast` for a single check or `scripts/vm --extended` for offline PR proof.
-Run from the Git root with `hvn` signed in, Bash, `flock` and `jq`. A first run builds the shared
-tools snapshot. [Reuse a private checkout](AGENTS.md#heaven-for-linux-verification) for repeated tests.
-CI uses standard GitHub-hosted runners. Ubuntu builds and audits one wheel for all three platforms.
-Linux runs the full suite with outbound traffic blocked. Windows and macOS test the installed
-wheel without Modal. The separate `scripts/vm` checks still run on Heaven.
-
-Inside a prepared Linux environment with FFmpeg, jq, ripgrep and unprivileged network namespaces, run the same offline checks directly.
-
-```sh
-uv sync --locked --extra host
-.agents/skills/verify-transcribe/scripts/verify.sh --extended
-```
+[AGENTS.md](AGENTS.md#checks) says which command to run when. They need FFmpeg, jq and ripgrep.
 
 For a live check, generate the references on a Mac with the Mónica and Samantha voices. Use `uv run --with pillow python scripts/fixtures.py /path/to/new-fixtures`. Copy those files to WSL. Select a configuration directory with exactly one enrolled workspace. Run this once per authorized deployment.
 

@@ -3,12 +3,12 @@
   "scripts": [
     {
       "name": "Setup Worktree",
-      "command": "bash scripts/setup-worktree.sh",
+      "command": "uv sync --locked --extra host",
       "icon": "configure"
     },
     {
-      "name": "Check Fast",
-      "command": "scripts/vm --fast",
+      "name": "Check",
+      "command": "./check",
       "icon": "test"
     }
   ]
