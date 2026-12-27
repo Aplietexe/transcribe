@@ -259,7 +259,7 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
 def token_frame_boundaries(
     emission, text: str, dictionary: dict[str, int]
 ) -> list[int]:
-    import numpy as np  # ty: ignore[import-not-found]
+    import numpy as np
 
     frames, classes = emission.shape
     labels = "".join(c.lower() for c in text).replace(" ", "|")
@@ -268,13 +268,13 @@ def token_frame_boundaries(
     tokens = np.array([dictionary.get(c, classes) for c in labels])
     # Both pinned torchaudio bundles put blank first. Unknowns score as the
     # best non-blank label at that frame, including for digits and punctuation.
-    scores = emission.numpy()
+    scores = np.asarray(emission)
     if classes in tokens:
         scores = np.column_stack((scores, scores[:, 1:].max(axis=1)))
 
     trellis = np.full((frames + 1, len(tokens) + 1), -np.inf, dtype=scores.dtype)
     trellis[0, 0] = 0
-    trellis[1:, 0] = emission[:, 0].cumsum(0).numpy()
+    trellis[1:, 0] = np.asarray(emission[:, 0].cumsum(0))
     for t, row in enumerate(scores):
         stay = trellis[t, 1:] + row[0]
         advance = trellis[t, :-1] + row[tokens]
@@ -727,7 +727,7 @@ class Speech:
     @modal.enter(snap=True)
     def load(self):
         started = time.monotonic()
-        import numpy as np  # ty: ignore[import-not-found]
+        import numpy as np
         import torch  # ty: ignore[import-not-found]
         import whisperx  # ty: ignore[import-not-found]
 
