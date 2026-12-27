@@ -104,6 +104,7 @@ async def claim(
     path: Path, transfer: asyncio.Lock | None
 ) -> AsyncGenerator[AsyncExitStack]:
     reported = False
+    delay = 0.01
     with path.with_suffix(".lock").open("ab") as f:
         while True:
             async with AsyncExitStack() as turn:
@@ -121,7 +122,8 @@ async def claim(
                 else:
                     yield turn
                     return
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 0.1)
 
 
 async def submit(
