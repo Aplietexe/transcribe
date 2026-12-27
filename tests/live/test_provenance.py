@@ -25,10 +25,12 @@ from transcribe.model import (
 from transcribe.provider import ModalAccount
 
 
-@pytest.mark.skipif(
-    os.environ.get("TRANSCRIBE_CHECK_PROVENANCE") != "1",
-    reason="set TRANSCRIBE_CHECK_PROVENANCE=1 after deploying updated workers",
-)
+@pytest.fixture(scope="session", autouse=True)
+def require_provenance(require_live: None) -> None:
+    if os.environ.get("TRANSCRIBE_CHECK_PROVENANCE") != "1":
+        pytest.skip("set TRANSCRIBE_CHECK_PROVENANCE=1 after deploying updated workers")
+
+
 @pytest.mark.timeout(900, func_only=True)
 def test_live_worker_provenance_contract(live_settings, tmp_path):
     (workspace,) = live_settings.workspace

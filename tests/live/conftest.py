@@ -13,9 +13,13 @@ from transcribe.provider import ModalAccount
 
 
 @pytest.fixture(scope="session", autouse=True)
-def live_settings() -> Iterator[Settings]:
+def require_live() -> None:
     if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
         pytest.fail("live suite requires TRANSCRIBE_LIVE=synthetic-l4")
+
+
+@pytest.fixture(scope="session")
+def live_settings() -> Iterator[Settings]:
     enrolled = settings()
     assert enrolled.workspace, "no enrolled workspaces found"
     yield enrolled
