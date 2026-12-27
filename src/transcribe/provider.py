@@ -13,6 +13,7 @@ from .config import Workspace
 from .model import APP, Failure, Request
 
 QUEUE_FULL_MESSAGE = "Could not create function call - the input queue seems to be full"
+_AUTH_ERRORS = (modal.exception.AuthError, modal.exception.PermissionDeniedError)
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -33,9 +34,7 @@ def classify_submit(exc: BaseException) -> NotSubmitted | None:
         return NotSubmitted("Modal input queue is full", 75)
     if isinstance(exc, modal.exception.ResourceExhaustedError):
         return NotSubmitted("Modal capacity or credit limit reached", 75)
-    if isinstance(
-        exc, (modal.exception.AuthError, modal.exception.PermissionDeniedError)
-    ):
+    if isinstance(exc, _AUTH_ERRORS):
         return NotSubmitted("Modal rejected authorization", 77)
     if isinstance(exc, modal.exception.NotFoundError):
         return NotSubmitted("Modal worker deployment not found", 75)
@@ -163,6 +162,8 @@ class ModalAccount:
             lookup = self._workers[name] = asyncio.create_task(self._lookup(name))
         try:
             worker = await asyncio.shield(lookup)
+        except _AUTH_ERRORS as e:
+            raise NotSubmitted("Modal rejected authorization", 77) from e
         except Exception as e:
             raise NotSubmitted(
                 f"{self.app_name}/{name} unavailable in {self.workspace.name}", 75
