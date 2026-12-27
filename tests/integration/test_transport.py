@@ -8,6 +8,9 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,10 +19,24 @@ import pytest
 from PIL import Image
 
 from tests.fakes.modal_grpc import FakeModalServer
-from transcribe.cli import transcribe
+from transcribe import cli as cli_mod
+from transcribe import media as media_mod
+from transcribe.billing import Router
+from transcribe.cache import Cache
+from transcribe.cli import exchange, transcribe
+from transcribe.config import Workspace
 from transcribe.host import serve
-from transcribe.model import APP, OCR, OCR_SETTINGS, Request
-from transcribe.wire import receive, receive_hello, send
+from transcribe.model import APP, OCR, OCR_SETTINGS, Failure, Request
+from transcribe.wire import (
+    V2_CREDIT_WINDOW,
+    Hello,
+    receive,
+    receive_hello,
+    send,
+    send_hello,
+    send_v2_ack,
+    send_v2_media,
+)
 
 
 @pytest.fixture
@@ -48,7 +65,7 @@ def test_replay_only_the_selected_pages_without_config(private):
     asyncio.run(serve(frames, output))
     output.seek(0)
     hello = receive_hello(output)
-    assert hello.protocol == 1
+    assert hello.protocol == 2
     assert hello.cache_root == str(private / "transcribe")
     for page in req.pages:
         body = json.loads(receive(output))
@@ -521,3 +538,697 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
     )
     transcribe(args, command=[sys.executable, str(mutator)])
     assert "(255, 0, 0)" in capsys.readouterr().out
+
+
+def _make_os_duplex():
+    c2h_r, c2h_w = os.pipe()
+    h2c_r, h2c_w = os.pipe()
+    return (
+        os.fdopen(c2h_r, "rb"),
+        os.fdopen(c2h_w, "wb"),
+        os.fdopen(h2c_r, "rb"),
+        os.fdopen(h2c_w, "wb"),
+    )
+
+
+def _write_cached_pages(root, req: Request, pages: tuple[int, ...], pad: int = 1024):
+    for page in pages:
+        key = req.key(page)
+        folder = root / "transcribe" / key[:2]
+        folder.mkdir(parents=True, exist_ok=True)
+        body = f"page-{page} " + ("alpha beta gamma delta " * (pad // 24 + 1))
+        (folder / f"{key}.json").write_text(
+            json.dumps(
+                {
+                    "key": key,
+                    "result": {
+                        "html": f"<p>{body}</p>",
+                        "width": 200,
+                        "height": 300,
+                        "warnings": [],
+                    },
+                }
+            )
+        )
+
+
+def test_v2_pipelined_cache_hits_and_cold_out_of_order(
+    private, tmp_path, monkeypatch, capsysbinary
+):
+    # 1. Multi-page (> V2_CREDIT_WINDOW) cache hits over real OS pipes (exercises credit ACKs + zlib)
+    total = V2_CREDIT_WINDOW + 12
+    hit_req = Request(
+        protocol=2,
+        kind="pdf",
+        digest="1" * 64,
+        pages=tuple(range(1, total + 1)),
+    )
+    _write_cached_pages(private, hit_req, hit_req.pages, pad=1024)
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+
+    def run_host_hit():
+        try:
+            asyncio.run(serve(c2h_r, h2c_w))
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(run_host_hit)
+        try:
+            exchange(hit_req, tmp_path / "unused.pdf", False, h2c_r, c2h_w)
+        finally:
+            c2h_w.close()
+            h2c_r.close()
+        fut.result(timeout=15)
+    out = capsysbinary.readouterr().out.decode("utf-8")
+    headers = [line for line in out.splitlines() if line.startswith("## Page ")]
+    assert headers == [f"## Page {p}" for p in range(1, total + 1)]
+
+    # 2. Cold 8-page PDF with out-of-order completion and concurrent Need pipelining
+    cfg_dir = private / "transcribe"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    cold_req = Request(
+        protocol=2,
+        kind="pdf",
+        digest="2" * 64,
+        pages=tuple(range(1, 9)),
+    )
+    monkeypatch.setattr(
+        media_mod,
+        "payload",
+        lambda _path, _req, page: f"cold-bytes-{page}".encode(),
+    )
+    submitted_pages: list[int] = []
+    peak_inflight = 0
+    inflight = 0
+
+    class ReorderingPeer:
+        def __init__(self) -> None:
+            self.calls: dict[str, bytes] = {}
+            self.four_submitted = asyncio.Event()
+
+        async def remaining(self) -> Decimal:
+            return Decimal(25)
+
+        async def submit(self, _req: Request, data: bytes) -> str:
+            nonlocal inflight, peak_inflight
+            page = int(data.decode().split("-")[-1])
+            submitted_pages.append(page)
+            cid = f"fc-{page}"
+            self.calls[cid] = data
+            inflight += 1
+            peak_inflight = max(peak_inflight, inflight)
+            if len(submitted_pages) >= 4:
+                self.four_submitted.set()
+            return cid
+
+        async def fetch(self, handle: str) -> dict[str, object]:
+            nonlocal inflight
+            data = self.calls[handle]
+            page = int(data.decode().split("-")[-1])
+            # Complete pages in reverse order within each 4-page window!
+            if page in (1, 2, 3, 4):
+                await asyncio.wait_for(self.four_submitted.wait(), timeout=10)
+            await asyncio.sleep((4 - ((page - 1) % 4)) * 0.015)
+            inflight -= 1
+            return {
+                "html": f"<p>cold-page-{page}</p>",
+                "width": 100,
+                "height": 120,
+                "warnings": [],
+                "provenance": {
+                    "app": APP,
+                    "settings": OCR_SETTINGS,
+                    "revision": OCR,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                },
+            }
+
+    peer = ReorderingPeer()
+
+    async def connect(_route: Workspace, _lifetime: AsyncExitStack):
+        return peer
+
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+
+    def run_host_cold():
+        try:
+            asyncio.run(serve(c2h_r, h2c_w, connect_factory=connect))
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(run_host_cold)
+        try:
+            exchange(cold_req, tmp_path / "unused.pdf", True, h2c_r, c2h_w)
+        finally:
+            c2h_w.close()
+            h2c_r.close()
+        fut.result(timeout=15)
+    assert peak_inflight == 4
+    records = [
+        json.loads(line)
+        for line in capsysbinary.readouterr().out.decode("utf-8").splitlines()
+    ]
+    assert [r["page"] for r in records] == list(range(1, 9))
+    assert [r["text"] for r in records] == [f"cold-page-{p}" for p in range(1, 9)]
+
+
+def test_v1_backward_compatibility_both_directions(
+    private, tmp_path, monkeypatch, capsysbinary
+):
+    # Direction A: v2 host (advertising protocol=2) with v1 client (Request(protocol=1))
+    cfg_dir = private / "transcribe"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    req_v1 = Request(protocol=1, kind="pdf", digest="3" * 64, pages=(1, 2, 3))
+    _write_cached_pages(private, req_v1, (1, 3), pad=600)
+    monkeypatch.setattr(
+        media_mod,
+        "payload",
+        lambda _path, _req, page: f"v1-cold-{page}".encode(),
+    )
+
+    class SinglePagePeer:
+        def __init__(self) -> None:
+            self.calls: dict[str, bytes] = {}
+
+        async def remaining(self) -> Decimal:
+            return Decimal(25)
+
+        async def submit(self, _req: Request, data: bytes) -> str:
+            self.calls["fc-2"] = data
+            return "fc-2"
+
+        async def fetch(self, handle: str) -> dict[str, object]:
+            data = self.calls[handle]
+            return {
+                "html": "<p>v1-cold-result-2</p>",
+                "width": 50,
+                "height": 60,
+                "warnings": [],
+                "provenance": {
+                    "app": APP,
+                    "settings": OCR_SETTINGS,
+                    "revision": OCR,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                },
+            }
+
+    peer = SinglePagePeer()
+
+    async def connect(_route: Workspace, _lifetime: AsyncExitStack):
+        return peer
+
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+
+    def run_host():
+        try:
+            asyncio.run(serve(c2h_r, h2c_w, connect_factory=connect))
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(run_host)
+        try:
+            exchange(req_v1, tmp_path / "unused.pdf", True, h2c_r, c2h_w)
+        finally:
+            c2h_w.close()
+            h2c_r.close()
+        fut.result(timeout=15)
+    recs = [
+        json.loads(line)
+        for line in capsysbinary.readouterr().out.decode("utf-8").splitlines()
+    ]
+    assert [r["page"] for r in recs] == [1, 2, 3]
+    assert recs[1]["text"] == "v1-cold-result-2"
+
+    # Direction B: v2 client (Request(protocol=2)) with strict v1 host (Hello(protocol=1))
+    req_v2 = Request(protocol=2, kind="image", digest="4" * 64, pages=(1,))
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+    observed: dict[str, object] = {}
+
+    def run_strict_v1_host():
+        try:
+            send_hello(
+                h2c_w,
+                Hello(protocol=1, version="0.1.4", cache_root="/c", config_path="/cfg"),
+            )
+            got_req = json.loads(receive(c2h_r))
+            observed["protocol"] = got_req["protocol"]
+            send(h2c_w, json.dumps({"kind": "need", "page": 1}).encode())
+            observed["media"] = receive(c2h_r)
+            send(
+                h2c_w,
+                json.dumps(
+                    {
+                        "page": 1,
+                        "result": {
+                            "html": "<p>from-v1-host</p>",
+                            "width": 16,
+                            "height": 16,
+                        },
+                    }
+                ).encode(),
+            )
+            observed["ack"] = receive(c2h_r, 0)
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    t = threading.Thread(target=run_strict_v1_host)
+    t.start()
+    try:
+        exchange(req_v2, tmp_path / "unused.png", False, h2c_r, c2h_w)
+    finally:
+        c2h_w.close()
+        h2c_r.close()
+        t.join(timeout=15)
+    assert observed == {"protocol": 1, "media": b"v1-cold-1", "ack": b""}
+    assert capsysbinary.readouterr().out == b"from-v1-host\n"
+
+
+def test_v2_backpressure_respects_window_and_releases_flocks_for_sibling(
+    private, tmp_path, monkeypatch
+):
+    cfg_dir = private / "transcribe"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    total = V2_CREDIT_WINDOW + 8
+    req = Request(
+        protocol=2,
+        kind="pdf",
+        digest="5" * 64,
+        pages=tuple(range(1, total + 1)),
+    )
+    # Pages 1..V2_CREDIT_WINDOW are cached; pages beyond the credit window are cold!
+    _write_cached_pages(private, req, tuple(range(1, V2_CREDIT_WINDOW + 1)), pad=600)
+    monkeypatch.setattr(
+        media_mod,
+        "payload",
+        lambda _path, _req, page: f"bp-page-{page}".encode(),
+    )
+
+    submitted_a: list[int] = []
+    four_cold_done = threading.Event()
+    completed_cold: set[int] = set()
+
+    class TrackedPeer:
+        def __init__(self, log: list[int], track_first_window: bool = False) -> None:
+            self.calls: dict[str, bytes] = {}
+            self.log = log
+            self.track_first_window = track_first_window
+
+        async def remaining(self) -> Decimal:
+            return Decimal(25)
+
+        async def submit(self, request: Request, data: bytes) -> str:
+            _ = request
+            page = int(data.decode().split("-")[-1])
+            self.log.append(page)
+            cid = f"fc-{len(self.log)}-{page}"
+            self.calls[cid] = data
+            return cid
+
+        async def fetch(self, call_id: str) -> dict[str, object]:
+            data = self.calls[call_id]
+            page = int(data.decode().split("-")[-1])
+            res = {
+                "html": f"<p>bp-done-{page}</p>",
+                "width": 50,
+                "height": 60,
+                "warnings": [],
+                "provenance": {
+                    "app": APP,
+                    "settings": OCR_SETTINGS,
+                    "revision": OCR,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                },
+            }
+            if self.track_first_window:
+                completed_cold.add(page)
+                if len(completed_cold) == 4:
+                    four_cold_done.set()
+            return res
+
+    peer_a = TrackedPeer(submitted_a, track_first_window=True)
+
+    async def connect_a(_route: Workspace, _lifetime: AsyncExitStack):
+        return peer_a
+
+    # Gate Client A's stdout on the very first write so no credits return to Host
+    first_write = threading.Event()
+    release_stdout = threading.Event()
+    captured_a = bytearray()
+
+    class GatedStdout:
+        def __init__(self) -> None:
+            self.buffer = self
+
+        def write(self, data: bytes) -> int:
+            if not first_write.is_set():
+                first_write.set()
+                release_stdout.wait(timeout=15)
+            captured_a.extend(data)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+
+    def run_host():
+        try:
+            asyncio.run(serve(c2h_r, h2c_w, connect_factory=connect_a))
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    def run_client():
+        try:
+            exchange(req, tmp_path / "unused.pdf", False, h2c_r, c2h_w)
+        finally:
+            c2h_w.close()
+            h2c_r.close()
+
+    monkeypatch.setattr(sys, "stdout", GatedStdout())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        hf = pool.submit(run_host)
+        cf = pool.submit(run_client)
+        try:
+            assert first_write.wait(timeout=10), (
+                "client never reached first stdout write"
+            )
+            # Even while Client A's stdout is completely stalled on page 1:
+            # - Client A's reader loop still answers Need for the 4 in-flight cold pages (33..36)
+            # - Host completes 33..36, releases their flocks, and stops before starting 37..40!
+            assert four_cold_done.wait(timeout=10), (
+                f"in-flight cold pages stuck while stdout stalled: {completed_cold}"
+            )
+            time.sleep(0.05)
+            assert sorted(submitted_a) == list(
+                range(V2_CREDIT_WINDOW + 1, V2_CREDIT_WINDOW + 5)
+            )
+
+            # Sibling Caller B requesting pages 33..38 must NOT be blocked by any flock!
+            submitted_b: list[int] = []
+            peer_b = TrackedPeer(submitted_b)
+            ws = Workspace(
+                profile="primary",
+                name="owner",
+                verified_on=datetime.now(UTC).date(),
+                grant=30,
+                spend_limit=0,
+            )
+
+            async def sibling_call():
+                cache_b = Cache(
+                    private / "transcribe",
+                    Router([ws], lambda _w: asyncio.sleep(0, peer_b)),
+                )
+
+                async def media_b(p: int) -> bytes:
+                    return f"bp-page-{p}".encode()
+
+                out = []
+                for p in range(V2_CREDIT_WINDOW + 1, V2_CREDIT_WINDOW + 7):
+                    out.append(await cache_b.recognize(req, p, media_b))
+                return out
+
+            sibling_results = asyncio.run(asyncio.wait_for(sibling_call(), timeout=10))
+            assert len(sibling_results) == 6
+            # Pages 33..36 were already published by A (0 duplicate submits!), 37..38 submitted by B
+            assert sorted(submitted_b) == [V2_CREDIT_WINDOW + 5, V2_CREDIT_WINDOW + 6]
+        finally:
+            release_stdout.set()
+        cf.result(timeout=15)
+        hf.result(timeout=15)
+    text = captured_a.decode("utf-8")
+    headers = [line for line in text.splitlines() if line.startswith("## Page ")]
+    assert headers == [f"## Page {p}" for p in range(1, total + 1)]
+
+
+def test_v2_dropped_connection_mid_pipeline_exits_cleanly(
+    private, tmp_path, capsysbinary
+):
+    # 1. Host drops connection after page 1 -> client raises Failure(..., 75) and flushes page 1
+    req = Request(protocol=2, kind="pdf", digest="6" * 64, pages=(1, 2, 3))
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+
+    def dropping_host():
+        try:
+            send_hello(
+                h2c_w,
+                Hello(protocol=2, version="0.1.4", cache_root="/c", config_path="/cfg"),
+            )
+            receive(c2h_r)
+            send(
+                h2c_w,
+                json.dumps(
+                    {
+                        "page": 1,
+                        "result": {
+                            "html": "<p>prefix-1</p>",
+                            "width": 10,
+                            "height": 10,
+                        },
+                    }
+                ).encode(),
+            )
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    t = threading.Thread(target=dropping_host)
+    t.start()
+    try:
+        with pytest.raises(Failure) as err:
+            exchange(req, tmp_path / "unused.pdf", False, h2c_r, c2h_w)
+        assert err.value.code == 75
+    finally:
+        c2h_w.close()
+        h2c_r.close()
+        t.join(timeout=10)
+    assert b"## Page 1\n\nprefix-1\n" == capsysbinary.readouterr().out
+
+    # 2. Client drops abruptly after page 1 of a 200-page cached v2 stream -> host exits promptly
+    big_req = Request(
+        protocol=2,
+        kind="pdf",
+        digest="7" * 64,
+        pages=tuple(range(1, 201)),
+    )
+    _write_cached_pages(private, big_req, big_req.pages, pad=1024)
+    env = dict(
+        os.environ,
+        XDG_CONFIG_HOME=str(private),
+        XDG_CACHE_HOME=str(private),
+        HOME=str(private),
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-m", "transcribe.host"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin and proc.stdout and proc.stderr
+    try:
+        hello = receive_hello(proc.stdout)
+        assert hello.protocol == 2
+        send(proc.stdin, big_req.model_dump_json().encode())
+        _first = receive(proc.stdout)
+        t0 = time.monotonic()
+        proc.stdout.close()
+        proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        elapsed = time.monotonic() - t0
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert elapsed < 5.0
+    assert rc in (0, 1)
+    assert "BrokenPipeError" not in stderr_text and "Traceback" not in stderr_text
+
+
+@pytest.mark.parametrize("protocol", [1, 2])
+def test_host_event_loop_stays_unblocked_during_slow_pipe_write(private, protocol):
+    req = Request(
+        protocol=protocol, kind="image", digest=f"{protocol}" * 64, pages=(1,)
+    )
+    key = req.key(1)
+    folder = private / "transcribe" / key[:2]
+    folder.mkdir(parents=True, exist_ok=True)
+    # Incompressible hex payload (~384 KiB) exceeds the 64 KiB OS pipe buffer even with zlib
+    chunks = [hashlib.sha512(f"blk-{i}".encode()).hexdigest() for i in range(3072)]
+    big_html = "<p>" + "".join(chunks) + "</p>"
+    (folder / f"{key}.json").write_text(
+        json.dumps(
+            {
+                "key": key,
+                "result": {"html": big_html, "width": 100, "height": 100},
+            }
+        )
+    )
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+    # Read at ~1 MiB/s (~0.38s total) so host.writer blocks across multiple pipe fills
+    bps = 1024 * 1024
+
+    def slow_reader():
+        try:
+            receive_hello(h2c_r)
+            send(c2h_w, req.model_dump_json().encode())
+            hdr = b""
+            while len(hdr) < 4:
+                chunk = h2c_r.read(4 - len(hdr))
+                if not chunk:
+                    return
+                hdr += chunk
+            rem = struct.unpack(">I", hdr)[0]
+            start = time.monotonic()
+            got = 0
+            while rem > 0:
+                chunk = h2c_r.read(min(8192, rem))
+                if not chunk:
+                    return
+                rem -= len(chunk)
+                got += len(chunk)
+                wait = (start + got / bps) - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+            if protocol == 1:
+                send(c2h_w, b"")
+        finally:
+            c2h_w.close()
+            h2c_r.close()
+
+    async def run_measured() -> tuple[int, float]:
+        stop = asyncio.Event()
+        ticks = 0
+        max_lag_ms = 0.0
+
+        async def heartbeat():
+            nonlocal ticks, max_lag_ms
+            while not stop.is_set():
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.01)
+                lag = max(0.0, (time.perf_counter() - t0) - 0.01) * 1000.0
+                ticks += 1
+                max_lag_ms = max(max_lag_ms, lag)
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            await serve(c2h_r, h2c_w)
+        finally:
+            stop.set()
+            await hb
+            c2h_r.close()
+            h2c_w.close()
+        return ticks, max_lag_ms
+
+    rt = threading.Thread(target=slow_reader)
+    rt.start()
+    try:
+        ticks, max_lag_ms = asyncio.run(run_measured())
+    finally:
+        rt.join(timeout=15)
+    assert ticks >= 15, f"event loop froze during slow write (ticks={ticks})"
+    assert max_lag_ms < 200.0, f"event loop stalled {max_lag_ms:.1f}ms during write"
+
+
+def test_v2_channel_rejects_malformed_client_frames_and_empty_media(private):
+    folder = private / "transcribe"
+    folder.mkdir()
+    (folder / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    req = Request(protocol=2, kind="image", digest="8" * 64, pages=(1,))
+
+    class Peer:
+        async def remaining(self):
+            return Decimal(10)
+
+        async def submit(self, _req, _data):
+            return "fc-1"
+
+        async def fetch(self, _handle):
+            return {}
+
+    async def connect(_route, _lifetime):
+        return Peer()
+
+    # 1. Empty v2 media frame -> code 2
+    frames = io.BytesIO()
+    send(frames, req.model_dump_json().encode())
+    frames.write(struct.pack(">IBI", 5, ord("M"), 1))
+    frames.seek(0)
+    out = io.BytesIO()
+    asyncio.run(serve(frames, out, connect_factory=connect))
+    out.seek(0)
+    receive_hello(out)
+    assert json.loads(receive(out)) == {"kind": "need", "page": 1}
+    assert json.loads(receive(out))["code"] == 2
+
+    # 2. Unsolicited media page -> code 1
+    frames2 = io.BytesIO()
+    send(frames2, req.model_dump_json().encode())
+    send_v2_media(frames2, 99, b"wrong-page")
+    frames2.seek(0)
+    out2 = io.BytesIO()
+    asyncio.run(serve(frames2, out2, connect_factory=connect))
+    out2.seek(0)
+    receive_hello(out2)
+    assert json.loads(receive(out2)) == {"kind": "need", "page": 1}
+    assert json.loads(receive(out2))["code"] == 1
+
+    # 3. Invalid ACK count (> V2_CREDIT_WINDOW) on cached multi-page v2 request -> code 1
+    big_req = Request(
+        protocol=2,
+        kind="pdf",
+        digest="9" * 64,
+        pages=tuple(range(1, V2_CREDIT_WINDOW + 3)),
+    )
+    _write_cached_pages(private, big_req, big_req.pages, pad=64)
+    frames3 = io.BytesIO()
+    send(frames3, big_req.model_dump_json().encode())
+    frames3.write(struct.pack(">IBI", 5, ord("A"), V2_CREDIT_WINDOW + 1))
+    frames3.seek(0)
+    out3 = io.BytesIO()
+    asyncio.run(serve(frames3, out3))
+    out3.seek(0)
+    receive_hello(out3)
+    saw_error = False
+    while out3.tell() < len(out3.getvalue()):
+        msg = cli_mod.decode_message(receive(out3), protocol=2)
+        if getattr(msg, "code", None) == 1:
+            saw_error = True
+            break
+    assert saw_error
+
+    # 4. Excessive ACK credits (> total_pages) while waiting for media -> code 1
+    frames4 = io.BytesIO()
+    send(frames4, req.model_dump_json().encode())
+    send_v2_ack(frames4, 2)
+    frames4.seek(0)
+    out4 = io.BytesIO()
+    asyncio.run(serve(frames4, out4, connect_factory=connect))
+    out4.seek(0)
+    receive_hello(out4)
+    assert json.loads(receive(out4)) == {"kind": "need", "page": 1}
+    assert json.loads(receive(out4))["code"] == 1

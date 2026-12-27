@@ -1,22 +1,34 @@
 import hashlib
 import io
 import json
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
 from PIL import Image
+from pydantic import ValidationError
 
 from transcribe.cli import exchange, helper_command, main, send_to_host, snapshot
 from transcribe.config import Settings
 from transcribe.model import Failure, Request
 from transcribe.wire import (
     MAGIC,
+    MAX_MEDIA,
+    V2_CREDIT_WINDOW,
+    ClientAck,
+    ClientMedia,
     Hello,
+    decode_message,
+    encode_v2_json,
     receive,
     receive_hello,
+    receive_v2_client_frame,
     send,
     send_hello,
+    send_v2_ack,
+    send_v2_media,
 )
 
 
@@ -231,3 +243,122 @@ def test_cli_flags_version_and_mutual_exclusion(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exited:
         main()
     assert exited.value.code == 2
+
+
+def test_v2_compression_and_bounded_decompression():
+    big_done = json.dumps(
+        {
+            "page": 1,
+            "result": {
+                "html": "<p>" + ("hello world " * 200) + "</p>",
+                "width": 10,
+                "height": 10,
+            },
+        }
+    ).encode()
+    encoded = encode_v2_json(big_done)
+    assert encoded.startswith(b"Z") and len(encoded) < len(big_done)
+    decoded = decode_message(encoded, protocol=2)
+    assert getattr(decoded, "page", None) == 1
+
+    # Small / incompressible JSON stays uncompressed
+    small = b'{"kind":"need","page":1}'
+    assert encode_v2_json(small) == small
+
+    # Protocol v1 must reject compressed frames
+    with pytest.raises(ValidationError):
+        decode_message(encoded, protocol=1)
+
+    # Decompression bomb exceeding limit is rejected without full expansion
+    bomb = b"Z" + zlib.compress(b"A" * 200_000, level=9)
+    with pytest.raises(Failure, match="exceeds size limit"):
+        decode_message(bomb, protocol=2, limit=4096)
+
+    # Corrupt, truncated, and trailing-garbage zlib streams fail with exit 75
+    valid_z = zlib.compress(big_done, level=1)
+    for bad in (b"Znot-zlib", b"Z" + valid_z[:-4], b"Z" + valid_z + b"junk"):
+        with pytest.raises(Failure, match="corrupt compressed frame") as err:
+            decode_message(bad, protocol=2)
+        assert err.value.code == 75
+
+
+def test_v2_client_frame_roundtrip_and_rejections():
+    buf = io.BytesIO()
+    send_v2_ack(buf, 4)
+    send_v2_media(buf, 7, b"png-bytes")
+    large = b"x" * 70_000
+    send_v2_media(buf, 9, large)
+    buf.seek(0)
+    assert receive_v2_client_frame(buf) == ClientAck(4)
+    assert receive_v2_client_frame(buf) == ClientMedia(7, b"png-bytes")
+    assert receive_v2_client_frame(buf) == ClientMedia(9, large)
+
+    with pytest.raises(Failure, match="acknowledgement"):
+        send_v2_ack(io.BytesIO(), 0)
+    with pytest.raises(Failure, match="acknowledgement"):
+        send_v2_ack(io.BytesIO(), V2_CREDIT_WINDOW + 1)
+    with pytest.raises(Failure, match="invalid media page"):
+        send_v2_media(io.BytesIO(), 0, b"x")
+    with pytest.raises(Failure, match="empty"):
+        send_v2_media(io.BytesIO(), 1, b"")
+
+    for bad_raw, pattern in (
+        (struct.pack(">I", 0), "invalid client frame"),
+        (struct.pack(">I", MAX_MEDIA + 6), "exceeds size limit"),
+        (struct.pack(">IBI", 5, ord("X"), 1), "invalid client frame"),
+        (struct.pack(">IBI", 5, ord("A"), 0), "invalid acknowledgement"),
+        (
+            struct.pack(">IBI", 5, ord("A"), V2_CREDIT_WINDOW + 1),
+            "invalid acknowledgement",
+        ),
+        (struct.pack(">IBI", 6, ord("A"), 1) + b"!", "invalid acknowledgement"),
+        (struct.pack(">IBI", 5, ord("M"), 0), "invalid media page"),
+    ):
+        with pytest.raises(Failure, match=pattern):
+            receive_v2_client_frame(io.BytesIO(bad_raw))
+
+
+def test_v2_client_detects_rogue_host_exceeding_credit_window(tmp_path, monkeypatch):
+    pages = tuple(range(1, V2_CREDIT_WINDOW + 5))
+    req = Request(protocol=2, digest="4" * 64, kind="pdf", pages=pages)
+    incoming = io.BytesIO()
+    send_hello(
+        incoming,
+        Hello(protocol=2, version="0.1.4", cache_root="/c", config_path="/cfg"),
+    )
+    for page in pages:
+        send(
+            incoming,
+            json.dumps(
+                {
+                    "page": page,
+                    "result": {"html": f"<p>{page}</p>", "width": 8, "height": 8},
+                }
+            ).encode(),
+        )
+    incoming.seek(0)
+
+    # Block stdout so the writer thread never drains the queue
+    import threading
+
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class StalledStdout:
+        def __init__(self) -> None:
+            self.buffer = self
+
+        def write(self, data: bytes) -> int:
+            entered.set()
+            gate.wait(timeout=5)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", StalledStdout())
+    try:
+        with pytest.raises(Failure, match="exceeded credit window"):
+            exchange(req, tmp_path / "absent", False, incoming, io.BytesIO())
+    finally:
+        gate.set()

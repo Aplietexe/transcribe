@@ -81,7 +81,9 @@ def test_cache_key_sensitivity_and_invariance(monkeypatch):
     [
         {"protocol": True, "digest": "a" * 64, "kind": "image", "pages": [1]},
         {"protocol": 1.0, "digest": "a" * 64, "kind": "image", "pages": [1]},
-        {"protocol": 2, "digest": "a" * 64, "kind": "image", "pages": [1]},
+        {"protocol": 2.0, "digest": "a" * 64, "kind": "image", "pages": [1]},
+        {"protocol": 0, "digest": "a" * 64, "kind": "image", "pages": [1]},
+        {"protocol": 3, "digest": "a" * 64, "kind": "image", "pages": [1]},
         {"protocol": 1, "digest": "short", "kind": "image", "pages": [1]},
         {"protocol": 1, "digest": "a" * 64, "kind": "pdf", "pages": []},
         {"protocol": 1, "digest": "a" * 64, "kind": "pdf", "pages": [2, 1]},

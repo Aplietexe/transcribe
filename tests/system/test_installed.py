@@ -258,7 +258,7 @@ def test_version_flag_and_host_entry_point_direct(installed_envs, tmp_path):
     )
     assert proc.stdin and proc.stdout
     hello = receive_hello(proc.stdout)
-    assert hello.protocol == 1
+    assert hello.protocol == 2
     assert hello.cache_root == str(tmp_path / ".cache/transcribe")
     req = Request(protocol=1, digest="a" * 64, kind="image", pages=(1,))
     key = req.key(1)

@@ -9,7 +9,7 @@ import pypdfium2 as pdfium
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
-from transcribe.model import Failure, Language, Request
+from transcribe.model import WIRE_PROTOCOL, Failure, Language, Request
 
 DPI = 300
 PIXELS = 2**25
@@ -69,7 +69,13 @@ def prepare(
             raise Failure(PAGES_ONLY, 2)
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
-        return Request(protocol=1, digest=digest, kind="image", pages=(1,), scope=scope)
+        return Request(
+            protocol=WIRE_PROTOCOL,
+            digest=digest,
+            kind="image",
+            pages=(1,),
+            scope=scope,
+        )
     with path.open("rb") as source:
         head = source.read(1024)
     if b"%PDF-" in head:
@@ -78,7 +84,7 @@ def prepare(
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
         return Request(
-            protocol=1,
+            protocol=WIRE_PROTOCOL,
             digest=digest,
             kind="pdf",
             pages=select(pages, count),
@@ -88,7 +94,7 @@ def prepare(
     if pages is not None:
         raise Failure(PAGES_ONLY, 2)
     return Request(
-        protocol=1,
+        protocol=WIRE_PROTOCOL,
         digest=digest,
         kind="speech",
         pages=(1,),

@@ -25,6 +25,8 @@ def exact_int(value: object) -> object:
 
 
 ExactProtocol = Annotated[Literal[1], BeforeValidator(exact_int)]
+WireProtocol = Annotated[Literal[1, 2], BeforeValidator(exact_int)]
+WIRE_PROTOCOL: Literal[2] = 2
 ExitCode = Annotated[Literal[1, 2, 75, 77], BeforeValidator(exact_int)]
 
 
@@ -45,7 +47,7 @@ class Record(BaseModel):
 
 
 class Request(Record):
-    protocol: ExactProtocol
+    protocol: WireProtocol
     digest: Digest
     kind: Kind
     pages: tuple[Annotated[int, Field(gt=0)], ...] = Field(

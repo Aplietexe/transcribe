@@ -1,21 +1,36 @@
 import argparse
 import hashlib
+import io
 import os
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import suppress
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import IO
+from typing import IO, NoReturn
 
 from pydantic import ValidationError
 
 from . import media, render
 from .config import Settings, settings
 from .model import Failure, Request, Speech, validate_result
-from .wire import MAX_MEDIA, Error, Need, message, receive, receive_hello, send
+from .wire import (
+    MAX_MEDIA,
+    V2_ACK_BATCH,
+    V2_CREDIT_WINDOW,
+    Error,
+    Need,
+    decode_message,
+    receive,
+    receive_hello,
+    send,
+    send_v2_ack,
+    send_v2_media,
+)
 
 WAIT_EXIT_SECONDS = 20.0
 WAIT_CLOSE_SECONDS = 5.0
@@ -67,30 +82,146 @@ def snapshot(source: IO[bytes], path: Path) -> str:
     return digest.hexdigest()
 
 
+def _raise_host_write_error(
+    exc: OSError, reader: IO[bytes] | None, protocol: int
+) -> NoReturn:
+    if reader is not None:
+        pending = None
+        with suppress(Failure, ValidationError, OSError):
+            pending = decode_message(receive(reader), protocol=protocol)
+        if isinstance(pending, Error):
+            raise Failure(pending.message, pending.code) from exc
+    raise Failure("helper closed its input", 75) from exc
+
+
 def send_to_host(
-    writer: IO[bytes], data: bytes, reader: IO[bytes] | None = None
+    writer: IO[bytes],
+    data: bytes,
+    reader: IO[bytes] | None = None,
+    *,
+    protocol: int = 1,
 ) -> None:
     try:
         send(writer, data)
     except (BrokenPipeError, OSError) as exc:
-        if reader is not None:
-            pending = None
-            with suppress(Failure, ValidationError, OSError):
-                pending = message.validate_json(receive(reader))
-            if isinstance(pending, Error):
-                raise Failure(pending.message, pending.code) from exc
-        raise Failure("helper closed its input", 75) from exc
+        _raise_host_write_error(exc, reader, protocol)
 
 
-def exchange(
-    request: Request, path: Path, jsonl: bool, reader: IO[bytes], writer: IO[bytes]
+class _V2OutputWriter:
+    def __init__(
+        self,
+        writer: IO[bytes],
+        write_lock: threading.Lock,
+        credits_needed: int,
+    ) -> None:
+        self._writer = writer
+        self._write_lock = write_lock
+        self._credits_needed = credits_needed
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=V2_CREDIT_WINDOW)
+        self._error: BaseException | None = None
+        self._overflow = False
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name="transcribe-stdout-writer", daemon=True
+        )
+        self._thread.start()
+
+    def _send_credits(self, count: int) -> None:
+        with self._write_lock, suppress(BrokenPipeError, OSError):
+            send_v2_ack(self._writer, count)
+
+    def _run(self) -> None:
+        credits_sent = 0
+        unacked = 0
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    return
+                if item:
+                    sys.stdout.buffer.write(item)
+                    sys.stdout.buffer.flush()
+                if credits_sent < self._credits_needed:
+                    unacked += 1
+                    remaining = self._credits_needed - credits_sent
+                    if (
+                        unacked >= V2_ACK_BATCH
+                        or unacked >= remaining
+                        or self._queue.empty()
+                    ):
+                        batch = min(unacked, remaining)
+                        self._send_credits(batch)
+                        credits_sent += batch
+                        unacked -= batch
+        except (OSError, Failure, ValueError) as exc:
+            self._error = exc
+            with (
+                self._write_lock,
+                suppress(OSError, io.UnsupportedOperation, AttributeError),
+            ):
+                self._writer.fileno()
+                self._writer.close()
+
+    def check_error(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+    def submit(self, output: bytes) -> None:
+        self.check_error()
+        try:
+            self._queue.put_nowait(output)
+        except queue.Full as exc:
+            self._overflow = True
+            raise Failure("helper exceeded credit window") from exc
+
+    def _drain_pending(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def close(self, *, drain: bool) -> None:
+        effective_drain = drain and not self._overflow and self._error is None
+        if not self._closed:
+            self._closed = True
+            if not effective_drain:
+                self._drain_pending()
+            while self._thread.is_alive():
+                try:
+                    self._queue.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    if not effective_drain:
+                        self._drain_pending()
+        if effective_drain:
+            self._thread.join()
+        else:
+            self._thread.join(timeout=0.05)
+
+
+def _run_exchange(
+    request: Request,
+    path: Path,
+    jsonl: bool,
+    reader: IO[bytes],
+    writer: IO[bytes],
+    protocol: int,
+    write_lock: threading.Lock,
+    out_writer: _V2OutputWriter | None,
 ) -> None:
-    receive_hello(reader)
-    send_to_host(writer, request.model_dump_json().encode(), reader)
     pages = set(request.pages)
     for page in request.pages:
         while True:
-            event = message.validate_json(receive(reader))
+            if out_writer is not None:
+                out_writer.check_error()
+            try:
+                raw = receive(reader)
+            except Failure:
+                if out_writer is not None:
+                    out_writer.check_error()
+                raise
+            event = decode_message(raw, protocol=protocol)
             if isinstance(event, Error):
                 raise Failure(event.message, event.code)
             if isinstance(event, Need):
@@ -106,7 +237,18 @@ def exchange(
                 data = media.payload(path, request, event.page)
                 if not 0 < len(data) <= MAX_MEDIA:
                     raise Failure("media payload is empty or exceeds 1 GiB", 2)
-                send_to_host(writer, data, reader)
+                if protocol == 2:
+                    if out_writer is not None:
+                        out_writer.check_error()
+                    try:
+                        with write_lock:
+                            send_v2_media(writer, event.page, data)
+                    except (BrokenPipeError, OSError) as exc:
+                        if out_writer is not None:
+                            out_writer.check_error()
+                        _raise_host_write_error(exc, reader, protocol)
+                else:
+                    send_to_host(writer, data, reader)
                 del data
                 continue
             if event.page != page:
@@ -122,10 +264,51 @@ def exchange(
                 jsonl,
                 is_white=partial(media.is_white, path, request, page),
             ).encode("utf-8")
-            sys.stdout.buffer.write(output)
-            sys.stdout.buffer.flush()
-            send_to_host(writer, b"", reader)
+            if out_writer is not None:
+                out_writer.submit(output)
+            else:
+                sys.stdout.buffer.write(output)
+                sys.stdout.buffer.flush()
+                send_to_host(writer, b"", reader)
             break
+
+
+def exchange(
+    request: Request, path: Path, jsonl: bool, reader: IO[bytes], writer: IO[bytes]
+) -> None:
+    hello = receive_hello(reader)
+    protocol = min(request.protocol, hello.protocol)
+    wire_request = (
+        request
+        if request.protocol == protocol
+        else request.model_copy(update={"protocol": protocol})
+    )
+    send_to_host(
+        writer, wire_request.model_dump_json().encode(), reader, protocol=protocol
+    )
+    write_lock = threading.Lock()
+    out_writer = (
+        _V2OutputWriter(
+            writer,
+            write_lock,
+            max(0, len(request.pages) - V2_CREDIT_WINDOW),
+        )
+        if protocol == 2
+        else None
+    )
+    drain = True
+    try:
+        _run_exchange(
+            request, path, jsonl, reader, writer, protocol, write_lock, out_writer
+        )
+    except KeyboardInterrupt:
+        drain = False
+        raise
+    finally:
+        if out_writer is not None:
+            out_writer.close(drain=drain)
+    if out_writer is not None:
+        out_writer.check_error()
 
 
 def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) -> None:
