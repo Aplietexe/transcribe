@@ -7,7 +7,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from transcribe.model import ASR, OCR, Layout, Request, Segment, Speech, Word
-from transcribe.render import markdown, render
+from transcribe.render import _protect_math, markdown, render
 
 DIGEST = "d" * 64
 BOOK = Request(protocol=1, digest=DIGEST, kind="pdf", pages=(1, 2, 3))
@@ -309,3 +309,155 @@ def test_silent_auto_recording_has_no_invented_language_or_segment():
     silence = Speech(language=None, segments=[], warnings=["no speech detected"])
     for structured in (True, False):
         assert render(LECTURE, 1, silence, structured) == ""
+
+
+def test_unclosed_math_and_deep_nesting_stay_linear_without_recursion_error():
+    unclosed_lt = "<p>" + "<math>x<y " * 2000 + "</p>"
+    assert _protect_math(unclosed_lt) == unclosed_lt
+    assert markdown(unclosed_lt) == "x" * 2000
+
+    no_gt = "<math " * 2000
+    assert _protect_math(no_gt) == no_gt
+    assert markdown(no_gt) == ""
+    assert _protect_math("</math>" + no_gt) == "</math>" + no_gt
+
+    # Closed math followed by unclosed math protects only the closed pair.
+    mixed = "<math>a<b</math>" + "<math>x<y " * 1000
+    assert _protect_math(mixed) == "<math>a&lt;b</math>" + "<math>x<y " * 1000
+
+    # Length-changing Unicode casefold (Turkish İ) must not shift math indices.
+    turkish = "<div><p>\u0130stanbul <Math>a < b</MATH> \u0130</p></div>"
+    assert _protect_math(turkish) == (
+        "<div><p>\u0130stanbul <Math>a &lt; b</MATH> \u0130</p></div>"
+    )
+    assert markdown(turkish) == "\u0130stanbul a < b \u0130"
+
+    # Unclosed sibling <math> and deeply nested malformed HTML never hit RecursionError.
+    assert markdown("<p>" + "<math>x " * 1500 + "</p>") == "x" * 1500
+    nested_div = markdown("<div>a " * 1500 + "leaf")
+    assert nested_div.startswith("a\n\na\n\n") and nested_div.endswith("\n\na leaf")
+    nested_inline = markdown("<p>" + "<b><i>" * 800 + "x")
+    assert "x" in nested_inline and nested_inline.startswith("***")
+
+
+def test_large_links_and_images_unwrap_and_decompose_cleanly():
+    n = 1500
+    links = "".join(f'<a href="https://example.com/{i}">w{i}</a> ' for i in range(n))
+    imgs = "".join(f'<img alt="pic {i}" src="{i}.png"/>' for i in range(300))
+    out = markdown(f'<div data-label="Text"><p>{links}{imgs}</p></div>')
+    assert out == " ".join(f"w{i}" for i in range(n))
+
+    fig = (
+        '<div data-label="Figure">'
+        '<img alt="Outer  alt"/>'
+        '<table><tr><td><img alt="Inner alt"/>Cell</td></tr></table>'
+        "</div>"
+    )
+    assert markdown(fig) == (
+        "> [Picture: Outer alt; Inner alt]\n>\n> <table><tr><td>Cell</td></tr></table>"
+    )
+
+
+def test_complex_tables_preserve_spans_math_entities_and_strip_other_attrs():
+    raw = (
+        '<div data-label="Table">\n'
+        '  <table border="1" class="grid">\n'
+        "    <thead>\n"
+        "      <tr>\n"
+        '        <th rowspan="2" colspan="3" style="x">Hdr</th>\n'
+        '        <th colspan="" rowspan>Empty</th>\n'
+        "      </tr>\n"
+        "    </thead>\n"
+        "    <tbody>\n"
+        "      <tr>\n"
+        '        <td colspan=\'a"b&c<d>e\'><a href="u">hi</a><br/>x<img alt="y"/></td>\n'
+        '        <td><math>x \\leq 5</math> <math display="block">\\alpha < \\beta</math></td>\n'
+        '        <td><input checked/><!-- note --><table><tr><td colspan="2">in</td></tr></table></td>\n'
+        "      </tr>\n"
+        "    </tbody>\n"
+        "  </table>\n"
+        "</div>"
+    )
+    assert markdown(raw) == (
+        "<table>\n"
+        "<thead>\n"
+        "<tr>\n"
+        '<th colspan="3" rowspan="2">Hdr</th>\n'
+        '<th colspan="" rowspan="">Empty</th>\n'
+        "</tr>\n"
+        "</thead>\n"
+        "<tbody>\n"
+        "<tr>\n"
+        "<td colspan='a\"b&amp;c&lt;d&gt;e'>hi<br/>x</td>\n"
+        "<td>x ≤ 5 $$\\alpha &lt; \\beta$$</td>\n"
+        '<td><input/><!-- note --><table><tr><td colspan="2">in</td></tr></table></td>\n'
+        "</tr>\n"
+        "</tbody>\n"
+        "</table>"
+    )
+
+    # Unclosed table inside div still closes cleanly when div closes.
+    assert markdown("<div><table><tr><td>unclosed</div><div><p>after</p></div>") == (
+        "<table><tr><td>unclosed</td></tr></table>\n\nafter"
+    )
+
+
+def test_html_to_markdown_formatting_and_edge_cases():
+    # Headings, lists (ul + ol with start + nested + bare text after), blockquote, pre/code, dl
+    rich = (
+        "<!DOCTYPE html>"
+        "<div><h1>Title\n  One</h1><h7>Clamped</h7>"
+        "<ul><li><p>First</p><p>Second</p></li>"
+        '<li>Two<ol start="3"><li>Three</li><li>Four</li></ol></li></ul>'
+        "After list"
+        "<blockquote><p>Q1</p><p>Q2</p></blockquote>"
+        "<pre><code>  def f(x):\n    return x &lt; 1\n</code></pre>"
+        "<pre><b>raw</b> <i>text</i></pre>"
+        "<p>a<b> bold </b>b<i> it </i>c<del>del</del>dH<sub>2</sub>O x<sup>2</sup> "
+        "<q>q</q> <code>a ` b</code></p>"
+        "<hr/><p>l1<br>l2<br/>l3</p>"
+        "<dl><dt>Term\n A</dt><dd><p>D1</p><p>D2</p></dd></dl>"
+        "<figure><figcaption>Cap</figcaption></figure>"
+        "<script>ignored()</script><style>body{}</style>"
+        '<video src="v.mp4" poster="p.png">Watch</video>'
+        "</div>"
+    )
+    assert markdown(rich) == (
+        "# Title One\n\n"
+        "###### Clamped\n\n"
+        "- First\n\n"
+        "  Second\n"
+        "- Two\n"
+        "  3. Three\n"
+        "  4. Four\n\n"
+        "After list\n"
+        "> Q1\n>\n> Q2\n\n"
+        "```\n  def f(x):\n    return x < 1\n```\n\n"
+        "```\nraw text\n```\n\n"
+        'a **bold** b *it* c~~del~~dH<sub>2</sub>O x<sup>2</sup> "q" `` a ` b ``\n\n'
+        "---\n\n"
+        "l1\nl2\nl3\n\n"
+        "Term A\n"
+        ":   D1\n\n"
+        "    D2\n\n"
+        "Cap\n\n"
+        "[![Watch](p.png)](v.mp4)"
+    )
+
+    # Blank-Page with unclosed inner tag still terminates at </div>; nested Blank-Page is kept.
+    assert (
+        markdown(
+            '<div data-label="Blank-Page"><p>ignored</div>'
+            '<div data-label="Text"><div data-label="Blank-Page"><p>kept</p></div></div>'
+        )
+        == "kept"
+    )
+
+    # Top-level <img> and LaTeX word-boundary commands
+    assert markdown('<img alt="pic" src="a.png"/>') == "![pic](a.png)"
+    assert (
+        markdown(
+            "<p><math>\\leadsto</math> <math>\\geodesic</math> <math>\\le 5</math></p>"
+        )
+        == "$\\leadsto$ $\\geodesic$ ≤ 5"
+    )
