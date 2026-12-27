@@ -31,7 +31,7 @@ from transcribe.model import (
 from workers import app as workers
 
 APP_FILE = workers.__file__
-GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "chandra", "transformers"}
+GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "nltk", "chandra", "transformers"}
 
 
 class Scalar(float):
@@ -347,30 +347,50 @@ def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatc
         assert windows == [60]
 
 
-def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language():
+def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language(
+    monkeypatch,
+):
     asr = Mock()
     whisperx = Mock()
     whisperx.load_align_model.side_effect = lambda lang, device, **kw: (
-        lang,
         kw["model_name"],
+        {"language": lang, "dictionary": {"h": 1}},
     )
-    whisperx.align.side_effect = lambda segments, model, meta, *args, **kw: {
-        "segments": [{"language": model, "bundle": meta}]
-    }
-    _, transcribe = workers.speech_handlers(asr, whisperx, memoryview)
+    align = Mock(return_value=([1, 2, 3, 4, 5, 6], 8))
+    monkeypatch.setattr(workers, "align_waveform", align)
+    splitter = Mock()
+    splitter.span_tokenize.return_value = [(0, 5)]
+    load_splitter = Mock(return_value=splitter)
+    monkeypatch.setattr(workers, "sentence_splitter", load_splitter)
+
+    def samples(pcm):
+        return memoryview(pcm).cast("h")
+
+    _, transcribe = workers.speech_handlers(asr, whisperx, samples)
     asr.transcribe.return_value = {"segments": []}
     assert transcribe(b"\0\0", "en") == []
     whisperx.load_align_model.assert_not_called()
+    load_splitter.assert_not_called()
 
-    segments = [{"text": "hello"}]
+    segments = [{"text": " hello", "start": 0.5, "end": 1.5}]
     asr.transcribe.return_value = {"segments": segments}
-    pcm = bytes(range(64))
+    speech = b"X" * 32000
+    pcm = bytes(16000) + speech + bytes(16000)
     for lang in ("es", "en", "es"):
         assert transcribe(pcm, lang) == [
-            {"language": lang, "bundle": workers.ALIGNERS[lang].bundle}
+            {
+                "text": "hello",
+                "start": 0.625,
+                "end": 1.25,
+                "words": [{"word": "hello", "start": 0.625, "end": 1.25}],
+            }
         ]
-        assert whisperx.align.call_args.args[0] == segments
-        assert whisperx.align.call_args.args[3] == pcm
+        load_splitter.assert_called_with(lang)
+        align.assert_called_with(
+            samples(speech), "hello", workers.ALIGNERS[lang].bundle, {"h": 1}
+        )
+    align.return_value = ([], 1)
+    assert transcribe(pcm, "es") == segments
     assert [call.args[0] for call in whisperx.load_align_model.call_args_list] == [
         "es",
         "en",
@@ -515,6 +535,58 @@ def test_ocr_prepare_error_is_isolated_to_single_unit():
     assert replies[1] == {"error": "extreme aspect ratio"}
     assert replies[2]["html"] == "<p>30x40</p>"
     assert engine.calls == [(2, 0)]
+
+
+def test_backtrack_keeps_the_earlier_token_on_a_tie_and_excludes_trailing_blank():
+    scores = [(0, -7, -7), (-1, -1, -7), (-1, -1, -7), (-7, -7, 0), (0, -7, -7)]
+    impossible = -float("inf")
+    trellis = [
+        (0, impossible, impossible),
+        (0, -7, impossible),
+        (-1, -1, -14),
+        (-2, -2, -8),
+        (-9, -9, -2),
+        (-9, -9, -2),
+    ]
+    assert workers.backtrack(trellis, scores, [1, 2]) == [1, 3, 4]
+
+
+def test_alignment_keeps_punctuation_and_excludes_pauses_from_word_times():
+    text = "¡Sí!  A-B  17."
+    times = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 2.0, 2.1, 2.2, 2.3, 2.4, 2.7, 2.8, 2.9, 3.0]
+    segments = workers.timed_sentences(text, [(0, 4), (6, 14)], times)
+    assert workers.speech_reply("es", segments)["segments"] == [
+        {
+            "text": "¡Sí!",
+            "start": 1.0,
+            "end": 1.4,
+            "words": [{"word": "¡Sí!", "start": 1.0, "end": 1.4}],
+        },
+        {
+            "text": "A-B  17.",
+            "start": 2.0,
+            "end": 3.0,
+            "words": [
+                {"word": "A-B", "start": 2.0, "end": 2.3},
+                {"word": "17.", "start": 2.7, "end": 3.0},
+            ],
+        },
+    ]
+
+
+def test_newline_after_sentence_counts_toward_the_last_word_like_whisperx():
+    times = [0.0, 0.1, 0.2, 0.3, 0.8, 0.9, 1.0, 1.1, 1.2]
+    first, second = workers.timed_sentences("Sí.\n¡No!", [(0, 3), (4, 8)], times)
+    assert first["words"] == [{"word": "Sí.", "start": 0.0, "end": 0.8}]
+    assert first["end"] == second["start"] == 0.8
+
+
+def test_adjacent_punctuation_uses_inclusive_word_and_exclusive_text_bounds():
+    times = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+    first, second = workers.timed_sentences("abc?!def", [(0, 4), (4, 8)], times)
+    assert first["text"] == "abc?"
+    assert first["words"] == [{"word": "abc?!", "start": 0.0, "end": 0.5}]
+    assert second["text"] == "!def"
 
 
 def test_speech_reply_clamps_negative_sorts_and_drops_nonfinite_segments():
