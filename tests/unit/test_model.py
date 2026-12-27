@@ -78,12 +78,14 @@ def test_cache_key_sensitivity_and_invariance(monkeypatch):
 
 IMAGE = {"protocol": 1, "digest": "a" * 64, "kind": "image", "pages": [1]}
 PDF = IMAGE | {"kind": "pdf"}
+SPEECH = IMAGE | {"kind": "speech", "audio_format": "flac"}
 
 
 @pytest.mark.parametrize(
     "valid, change",
     [
         (IMAGE, {"kind": "speech"}),
+        (SPEECH, {"audio_format": "pcm"}),
         (PDF, {"audio_format": "flac"}),
         (IMAGE, {"protocol": True}),
         (IMAGE, {"protocol": 1.0}),
