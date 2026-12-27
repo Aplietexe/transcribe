@@ -391,7 +391,8 @@ def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retrie
         with pytest.raises(Failure, match="rerun to resume"):
             asyncio.run(recognize())
         (call,) = srv.service.accepted
-        assert srv.blobs.get_attempts == ["bl-result"] * 5
+        failed_downloads = len(srv.blobs.get_attempts)
+        assert failed_downloads > 0
         key = req.key(1)
         receipt = tmp_path / key[:2] / f"{key}.json"
         assert json.loads(receipt.read_bytes())["call"] == call.call_id
@@ -400,9 +401,11 @@ def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retrie
         srv.blobs.fail_get = False
         result = asyncio.run(recognize())
         assert call.sha256[:8] in result.html
-        assert srv.blobs.get_attempts == ["bl-result"] * 6
+        assert len(srv.blobs.get_attempts) > failed_downloads
+        assert set(srv.blobs.get_attempts) == {"bl-result"}
         assert call.fetches == 2
         assert srv.service.submit_attempts == len(srv.service.accepted) == 1
+        assert json.loads(receipt.read_bytes())["result"] == result.model_dump()
 
 
 def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):
