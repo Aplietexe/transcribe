@@ -59,10 +59,14 @@ def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
         frame.filename.endswith("blob_utils.py") for frame in frames
     ):
         return None
-    if isinstance(exc, modal.exception.ExecutionError) and isinstance(
-        exc.__cause__, ModuleNotFoundError
-    ):
-        return None
+    if isinstance(exc.__cause__, ModuleNotFoundError):
+        if isinstance(exc, modal.exception.DeserializationError):
+            return None
+        # Only a failed worker's unreadable exception gets both SDK wrappers.
+        if isinstance(exc, modal.exception.ExecutionError) and not isinstance(
+            exc.__context__, modal.exception.DeserializationError
+        ):
+            return None
     terminal_types = (
         modal.exception.ExecutionError,
         modal.exception.FunctionTimeoutError,
@@ -74,14 +78,12 @@ def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
     )
     if isinstance(exc, terminal_types):
         return TerminalFailure(f"call {call_id} ended with {type(exc).__name__}")
-    if isinstance(exc, Exception) and (
-        remote_traceback
-        or (
-            frames
-            and frames[-1].name == "_process_result"
-            and frames[-1].filename.endswith("function_utils.py")
-        )
-    ):
+    raised_by_processor = (
+        bool(frames)
+        and frames[-1].name == "_process_result"
+        and frames[-1].filename.endswith("function_utils.py")
+    )
+    if isinstance(exc, Exception) and (remote_traceback or raised_by_processor):
         return TerminalFailure(f"worker failed in {call_id} ({type(exc).__name__})")
     return None
 
