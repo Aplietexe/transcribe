@@ -389,7 +389,7 @@ def test_tiff_with_broken_second_frame_is_an_input_error(tmp_path, damage):
         plain = struct.pack("<HHII", 259, 3, 1, 1)
         jpeg2000 = struct.pack("<HHII", 259, 3, 1, 34712)
         path.write_bytes(raw[:offset] + raw[offset:].replace(plain, jpeg2000))
-    with pytest.raises(Failure) as err:
+    with pytest.raises(Failure, match="cannot decode") as err:
         request_for(path)
     assert err.value.code == 2
 
