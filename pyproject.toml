@@ -20,7 +20,7 @@ build-backend = "uv_build"
 module-name = "transcribe"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-cov>=7", "pytest-timeout", "hypothesis>=6", "ruff", "ty"]
+dev = ["pytest>=8", "pytest-cov>=7", "pytest-timeout", "pytest-xdist>=3", "hypothesis>=6", "ruff", "ty"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
