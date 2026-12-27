@@ -94,11 +94,12 @@ def _client_command(host: str, frame: Path) -> list[str]:
             ),
         ]
     if host == "mac":
-        return [
-            "ssh",
-            "mac",
-            f'"$(uv tool dir)/transcribe-filter/bin/python" -I -c {shlex.quote(run)}',
-        ]
+        command = (
+            'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; '
+            "tools=$(uv tool dir) && "
+            f'"$tools/transcribe-filter/bin/python" -I -c {shlex.quote(run)}'
+        )
+        return ["ssh", "mac", command]
     tools = subprocess.check_output(["uv", "tool", "dir"], text=True, timeout=15)
     return [str(Path(tools.strip()) / "transcribe-filter/bin/python"), "-I", "-c", run]
 
