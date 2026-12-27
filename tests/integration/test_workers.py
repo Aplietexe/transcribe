@@ -395,3 +395,148 @@ def test_speech_rejects_malformed_units(unit):
     listener = Listener("es", SPANISH)
     assert set(listener.hear(unit)) == {"error"}
     assert listener.detected == listener.transcribed == []
+
+
+def test_speech_decodes_lossless_flac_bit_identically_and_hashes_wire_bytes(
+    tmp_path, capsys
+):
+    import math
+    import wave
+    from array import array
+
+    from transcribe.media import payload, prepare
+
+    rate, seconds = 16000, 3
+    samples = array(
+        "h",
+        [
+            int(
+                9000 * math.sin(2 * math.pi * 440 * i / rate)
+                + 2500 * math.sin(2 * math.pi * 1100 * i / rate)
+            )
+            if (i // 4000) % 2 == 0
+            else 0
+            for i in range(rate * seconds)
+        ],
+    )
+    raw_pcm = samples.tobytes()
+    wav = tmp_path / "clip.wav"
+    with wave.open(str(wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(raw_pcm)
+
+    req = prepare(wav, "a" * 64, None, None, None)
+    flac_data = payload(wav, req, 1)
+    assert flac_data.startswith(b"fLaC")
+    assert len(flac_data) * 2 < len(raw_pcm)
+
+    listener = Listener("es", SPANISH)
+    reply = listener.hear({"data": flac_data, "lang": "auto"})
+    assert builtin_only(reply)
+    prov = Provenance.model_validate(reply.pop("provenance"))
+    assert prov == Provenance(
+        app=APP,
+        settings=SPEECH_SETTINGS,
+        revision=ASR,
+        sha256=hashlib.sha256(flac_data).hexdigest(),
+        input_id="in-1",
+    )
+    assert Speech.model_validate(reply).language == "es"
+    assert listener.detected == [raw_pcm]
+    assert listener.transcribed == [(raw_pcm, "es")]
+    [event] = logged(capsys)
+    assert event["sha256"] == sha(flac_data)
+    assert event["bytes"] == len(flac_data)
+    assert event["audio_seconds"] == float(seconds)
+
+
+def test_speech_rejects_corrupt_and_truncated_flac(tmp_path):
+    import math
+    import wave
+    from array import array
+
+    from transcribe.media import payload, prepare
+
+    samples = array(
+        "h",
+        [
+            int(10000 * math.sin(2 * math.pi * 440 * i / 16000))
+            for i in range(16000 * 2)
+        ],
+    )
+    wav = tmp_path / "tone.wav"
+    with wave.open(str(wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(samples.tobytes())
+
+    req = prepare(wav, "b" * 64, None, None, None)
+    good_flac = payload(wav, req, 1)
+
+    pos = 4
+    while pos + 4 <= len(good_flac):
+        header = good_flac[pos : pos + 4]
+        pos += 4 + int.from_bytes(header[1:4], "big")
+        if header[0] & 0x80:
+            break
+    assert pos < len(good_flac)
+
+    flipped = (
+        good_flac[: pos + 40]
+        + bytes([good_flac[pos + 40] ^ 0xFF])
+        + good_flac[pos + 41 :]
+    )
+    truncated = good_flac[: pos + 40]
+
+    for bad in (b"fLaC", b"fLaC" + b"\x00" * 64, truncated, flipped):
+        listener = Listener("es", SPANISH)
+        reply = listener.hear({"data": bad, "lang": "auto"})
+        assert set(reply) == {"error"} and "FLAC" in reply["error"]
+        assert listener.detected == listener.transcribed == []
+
+
+def test_speech_accepts_empty_flac_stream_as_no_speech(tmp_path):
+    import wave
+
+    empty_wav = tmp_path / "empty.wav"
+    with wave.open(str(empty_wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(b"")
+    empty_flac = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            f"file:{empty_wav}",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-sample_fmt",
+            "s16",
+            "-c:a",
+            "flac",
+            "-f",
+            "flac",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert empty_flac.startswith(b"fLaC")
+    listener = Listener("es", SPANISH)
+    reply = listener.hear({"data": empty_flac, "lang": "auto"})
+    prov = Provenance.model_validate(reply.pop("provenance"))
+    assert prov.sha256 == hashlib.sha256(empty_flac).hexdigest()
+    assert Speech.model_validate(reply) == Speech(
+        language=None, segments=[], warnings=["no speech detected"]
+    )
+    assert listener.detected == listener.transcribed == []

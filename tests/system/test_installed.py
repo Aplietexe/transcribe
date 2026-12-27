@@ -362,6 +362,8 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         assert rec["start"] == pytest.approx(2.0, abs=0.01)
         assert rec["words"][0]["start"] == pytest.approx(2.0, abs=0.01)
         assert len(srv.service.accepted) == 5
+        assert srv.service.accepted[4].data.startswith(b"fLaC")
+        assert len(srv.service.accepted[4].data) < 2 * 16000 * 2
 
         # 4. Silent recording returns exit 0, empty stdout, warning on stderr
         silent_wav = tmp_path / "silent.wav"

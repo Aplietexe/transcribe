@@ -3,18 +3,19 @@
     modal deploy workers/app.py
 
 `OCR().recognize` and `Speech().recognize` take one unit, {"data": bytes, "lang": str}.
-OCR reads a PNG with lang "auto". Speech reads a whole recording as s16le mono 16 kHz
-PCM with lang "auto", "es" or "en". Each returns a dict that validates as
-transcribe.model.Layout or transcribe.model.Speech, with times in seconds from the first
-sample, or {"error": str} when that unit can never be recognized. A raised exception is
-a worker failure, not a verdict on the unit. Logs carry digests, sizes and timings, never
-text or media.
+OCR reads a PNG with lang "auto". Speech reads a whole recording as lossless 16 kHz mono
+16-bit FLAC (or legacy s16le mono 16 kHz PCM) with lang "auto", "es" or "en". Each
+returns a dict that validates as transcribe.model.Layout or transcribe.model.Speech,
+with times in seconds from the first sample, or {"error": str} when that unit can never
+be recognized. A raised exception is a worker failure, not a verdict on the unit. Logs
+carry digests, sizes and timings, never text or media.
 """
 
 import hashlib
 import io
 import json
 import math
+import subprocess
 import time
 import urllib.request
 import uuid
@@ -124,6 +125,46 @@ def decode_png(data: bytes):
         raise Rejected(f"not a readable PNG image: {error}") from None
 
 
+def decode_audio(data: bytes) -> bytes:
+    if data.startswith(b"fLaC"):
+        command = [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "+crccheck+explode",
+            "-protocol_whitelist",
+            "pipe",
+            "-format_whitelist",
+            "flac",
+            "-f",
+            "flac",
+            "-i",
+            "pipe:0",
+            "-ac",
+            "1",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+        done = subprocess.run(command, input=data, capture_output=True, check=False)
+        if done.returncode:
+            raise Rejected("not a readable FLAC audio stream")
+        pcm = done.stdout
+    else:
+        pcm = data
+    if len(pcm) % 2:
+        raise Rejected("PCM data must hold whole 16-bit samples")
+    return pcm
+
+
 def read_pages(units: list, prepare, generate, looping, context: dict) -> list[dict]:
     """Recognize one dynamic batch of pages: one reply per unit, in order."""
     started = time.monotonic()
@@ -206,9 +247,8 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
     started = time.monotonic()
     note = {"event": "speech", **context, **fingerprint(unit)}
     try:
-        pcm, lang = checked(unit, ("auto", *ALIGNERS))
-        if len(pcm) % 2:
-            raise Rejected("PCM data must hold whole 16-bit samples")
+        data, lang = checked(unit, ("auto", *ALIGNERS))
+        pcm = decode_audio(data)
         language = lang
         if lang == "auto":
             language = detect(pcm) if pcm else None
@@ -220,7 +260,7 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
             "app": APP,
             "settings": SPEECH_SETTINGS,
             "revision": ASR_ID,
-            "sha256": hashlib.sha256(pcm).hexdigest(),
+            "sha256": hashlib.sha256(data).hexdigest(),
             "input_id": str(context.get("input") or ""),
         }
         note |= {

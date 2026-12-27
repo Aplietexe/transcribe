@@ -42,8 +42,41 @@ def tone(path: Path, onset: float, rate: int = 48000, channels: int = 2) -> Path
     return path
 
 
-def onsets(pcm: bytes) -> list[float]:
-    samples = array("h", pcm)
+def decode_flac(data: bytes) -> bytes:
+    assert data.startswith(b"fLaC")
+    done = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-xerror",
+            "-err_detect",
+            "+crccheck+explode",
+            "-f",
+            "flac",
+            "-i",
+            "pipe:0",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return done.stdout
+
+
+def onsets(audio: bytes) -> list[float]:
+    samples = array("h", decode_flac(audio))
     loud = [i for i, level in enumerate(samples) if abs(level) > 3000]
     starts = [i for n, i in enumerate(loud) if n == 0 or i - loud[n - 1] > 1600]
     return [i / 16000 for i in starts]
@@ -291,9 +324,108 @@ def test_default_audio_track_is_extracted_with_its_offset(lecture):
     request = prepare(lecture, DIGEST, None, "es", None)
     assert (request.kind, request.lang) == ("speech", "es")
     assert (request.offset, request.duration) == (2.0, 3.0)
-    pcm = payload(lecture, request, 1)
+    flac_audio = payload(lecture, request, 1)
+    assert flac_audio.startswith(b"fLaC")
+    pcm = decode_flac(flac_audio)
     assert len(pcm) == 3 * 16000 * 2
-    assert onsets(pcm) == [pytest.approx(1.0, abs=0.005)]
+    assert len(flac_audio) < len(pcm)
+    assert onsets(flac_audio) == [pytest.approx(1.0, abs=0.005)]
+
+
+def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
+    rate, channels, seconds = 48000, 2, 6
+    samples = array("h", [0] * (rate * channels * seconds))
+    for i in range(rate * seconds):
+        t = i / rate
+        if int(t * 2) % 2 == 0:
+            env = 0.5 * (1 - math.cos(2 * math.pi * ((t * 2) % 1)))
+            level = int(
+                env
+                * (
+                    5000
+                    * math.sin(
+                        2 * math.pi * (150 + 40 * math.sin(2 * math.pi * 3 * t)) * t
+                    )
+                    + 2500 * math.sin(2 * math.pi * 450 * t)
+                    + 1200 * math.sin(2 * math.pi * 1200 * t)
+                )
+            )
+            samples[i * channels] = level
+            samples[i * channels + 1] = level
+    wav = tmp_path / "speech.wav"
+    with wave.open(str(wav), "wb") as out:
+        out.setnchannels(channels)
+        out.setsampwidth(2)
+        out.setframerate(rate)
+        out.writeframes(samples.tobytes())
+
+    mp3 = tmp_path / "tagged.mp3"
+    ffmpeg(
+        "-i",
+        wav,
+        "-metadata",
+        "title=SECRET_TITLE",
+        "-metadata",
+        "artist=SECRET_ARTIST",
+        "-c:a",
+        "libmp3lame",
+        mp3,
+    )
+
+    for source in (wav, mp3):
+        raw_pcm = subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                f"file:{source}",
+                "-map",
+                "0:0",
+                "-af",
+                "aresample=async=1",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout
+        req = prepare(source, DIGEST, None, None, None)
+        flac_audio = payload(source, req, 1)
+        assert flac_audio.startswith(b"fLaC")
+        assert decode_flac(flac_audio) == raw_pcm
+        assert len(flac_audio) * 2 < len(raw_pcm)
+        if source == mp3:
+            assert b"SECRET_TITLE" not in flac_audio
+            assert b"SECRET_ARTIST" not in flac_audio
+
+
+def test_zero_sample_audio_track_and_empty_flac_checks_are_refused(tmp_path):
+    from transcribe.media import has_flac_frames
+
+    assert not has_flac_frames(b"")
+    assert not has_flac_frames(b"fLaC")
+    assert not has_flac_frames(b"fLaC\x00\x00\x00\x22" + b"\x00" * 10)
+
+    empty = tmp_path / "empty.wav"
+    with wave.open(str(empty), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(b"")
+    req = prepare(empty, DIGEST, None, None, None)
+    with pytest.raises(Failure, match="no samples") as err:
+        payload(empty, req, 1)
+    assert err.value.code == 2
 
 
 def test_timestamp_gap_stays_on_the_source_timeline(tmp_path):
