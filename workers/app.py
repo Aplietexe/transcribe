@@ -1,7 +1,5 @@
 """transcribe-v1 GPU workers: Chandra OCR 2 on vLLM and WhisperX large-v3, one L4 each.
 
-    modal deploy workers/app.py
-
 `OCR().recognize` and `Speech().recognize` take one unit, {"data": bytes, "lang": str}.
 OCR reads a PNG with lang "auto". Speech reads a whole recording as lossless 16 kHz mono
 16-bit FLAC with lang "auto", "es" or "en". Successful replies include provenance
@@ -74,6 +72,7 @@ UV = "0.11.2"
 
 OCR_BATCH = 4
 OCR_WAIT_MS = 1500
+OCR_MAX_PIXELS = 3072 * 2048
 MAX_TOKENS = 12384
 RETRIES = 1
 SAMPLE_RATE = 16000
@@ -103,6 +102,17 @@ class Completion(NamedTuple):
 
 def emit(event: dict) -> None:
     print(json.dumps(event, separators=(",", ":")), flush=True)
+
+
+def log_loaded(model: str, device: str, started: float) -> None:
+    emit(
+        {
+            "event": "loaded",
+            "model": model,
+            "device": device,
+            "seconds": round(time.monotonic() - started, 3),
+        }
+    )
 
 
 def fingerprint(unit) -> tuple[str, dict]:
@@ -203,7 +213,6 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
                     "settings": OCR_SETTINGS,
                     "revision": OCR_ID,
                     "sha256": digest,
-                    "input_id": str(context.get("first_input") or ""),
                 },
             }
         )
@@ -616,7 +625,7 @@ class OCR:
         )
         from chandra.prompts import PROMPT_MAPPING  # ty: ignore[import-not-found]
         from chandra.settings import settings  # ty: ignore[import-not-found]
-        from PIL import Image
+        from PIL import Image, ImageOps
         from transformers import AutoProcessor  # ty: ignore[import-not-found]
         from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
 
@@ -628,7 +637,7 @@ class OCR:
             max_num_seqs=OCR_BATCH,
             limit_mm_per_prompt={"image": 1},
             enforce_eager=True,
-            mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 6291456},
+            mm_processor_kwargs={"min_pixels": 3136, "max_pixels": OCR_MAX_PIXELS},
             gdn_prefill_backend="triton",
             seed=0,
         )
@@ -643,24 +652,31 @@ class OCR:
             enable_thinking=False,
         )
 
+        def exceeds_processor_ratio(image):
+            return max(image.size) > 200 * min(image.size)
+
         def prepare(image):
-            short = min(image.size)
-            if short < settings.MIN_IMAGE_DIM:
-                k = settings.MIN_IMAGE_DIM / short
-                size = (int(image.width * k), int(image.height * k))
-                image = image.resize(size, Image.Resampling.LANCZOS)
-            return scale_to_fit(image)
+            if exceeds_processor_ratio(image):
+                raise Rejected("OCR image exceeds the 200:1 aspect ratio limit")
+            scale = min(
+                settings.MIN_IMAGE_DIM / min(image.size),
+                math.sqrt(OCR_MAX_PIXELS / (image.width * image.height)),
+            )
+            page = image
+            if scale > 1:
+                size = (int(image.width * scale), int(image.height * scale))
+                page = image.resize(size, Image.Resampling.LANCZOS)
+            fitted = scale_to_fit(page)
+            if exceeds_processor_ratio(fitted):
+                return ImageOps.contain(image, fitted.size, Image.Resampling.LANCZOS)
+            return fitted
 
         def generate(images, attempt, max_tokens=MAX_TOKENS):
-            sampling = (
-                SamplingParams(temperature=0.0, max_tokens=max_tokens, seed=0)
-                if attempt == 0
-                else SamplingParams(
-                    temperature=min(0.2 * attempt, 0.8),
-                    top_p=0.95,
-                    max_tokens=max_tokens,
-                    seed=attempt,
-                )
+            sampling = SamplingParams(
+                temperature=min(0.2 * attempt, 0.8),
+                top_p=1.0 if attempt == 0 else 0.95,
+                max_tokens=max_tokens,
+                seed=attempt,
             )
             requests = [
                 {"prompt": prompt, "multi_modal_data": {"image": image}}
@@ -680,14 +696,7 @@ class OCR:
         with Image.new("RGB", (512, 512), "white") as page:
             generate([prepare(page)], 0, max_tokens=2)
         self.engine = prepare, generate, looping
-        emit(
-            {
-                "event": "loaded",
-                "model": OCR_ID,
-                "device": torch.cuda.get_device_name(),
-                "seconds": round(time.monotonic() - started, 3),
-            }
-        )
+        log_loaded(OCR_ID, torch.cuda.get_device_name(), started)
 
     @modal.enter()
     def ready(self):
@@ -732,14 +741,7 @@ class Speech:
             return audio
 
         self.engine = speech_handlers(asr, whisperx, samples)
-        emit(
-            {
-                "event": "loaded",
-                "model": ASR_ID,
-                "device": torch.cuda.get_device_name(),
-                "seconds": round(time.monotonic() - started, 3),
-            }
-        )
+        log_loaded(ASR_ID, torch.cuda.get_device_name(), started)
 
     @modal.enter()
     def ready(self):
