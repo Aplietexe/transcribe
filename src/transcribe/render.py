@@ -139,6 +139,7 @@ _CONVERT_TAGS = frozenset(
         "table",
         "td",
         "th",
+        "tr",
         "ul",
         "video",
     }
@@ -185,18 +186,18 @@ class _Frame:
         self.meta = meta
 
 
-def _heading_level(tag: str) -> int:
-    if len(tag) >= 2 and tag[0] == "h" and tag[1].isdigit():
+def _heading_level(tag: str) -> int | None:
+    if len(tag) >= 2 and tag[0] == "h" and tag[1].isascii() and tag[1].isdigit():
         end = 2
-        while end < len(tag) and tag[end].isdigit():
+        while end < len(tag) and tag[end].isascii() and tag[end].isdigit():
             end += 1
         return int(tag[1:end])
-    return 0
+    return None
 
 
 def _should_remove_inside(tag: str) -> bool:
     return tag in _BLOCK_INSIDE or (
-        len(tag) >= 2 and tag[0] == "h" and tag[1].isdigit()
+        len(tag) >= 2 and tag[0] == "h" and tag[1].isascii() and tag[1].isdigit()
     )
 
 
@@ -342,18 +343,20 @@ class _HTMLToMarkdown(HTMLParser):
         self.blocks: list[str] = []
         self._stack: list[_Frame] = []
         self._open_counts: dict[str, int] = {}
-        self._already_closed_empty: dict[str, int] = {}
         self._text_buf: list[str] = []
 
         self._skip_depth = 0
         self._top_label = ""
         self._top_alts: list[str] = []
+        self._top_has_tag = False
 
         self._pre_depth = 0
         self._pre_ws_depth = 0
         self._noformat_depth = 0
         self._inline_depth = 0
         self._li_depth = 0
+        self._video_stack: list[_Frame] = []
+        self._tr_stack: list[_Frame] = []
 
         self._table_depth = 0
         self._table_buf: list[str] = []
@@ -375,6 +378,8 @@ class _HTMLToMarkdown(HTMLParser):
                 text = _collapse_ascii_ws(text)
             if self._table_math_open:
                 self._table_math_buf.append(text)
+            elif self._table_stack and self._table_stack[-1] in ("script", "style"):
+                self._table_buf.append(text)
             else:
                 self._table_buf.append(_escape_html(text))
             return
@@ -477,6 +482,8 @@ class _HTMLToMarkdown(HTMLParser):
             return
 
         if tag == "a":
+            if not self._stack and self._table_depth == 0:
+                self._flush_text()
             return
 
         if self._table_depth > 0:
@@ -523,14 +530,12 @@ class _HTMLToMarkdown(HTMLParser):
                 self._finish_table()
             return
 
-        if tag == "source":
+        if tag == "source" and self._video_stack:
             src = _attr(attrs, "src")
             if src:
-                for anc in reversed(self._stack):
-                    if anc.tag == "video" and isinstance(anc.meta, list):
-                        if not anc.meta[0]:
-                            anc.meta[0] = src
-                        break
+                vmeta = self._video_stack[-1].meta
+                if isinstance(vmeta, list) and not vmeta[0]:
+                    vmeta[0] = src
 
         meta: object = None
         if tag == "math":
@@ -539,7 +544,11 @@ class _HTMLToMarkdown(HTMLParser):
             meta = _has_attr(attrs, "checked")
         elif tag == "ol":
             start_raw = _attr(attrs, "start")
-            start = int(start_raw) if start_raw and start_raw.isnumeric() else 1
+            start = (
+                int(start_raw)
+                if start_raw and start_raw.isascii() and start_raw.isdigit()
+                else 1
+            )
             meta = [start, 0]
         elif tag == "img":
             meta = (
@@ -549,9 +558,22 @@ class _HTMLToMarkdown(HTMLParser):
             )
         elif tag == "video":
             meta = [_attr(attrs, "src") or "", _attr(attrs, "poster") or ""]
+        elif tag == "tr":
+            meta = [0, True]
         elif tag in ("td", "th"):
             cs = _attr(attrs, "colspan")
-            meta = max(1, min(1000, int(cs))) if cs and cs.isdigit() else 1
+            colspan = (
+                max(1, min(1000, int(cs)))
+                if cs and cs.isascii() and cs.isdigit()
+                else 1
+            )
+            meta = colspan
+            if self._tr_stack:
+                tmeta = self._tr_stack[-1].meta
+                if isinstance(tmeta, list):
+                    tmeta[0] += colspan
+                    if tag == "td":
+                        tmeta[1] = False
 
         frame = _Frame(tag, meta)
         self._stack.append(frame)
@@ -562,16 +584,17 @@ class _HTMLToMarkdown(HTMLParser):
             self._pre_ws_depth += 1
         if tag in _NOFORMAT_TAGS:
             self._noformat_depth += 1
-        if tag in ("td", "th") or _heading_level(tag) > 0:
+        if tag in ("td", "th") or _heading_level(tag) is not None:
             self._inline_depth += 1
         if tag == "li":
             self._li_depth += 1
+        if tag == "video":
+            self._video_stack.append(frame)
+        elif tag == "tr":
+            self._tr_stack.append(frame)
 
-        if self_closing:
+        if self_closing or tag in _EMPTY_ELEMENTS:
             self._pop_one()
-        elif tag in _EMPTY_ELEMENTS:
-            self._pop_one()
-            self._already_closed_empty[tag] = self._already_closed_empty.get(tag, 0) + 1
 
     def _open_table_tag(
         self,
@@ -607,10 +630,6 @@ class _HTMLToMarkdown(HTMLParser):
         attr_str = _format_table_attrs(attrs)
         if tag in _EMPTY_ELEMENTS:
             self._table_buf.append(f"<{tag}{attr_str}/>")
-            if not self_closing:
-                self._already_closed_empty[tag] = (
-                    self._already_closed_empty.get(tag, 0) + 1
-                )
             return
 
         if self_closing:
@@ -632,13 +651,9 @@ class _HTMLToMarkdown(HTMLParser):
             return
 
         if tag == "a":
+            if not self._stack and self._table_depth == 0:
+                self._flush_text()
             return
-
-        if self._already_closed_empty:
-            closed_empty = self._already_closed_empty.get(tag, 0)
-            if closed_empty > 0:
-                self._already_closed_empty[tag] = closed_empty - 1
-                return
 
         if self._table_depth > 0:
             if (
@@ -714,14 +729,18 @@ class _HTMLToMarkdown(HTMLParser):
         if tag in _NOFORMAT_TAGS:
             self._noformat_depth -= 1
         heading_n = _heading_level(tag)
-        if tag in ("td", "th") or heading_n > 0:
+        if tag in ("td", "th") or heading_n is not None:
             self._inline_depth -= 1
         if tag == "li":
             self._li_depth -= 1
+        if tag == "video":
+            self._video_stack.pop()
+        elif tag == "tr":
+            self._tr_stack.pop()
 
         is_top = not self._stack
         is_passthrough = (
-            not is_top and not in_pre and heading_n == 0 and tag not in _CONVERT_TAGS
+            not is_top and not in_pre and heading_n is None and tag not in _CONVERT_TAGS
         )
         children = frame.children
         parts = self._collect_parts(tag, children, in_pre)
@@ -813,7 +832,7 @@ class _HTMLToMarkdown(HTMLParser):
         return parts
 
     def _convert_tag(
-        self, tag: str, heading_n: int, meta: object, text: str
+        self, tag: str, heading_n: int | None, meta: object, text: str
     ) -> tuple[str, bool]:
         if tag == "p":
             stripped = text.strip(" \t\r\n")
@@ -831,7 +850,7 @@ class _HTMLToMarkdown(HTMLParser):
             display = meta if isinstance(meta, str) else None
             return _format_math(text, display), False
 
-        if heading_n > 0:
+        if heading_n is not None:
             if self._inline_depth > 0:
                 return text, False
             level = max(1, min(6, heading_n))
@@ -972,12 +991,59 @@ class _HTMLToMarkdown(HTMLParser):
             colspan = meta if isinstance(meta, int) else 1
             return " " + text.strip().replace("\n", " ") + " |" * colspan, False
 
+        if tag == "tr" and isinstance(meta, list):
+            full_colspan = int(meta[0])
+            all_th = bool(meta[1])
+            parent = self._stack[-1] if self._stack else None
+            parent_tag = parent.tag if parent is not None else ""
+            if parent is not None:
+                is_first_row = not any(
+                    k in (_TAG, _LIST) for k, _, _ in parent.children
+                )
+            else:
+                is_first_row = not self._top_has_tag
+            is_headrow = all_th or parent_tag == "thead"
+            grandparent = self._stack[-2] if len(self._stack) >= 2 else None
+            grandparent_has_thead = grandparent is not None and any(
+                k == _TAG and ctag == "thead" for k, ctag, _ in grandparent.children
+            )
+            parent_has_prev_tag = (
+                grandparent is not None
+                and any(k in (_TAG, _LIST) for k, _, _ in grandparent.children)
+                if parent_tag == "tbody"
+                else False
+            )
+            is_head_row_missing = (is_first_row and parent_tag != "tbody") or (
+                is_first_row and parent_tag == "tbody" and not grandparent_has_thead
+            )
+            overline = ""
+            underline = ""
+            if is_headrow and is_first_row:
+                underline = "| " + " | ".join(["---"] * full_colspan) + " |\n"
+            elif is_head_row_missing or (
+                is_first_row
+                and (
+                    parent_tag == "table"
+                    or (parent_tag == "tbody" and not parent_has_prev_tag)
+                )
+            ):
+                overline = (
+                    "| "
+                    + " | ".join([""] * full_colspan)
+                    + " |\n"
+                    + "| "
+                    + " | ".join(["---"] * full_colspan)
+                    + " |\n"
+                )
+            return f"{overline}|{text}\n{underline}", False
+
         return text, False
 
     def _deliver_closed(self, tag: str, payload: _Payload, *, is_list: bool) -> None:
         if self._stack:
             self._stack[-1].children.append((_LIST if is_list else _TAG, tag, payload))
             return
+        self._top_has_tag = True
         body = _flatten(payload).strip()
         if self._top_label in PICTURES:
             alt = "; ".join(self._top_alts)

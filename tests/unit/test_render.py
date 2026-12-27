@@ -453,8 +453,39 @@ def test_html_to_markdown_formatting_and_edge_cases():
         == "kept"
     )
 
-    # Top-level <img> and LaTeX word-boundary commands
+    # Top-level <img>, top-level <a> separation, <h0>/<h²>, Unicode digits, and LaTeX word boundaries
     assert markdown('<img alt="pic" src="a.png"/>') == "![pic](a.png)"
+    assert markdown('<a href="x">hello</a><a href="y">world</a>') == "hello\n\nworld"
+    assert markdown('before<a href="x">mid</a>after') == "before\n\nmid\n\nafter"
+    assert markdown("<div><h0>Zero</h0><h²>Sup</h²></div>") == "# Zero\n\nSup"
+    assert (
+        markdown('<div><ol start="²"><li>a</li><li>b</li></ol></div>') == "1. a\n2. b"
+    )
+    assert (
+        markdown('<div><tr><td colspan="²">x</td></tr></div>') == "|  |\n| --- |\n| x |"
+    )
+    assert (
+        markdown(
+            "<div><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></div>"
+        )
+        == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    )
+    assert (
+        markdown(
+            "<div><thead><tr><td>A</td><td>B</td></tr></thead>"
+            "<tbody><tr><td>1</td><td>2</td></tr></tbody></div>"
+        )
+        == "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    )
+    assert (
+        markdown(
+            "<table><tr><td><style>div > p & a</style>"
+            "<script>a < b & c > d</script></td></tr></table>"
+        )
+        == "<table><tr><td><style>div > p & a</style>"
+        "<script>a < b & c > d</script></td></tr></table>"
+    )
+    assert markdown("<div>" * 1000 + '<source src="x"/>' * 1000 + "ok") == "ok"
     assert (
         markdown(
             "<p><math>\\leadsto</math> <math>\\geodesic</math> <math>\\le 5</math></p>"
