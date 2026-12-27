@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import modal
 import pytest
+from modal._partial_function import _find_callables_for_obj, _PartialFunctionFlags
 from PIL import Image
 
 from tests.fakes.audio import speech_flac
@@ -61,11 +62,13 @@ def sha(data: bytes) -> str:
 
 
 def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
-    # Modal 1.7.1 omits the autoscaler settings from FunctionInfo.
+    # Modal 1.7.1 omits autoscaling and snapshot settings from FunctionInfo.
     register = modal.App.cls
     scaling = {}
 
-    def record_scaling(app, **options):
+    def check_registration(app, **options):
+        assert options["enable_memory_snapshot"] is True
+        assert options["experimental_options"]["enable_gpu_snapshot"] is True
         decorate = register(app, **options)
 
         def wrap(cls):
@@ -78,7 +81,7 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
 
         return wrap
 
-    monkeypatch.setattr(modal.App, "cls", record_scaling)
+    monkeypatch.setattr(modal.App, "cls", check_registration)
     module = runpy.run_path(APP_FILE)
     assert module["app"].name == APP
     assert scaling == {"OCR": (0, 1, 180), "Speech": (0, 1, 60)}
@@ -101,6 +104,24 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
     ) == (4, 1500)
     assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
     assert speech_info.batching_info is None
+
+
+@pytest.mark.parametrize("worker", [workers.OCR, workers.Speech])
+def test_restores_get_distinct_worker_ids(worker, capsys):
+    cls = worker._get_user_cls()
+    assert _find_callables_for_obj(cls(), _PartialFunctionFlags.ENTER_PRE_SNAPSHOT)
+    for _ in range(2):
+        instance = cls()
+        hooks = _find_callables_for_obj(
+            instance, _PartialFunctionFlags.ENTER_POST_SNAPSHOT
+        )
+        for hook in hooks.values():
+            hook()
+        assert instance.worker
+        if worker is workers.OCR:
+            assert instance.batches == 0
+    first, second = logged(capsys)
+    assert first["worker"] != second["worker"]
 
 
 def test_app_imports_without_gpu_libraries():
