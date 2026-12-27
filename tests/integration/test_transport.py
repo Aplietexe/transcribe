@@ -9,6 +9,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from decimal import Decimal
@@ -259,52 +260,76 @@ def test_teardown_cannot_replace_workspace_refusal(private, capsys, code):
     assert "teardown warning" in capsys.readouterr().err
 
 
-def test_repeated_cancellation_waits_for_accepted_receipt(private):
-    write_workspace_config(private)
-    req = Request(protocol=1, kind="image", digest="6" * 64, pages=(1,))
-    frames = io.BytesIO()
-    send(frames, req.model_dump_json().encode())
-    send(frames, b"accepted")
-    frames.seek(0)
-    out = io.BytesIO()
-    accepted = asyncio.Event()
-    release = asyncio.Event()
+@pytest.mark.parametrize(
+    "shutdown", ["interrupt", "disconnect", "disconnect_then_term"]
+)
+def test_host_shutdown_recovers_accepted_call(tmp_path, shutdown):
+    write_workspace_config(tmp_path / ".config")
+    env = {"HOME": str(tmp_path)}
+    cmd = [sys.executable, "-m", "transcribe.host"]
+    # After disconnect the second media request hits EPIPE while page 1 is saving.
+    pages = (1, 2) if shutdown == "disconnect_then_term" else (1,)
+    req = Request(protocol=1, kind="pdf", digest="6" * 64, pages=pages)
+    accepted = threading.Event()
+    release = threading.Event()
 
-    class GatedPeer(_StubPeer):
-        async def submit(self, request: Request, data: bytes) -> str:
-            handle = await super().submit(request, data)
-            accepted.set()
-            await release.wait()
-            return handle
+    def hold_reply(_record):
+        accepted.set()
+        assert release.wait(15)
 
-    peer = GatedPeer()
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        srv.service.on_submit = hold_reply
+        with subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                receive_hello(proc.stdout)
+                send(proc.stdin, req.model_dump_json().encode())
+                assert json.loads(receive(proc.stdout)) == {"kind": "need", "page": 1}
+                if shutdown != "interrupt":
+                    proc.stdout.close()
+                send(proc.stdin, b"accepted")
+                assert accepted.wait(10)
+                if shutdown != "disconnect":
+                    sig = signal.SIGINT if shutdown == "interrupt" else signal.SIGTERM
+                    for _ in range(2):
+                        proc.send_signal(sig)
+                        with pytest.raises(subprocess.TimeoutExpired):
+                            proc.wait(timeout=0.15)
+                release.set()
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == 1
+                assert not out and not err
+            finally:
+                release.set()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
-    async def connect(route: Workspace, lifetime: AsyncExitStack) -> Account:
-        return peer
-
-    async def interrupt():
-        task = asyncio.create_task(serve(frames, out, connect_factory=connect))
-        await accepted.wait()
-        task.cancel()
-        await asyncio.sleep(0)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(interrupt())
-    out.seek(0)
-    receive_hello(out)
-    assert json.loads(receive(out)) == {"kind": "need", "page": 1}
-    assert out.read() == b""
-    key = req.key(1)
-    receipt = private / "transcribe" / key[:2] / f"{key}.json"
-    assert json.loads(receipt.read_bytes())["call"] == "fc-1"
-    _, replies = _run_serve(req, b"", connect_factory=connect)
-    assert replies[0]["result"]["html"] == peer.html
-    assert peer.uploads == [b"accepted"]
+        (call,) = srv.service.accepted
+        assert call.data == b"accepted"
+        key = req.key(1)
+        path = tmp_path / ".cache/transcribe" / key[:2] / f"{key}.json"
+        entry = json.loads(path.read_bytes())
+        if shutdown == "disconnect":
+            assert "result" in entry
+        else:
+            assert entry["call"] == call.call_id
+            assert call.fetches == 0
+        with host_wire_session(cmd, env) as (stdin, stdout):
+            receive_hello(stdout)
+            retry = req.model_copy(update={"pages": (1,)})
+            send(stdin, retry.model_dump_json().encode())
+            assert call.sha256[:8] in json.loads(receive(stdout))["result"]["html"]
+            send(stdin, b"")
+        assert call.fetches == 1
+        assert srv.service.submit_attempts == len(srv.service.accepted) == 1
 
 
 @pytest.mark.parametrize("teardown_raises", [False, True])

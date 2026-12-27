@@ -71,11 +71,16 @@ async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
 async def connect_modal(
     route: Workspace, lifetime: AsyncExitStack, *, app_name: str = APP
 ) -> Account:
-    # Modal 1.7.1 reads the profile and prints to stdout on import failure.
+    from grpclib.exceptions import GRPCError
+
+    # Modal 1.7.1 reads profiles and configures logging at import. Its InvalidError
+    # inherits from GRPCError, and JSON logging loads an optional dependency.
     with redirect_stdout(sys.stderr):
         try:
             from .provider import ModalAccount
-        except Exception as exc:
+        except (GRPCError, TypeError, ValueError, ModuleNotFoundError) as exc:
+            if isinstance(exc, ModuleNotFoundError) and exc.name != "pythonjsonlogger":
+                raise
             raise Failure(
                 f"could not initialize Modal ({type(exc).__name__})", 77
             ) from exc
@@ -99,7 +104,7 @@ async def account_lifetime(
             if require_clean_close:
                 raise
             print(
-                f"transcribe: helper teardown warning ({type(exc).__name__})",
+                f"transcribe: account teardown warning ({type(exc).__name__})",
                 file=sys.stderr,
             )
 
