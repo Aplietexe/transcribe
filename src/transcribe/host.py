@@ -2,15 +2,15 @@ import asyncio
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout, suppress
 from typing import IO, Protocol
 
 from . import package_version
 from .billing import Account, Router
 from .cache import Cache
 from .config import Workspace, cache_root, config_path, settings
-from .model import Failure, Request
+from .model import APP, Failure, Request
 from .wire import MAX_MEDIA, Done, Error, Hello, Need, receive, send, send_hello
 
 
@@ -68,6 +68,42 @@ async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
         await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
+async def connect_modal(
+    route: Workspace, lifetime: AsyncExitStack, *, app_name: str = APP
+) -> Account:
+    from grpclib.exceptions import GRPCError
+
+    # Modal 1.7.1 reads the profile and prints to stdout on import failure.
+    with redirect_stdout(sys.stderr):
+        try:
+            from .provider import ModalAccount
+        except (GRPCError, ValueError) as exc:
+            raise Failure("could not load Modal configuration", 77) from exc
+    return await ModalAccount.connect(route, lifetime, app_name=app_name)
+
+
+@asynccontextmanager
+async def account_lifetime(
+    *, require_clean_close: bool
+) -> AsyncGenerator[AsyncExitStack]:
+    lifetime = AsyncExitStack()
+    try:
+        yield lifetime
+    except BaseException:
+        require_clean_close = False
+        raise
+    finally:
+        try:
+            await lifetime.aclose()
+        except Exception as exc:
+            if require_clean_close:
+                raise
+            print(
+                f"transcribe: helper teardown warning ({type(exc).__name__})",
+                file=sys.stderr,
+            )
+
+
 async def serve(
     reader: IO[bytes],
     writer: IO[bytes],
@@ -85,63 +121,45 @@ async def serve(
     channel = Channel(reader, writer)
 
     async def handle() -> None:
-        completed = False
-        cancelled = False
         request = Request.model_validate_json(receive(reader, 1024**2))
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
-        lifetime = AsyncExitStack()
-        try:
+        async with account_lifetime(require_clean_close=False) as lifetime:
 
             async def connect(route: Workspace) -> Account:
-                if connect_factory is not None:
-                    return await connect_factory(route, lifetime)
-                from .provider import ModalAccount
-
-                return await ModalAccount.connect(route, lifetime)
+                return await (connect_factory or connect_modal)(route, lifetime)
 
             router = Router(settings().workspace, connect)
             await run(request, Cache(root, router, channel.lock), channel)
-            completed = True
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
-        finally:
-            try:
-                await lifetime.aclose()
-            except Exception as exc:
-                if completed or cancelled:
-                    print(
-                        f"transcribe: helper teardown warning ({type(exc).__name__})",
-                        file=sys.stderr,
-                    )
-                else:
-                    raise
 
     inner = asyncio.create_task(handle())
+    drain = asyncio.gather(inner, return_exceptions=True)
     try:
-        await asyncio.wait((inner,))
+        (outcome,) = await asyncio.shield(drain)
     except asyncio.CancelledError:
         inner.cancel()
-        await asyncio.wait((inner,))
+        # asyncio.run cancels even shielded receipt writes when the session exits.
+        while not drain.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.shield(drain)
         raise
-    outcome = inner.exception()
     if outcome is None:
         return
     if isinstance(outcome, Failure):
         error = Error(message=str(outcome), code=outcome.code)
+    elif isinstance(outcome, BrokenPipeError):
+        raise outcome
     elif isinstance(outcome, Exception):
         error = Error(message=f"helper failure ({type(outcome).__name__})", code=1)
     else:
         raise outcome
-    with suppress(OSError):
-        send(writer, error.model_dump_json().encode())
+    send(writer, error.model_dump_json().encode())
 
 
 async def session() -> None:
     task = asyncio.current_task()
     assert task is not None
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
     await serve(sys.stdin.buffer, sys.stdout.buffer)
 
@@ -154,7 +172,11 @@ def main() -> int:
     os.environ["MODAL_MAX_THROTTLE_WAIT"] = "10"
     try:
         asyncio.run(session())
-    except (BrokenPipeError, KeyboardInterrupt, asyncio.CancelledError):
+    except BrokenPipeError:
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), sys.stdout.fileno())
+        return 1
+    except (KeyboardInterrupt, asyncio.CancelledError):
         return 1
     return 0
 
