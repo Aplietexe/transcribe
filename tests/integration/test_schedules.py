@@ -95,15 +95,17 @@ def test_second_wave_waiters_after_failed_entry_share_second_failure(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
 def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubmit(
-    tmp_path, contended
+    tmp_path, contended, interrupt
 ):
     async def scenario():
+        book = BOOK.model_copy(update={"pages": (1, 2, 3)})
         uploads: list[tuple[str, bytes]] = []
         fetches: list[tuple[str, str]] = []
         p2_submitting = asyncio.Event()
         p2_finish_submit = asyncio.Event()
-        p1_failed = asyncio.Event()
+        p3_media = asyncio.Future[bytes]()
         calls: dict[str, tuple[Request, bytes]] = {}
 
         class Peer:
@@ -127,7 +129,8 @@ def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubm
                 req, data = calls[call_id]
                 if data == b"p-1":
                     await p2_submitting.wait()
-                    p1_failed.set()
+                    if interrupt:
+                        raise ConnectionError
                     raise TerminalFailure("p1 boom")
                 return worker_reply(req, data)
 
@@ -138,11 +141,9 @@ def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubm
             return Peer("B")
 
         class CallerA:
-            page_two: asyncio.Task[object] | None = None
-
             async def media(self, page):
-                if page == 2:
-                    self.page_two = asyncio.current_task()
+                if page == 3:
+                    return await p3_media
                 return f"p-{page}".encode()
 
             async def emit(self, done):
@@ -151,27 +152,33 @@ def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubm
         async def forbid_media_b(page: int) -> bytes:
             pytest.fail(f"Caller B unexpectedly requested media for page {page}")
 
-        a = CallerA()
         task_a = asyncio.create_task(
-            run(BOOK, Cache(tmp_path, Router([PRIMARY], connect_a)), a)
+            run(book, Cache(tmp_path, Router([PRIMARY], connect_a)), CallerA())
         )
         try:
-            await asyncio.wait_for(p1_failed.wait(), 5)
+            # Page 3 loses its media request only once sibling cleanup has begun.
+            await asyncio.wait((p3_media,), timeout=5)
+            assert p3_media.cancelled()
             task_b = asyncio.create_task(
                 Cache(tmp_path, Router([PRIMARY], connect_b)).recognize(
-                    BOOK, 2, forbid_media_b
+                    book, 2, forbid_media_b
                 )
             )
             await asyncio.wait_for(contended.wait(), 5)
-            assert a.page_two is not None and a.page_two.cancelling()
-            key = BOOK.key(2)
+            key = book.key(2)
             entry = read(tmp_path / key[:2] / f"{key}.json", key)
             assert isinstance(entry, Pending) and entry.call is None
+            if interrupt:
+                assert task_a.cancel()
         finally:
             p2_finish_submit.set()
 
-        with pytest.raises(Failure, match="unit 1"):
-            await task_a
+        if interrupt:
+            with pytest.raises(asyncio.CancelledError):
+                await task_a
+        else:
+            with pytest.raises(Failure, match="unit 1: p1 boom"):
+                await task_a
         assert await task_b == Layout(html="p-2", width=4, height=6)
         assert uploads == [("A", b"p-1"), ("A", b"p-2")]
         assert fetches == [("A", "fc-1"), ("B", "fc-2")]
