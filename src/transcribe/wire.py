@@ -1,5 +1,6 @@
 import struct
 from collections.abc import Iterable
+from io import BufferedReader, BytesIO
 from typing import IO, Literal, NamedTuple
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -63,12 +64,25 @@ def send_hello(stream: IO[bytes], hello: Hello) -> None:
 
 
 def receive_hello(stream: IO[bytes]) -> Hello:
-    head = read_exact(stream, len(MAGIC))
+    head = b""
+    while head != MAGIC:
+        # Even peek() can block once the host is waiting for our request.
+        pending = stream.peek(1) if isinstance(stream, BufferedReader) else b""
+        size = min(len(pending), len(MAGIC) - len(head)) if pending else 1
+        chunk = stream.read(size)
+        if not chunk:
+            break
+        head += chunk
+        if not MAGIC.startswith(head):
+            if isinstance(stream, BytesIO):
+                head += stream.read(512)
+            else:
+                head += pending[len(chunk) : 512]
+            break
     if not head:
         raise Failure("WSL helper closed before handshake", 75)
     if head != MAGIC:
-        extra = stream.read(512)
-        snippet = decode_banner(head + extra)
+        snippet = decode_banner(head.partition(MAGIC)[0])
         detail = f": {snippet}" if snippet else ""
         raise Failure(
             f"WSL helper unavailable or emitted unexpected output{detail}", 75
