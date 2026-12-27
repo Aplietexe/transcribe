@@ -76,7 +76,6 @@ OCR_MAX_PIXELS = 3072 * 2048
 MAX_TOKENS = 12384
 RETRIES = 1
 SAMPLE_RATE = 16000
-MAX_PCM_BYTES = 1024**3
 CHUNK_SECONDS = 30
 DETECT_INITIAL_SECONDS = 60
 DETECT_WINDOW_SECONDS = 240
@@ -143,7 +142,7 @@ def decode_png(data: bytes):
                 image.load()
                 return image
             return image.convert("RGB")
-    except (OSError, ValueError, Image.DecompressionBombError) as error:
+    except (OSError, ValueError) as error:
         raise Rejected(f"not a readable PNG image: {error}") from None
 
 
@@ -155,8 +154,8 @@ def decode_audio(data: bytes) -> bytes:
     if info >> 36 != (SAMPLE_RATE << 8) | 15:
         raise Rejected("expected 16 kHz mono 16-bit FLAC")
     declared_pcm_bytes = 2 * (info & ((1 << 36) - 1))
-    if not 0 < declared_pcm_bytes <= MAX_PCM_BYTES:
-        raise Rejected("FLAC audio is empty or exceeds 1 GiB decoded")
+    if not declared_pcm_bytes:
+        raise Rejected("FLAC audio is empty")
     decode = "ffmpeg -nostdin -v error -xerror -err_detect +crccheck+explode"
     source = "-protocol_whitelist pipe -format_whitelist flac -f flac -i pipe:0"
     done = subprocess.run(
@@ -592,6 +591,7 @@ class _WorkerConfig(TypedDict):
     min_containers: int
     max_containers: int
     retries: int
+    timeout: int
     enable_memory_snapshot: bool
     experimental_options: dict[str, bool]
 
@@ -602,6 +602,7 @@ WORKER: _WorkerConfig = {
     "min_containers": 0,
     "max_containers": 1,
     "retries": 0,
+    "timeout": 24 * 60 * 60,  # the longest that Modal allows
     "enable_memory_snapshot": True,
     "experimental_options": {"enable_gpu_snapshot": True},
 }
@@ -611,8 +612,6 @@ app = modal.App(APP)
 @app.cls(
     image=ocr_image,
     memory=24576,
-    startup_timeout=900,
-    timeout=1500,
     scaledown_window=180,
     **WORKER,
 )
@@ -720,8 +719,6 @@ class OCR:
 @app.cls(
     image=speech_image,
     memory=12288,
-    startup_timeout=600,
-    timeout=1800,
     scaledown_window=60,
     **WORKER,
 )

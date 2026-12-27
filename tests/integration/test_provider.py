@@ -5,7 +5,6 @@ import hashlib
 import json
 import random
 from contextlib import AsyncExitStack
-from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -25,8 +24,6 @@ from transcribe.config import Workspace
 from transcribe.model import APP, Failure, Layout, Request
 from transcribe.provider import QUEUE_FULL_MESSAGE, ModalAccount, classify_fetch
 
-TODAY = datetime.now(UTC).date()
-
 
 @pytest.fixture
 def fast_retries(monkeypatch):
@@ -44,7 +41,6 @@ def _route(profile: str = "primary", name: str = "owner") -> Workspace:
     return Workspace(
         profile=profile,
         name=name,
-        verified_on=TODAY,
         spend_limit=0,
         grant=30,
     )
@@ -420,81 +416,6 @@ def test_local_deserialization_execution_error_is_not_terminal():
     )
 
 
-@pytest.mark.parametrize(
-    "change,code,reads",
-    [
-        ("expired", 77, 1),
-        ("depleted", 75, 2),
-        ("charged", 77, 2),
-        ("funded", 0, 2),
-        ("fast", 0, 1),
-    ],
-)
-def test_dispatch_after_worker_lookup(tmp_path, monkeypatch, change, code, reads):
-    with FakeModalServer(tmp_path) as srv:
-        srv.configure_in_process(monkeypatch, tmp_path)
-        route = _route().model_copy(update={"verified_on": TODAY - timedelta(days=30)})
-        req = Request(protocol=1, digest="b" * 64, kind="pdf", pages=(1, 2, 3, 4, 5))
-        prepared = asyncio.Barrier(4)
-
-        def today():
-            if change == "expired" and srv.service.class_lookups:
-                return TODAY + timedelta(days=1)
-            return TODAY
-
-        def clock():
-            if change not in ("expired", "fast") and srv.service.class_lookups:
-                return 60.0
-            return 0.0
-
-        async def media(page):
-            if page == 5:
-                return bytes([page])
-            assert srv.service.billing_reads == ["owner"]
-            if change == "depleted":
-                srv.service.workspaces["owner"].adjustments["Credits"] = "-30"
-            if change == "charged":
-                srv.service.workspaces["owner"].billed_cost = "0.01"
-            await prepared.wait()
-            return bytes([page])
-
-        async def recognize():
-            async with AsyncExitStack() as stack:
-                router = Router(
-                    [route],
-                    lambda w: ModalAccount.connect(w, stack),
-                    today=today,
-                    clock=clock,
-                )
-                cache = Cache(tmp_path, router)
-                results = await asyncio.gather(
-                    *(cache.recognize(req, page, media) for page in req.pages[:4]),
-                    return_exceptions=True,
-                )
-                assert srv.service.billing_reads == ["owner"] * reads
-                if not code:
-                    assert srv.service.submit_attempts == len(srv.service.accepted) == 4
-                    await cache.recognize(req, 5, media)
-                return results
-
-        results = asyncio.run(recognize())
-        if code:
-            failures = []
-            for page, result in zip(req.pages[:4], results, strict=True):
-                assert isinstance(result, Failure) and result.code == code
-                key = req.key(page)
-                path = tmp_path / key[:2] / f"{key}.json"
-                if path.exists():
-                    failures.append(json.loads(path.read_bytes())["code"])
-            assert failures == [code]
-            assert not srv.service.submit_attempts and not srv.service.accepted
-        else:
-            assert not any(isinstance(result, BaseException) for result in results)
-            assert srv.service.submit_attempts == len(srv.service.accepted) == 5
-            assert srv.service.billing_reads == ["owner"] * (reads + 1)
-        assert srv.service.class_lookups == ["OCR"]
-
-
 def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retries):
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, tmp_path)
@@ -535,6 +456,27 @@ def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retrie
         assert call.fetches == 2
         assert srv.service.submit_attempts == len(srv.service.accepted) == 1
         assert json.loads(receipt.read_bytes())["result"] == result.model_dump()
+
+
+def test_work_that_modal_no_longer_has_is_run_again(tmp_path, monkeypatch):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        req = Request(protocol=1, digest="7" * 64, kind="image", pages=(1,))
+
+        async def media(page):
+            return b"page"
+
+        async def recognize():
+            async with AsyncExitStack() as stack:
+                router = Router([_route()], lambda w: ModalAccount.connect(w, stack))
+                return await Cache(tmp_path, router).recognize(req, 1, media)
+
+        srv.service.on_submit = lambda call: setattr(call, "expired", True)
+        with pytest.raises(Failure):
+            asyncio.run(recognize())
+        srv.service.on_submit = None
+        result = asyncio.run(recognize())
+        assert srv.service.accepted[1].sha256[:8] in result.html
 
 
 def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):

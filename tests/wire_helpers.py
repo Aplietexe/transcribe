@@ -5,7 +5,6 @@ import os
 import subprocess
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
@@ -22,22 +21,20 @@ def hello_frame(protocol: int = 1) -> bytes:
             "config_path": "/cfg",
         }
     ).encode()
-    return b"TR01" + len(body).to_bytes(4, "big") + body
+    return b"TR01" + len(body).to_bytes(8, "big") + body
 
 
 def write_workspace_config(
     config_root: Path,
     *,
     workspaces: Sequence[tuple[str, str]] = (("primary", "owner"),),
-    verified_on: str | None = None,
     rules: str = "",
 ) -> Path:
-    day = verified_on or str(datetime.now(UTC).date())
     folder = config_root / "transcribe"
     folder.mkdir(parents=True, exist_ok=True)
     blocks = [
         f'[[workspace]]\nprofile = "{profile}"\nname = "{name}"\n'
-        f"verified_on = {day}\ngrant = 30\nspend_limit = 0\n"
+        "grant = 30\nspend_limit = 0\n"
         for profile, name in workspaces
     ]
     # On a Mac the default host is the real helper on WSL.

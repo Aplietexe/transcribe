@@ -196,7 +196,7 @@ def worker_result(request: Request, entry: Pending, raw: object) -> Result:
     if not isinstance(raw, dict):
         raise Failure(f"invalid worker result for {entry.call}")
     if isinstance(error := raw.get("error"), str):
-        raise Failure(error[:300])
+        raise Failure(error)
     body = dict(raw)
     meta = body.pop("provenance", None)
     try:

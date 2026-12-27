@@ -66,7 +66,7 @@ def test_invalid_rule_path_fails_closed(monkeypatch, path, message):
     assert err.value.code == 77
 
 
-WORKSPACE = '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\n'
+WORKSPACE = '[[workspace]]\nname="a"\nprofile="p"\n'
 
 
 @pytest.mark.parametrize(
@@ -80,12 +80,12 @@ WORKSPACE = '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\n'
         WORKSPACE + "spend_limit=0.0\ngrant=30\n",
         WORKSPACE + "spend_limit=0\ngrant=30.0\n",
         (
-            '[[workspace]]\nname="a"\nprofile="p1"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30\n'
-            '[[workspace]]\nname="a"\nprofile="p2"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30\n'
+            '[[workspace]]\nname="a"\nprofile="p1"\nspend_limit=0\ngrant=30\n'
+            '[[workspace]]\nname="a"\nprofile="p2"\nspend_limit=0\ngrant=30\n'
         ),
         (
-            '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30\n'
-            '[[workspace]]\nname="b"\nprofile="p"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30\n'
+            '[[workspace]]\nname="a"\nprofile="p"\nspend_limit=0\ngrant=30\n'
+            '[[workspace]]\nname="b"\nprofile="p"\nspend_limit=0\ngrant=30\n'
         ),
     ],
 )

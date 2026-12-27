@@ -2,7 +2,6 @@
 
 import asyncio
 import fcntl
-from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -14,10 +13,7 @@ from transcribe.config import Workspace
 from transcribe.host import run
 from transcribe.model import ExitCode, Failure, Layout, Request
 
-TODAY = datetime.now(UTC).date()
-PRIMARY = Workspace(
-    profile="primary", name="owner", verified_on=TODAY, grant=30, spend_limit=0
-)
+PRIMARY = Workspace(profile="primary", name="owner", grant=30, spend_limit=0)
 BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="d" * 64)
 
 

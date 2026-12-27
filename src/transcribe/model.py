@@ -7,7 +7,6 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_valida
 from . import Language
 
 APP = "transcribe-v1"
-MAX_PAGES = 100_000
 OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
 ASR = "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478"
 SPEECH_SETTINGS = (
@@ -50,14 +49,11 @@ class Request(Record):
     protocol: ExactProtocol
     digest: Digest
     kind: Kind
-    pages: tuple[Annotated[int, Field(gt=0)], ...] = Field(
-        min_length=1, max_length=MAX_PAGES
-    )
+    pages: tuple[Annotated[int, Field(gt=0)], ...] = Field(min_length=1)
     audio_format: Literal["flac"] | None = None
     lang: Language = "auto"
     scope: tuple[Token, ...] | None = None
     offset: float = 0
-    duration: float = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def check(self) -> Self:
@@ -67,9 +63,7 @@ class Request(Record):
             raise ValueError("invalid page selection")
         if (self.kind == "speech") != (self.audio_format is not None):
             raise ValueError("only speech requests require FLAC audio")
-        if self.kind != "speech" and (
-            self.lang != "auto" or self.offset or self.duration
-        ):
+        if self.kind != "speech" and (self.lang != "auto" or self.offset):
             raise ValueError("incompatible media options")
         return self
 
@@ -151,18 +145,9 @@ def validate_result(request: Request, result: Result) -> Result:
             raise Failure("unexpected speech result or language")
         if any(b.start < a.start for a, b in zip(result.segments, result.segments[1:])):
             raise Failure("speech segments are out of order")
-        limit = (
-            max(request.duration + 10.0, request.duration * 1.15)
-            if request.duration > 0
-            else None
-        )
         for segment in result.segments:
             if any(b.start < a.start for a, b in zip(segment.words, segment.words[1:])):
                 raise Failure("speech words are out of order")
-            if limit is not None and (
-                segment.end > limit or any(word.end > limit for word in segment.words)
-            ):
-                raise Failure("speech timestamps exceed recording duration")
     elif request.kind == "speech":
         raise Failure("expected speech result")
     return result

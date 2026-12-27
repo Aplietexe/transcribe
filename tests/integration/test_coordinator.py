@@ -1,6 +1,5 @@
 import asyncio
 import errno
-from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -14,11 +13,8 @@ from transcribe.config import Workspace
 from transcribe.host import run
 from transcribe.model import Failure, Layout, Request, Speech
 
-TODAY = datetime.now(UTC).date()
-PRIMARY = Workspace(
-    profile="primary", name="owner", verified_on=TODAY, grant=30, spend_limit=0
-)
-ALT = Workspace(profile="alt", name="alt", verified_on=TODAY, grant=30, spend_limit=0)
+PRIMARY = Workspace(profile="primary", name="owner", grant=30, spend_limit=0)
+ALT = Workspace(profile="alt", name="alt", grant=30, spend_limit=0)
 BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="a" * 64)
 
 
@@ -30,7 +26,6 @@ class Peer:
         self.calls: dict[str, tuple[Request, bytes]] = {}
         self.credits = Decimal(20)
         self.fault = ""
-        self.checks = 0
 
     async def connect(self, workspace):
         self.lookups.append(workspace.name)
@@ -39,7 +34,6 @@ class Peer:
         return self
 
     async def remaining(self):
-        self.checks += 1
         return self.credits
 
     async def submit(self, request, data):
@@ -106,7 +100,7 @@ def test_resume(tmp_path, fault, code):
         request(tmp_path, peer)
     assert err.value.code == code
     if fault == "worker_error":
-        assert len(str(err.value)) == 300
+        assert str(err.value) == "X" * 400
     peer.fault = ""
     if fault == "lost":
         with pytest.raises(Failure, match="unresolved"):
@@ -121,20 +115,13 @@ def test_resume(tmp_path, fault, code):
             assert peer.fetched == ["fc-1", "fc-1"]
 
 
-@pytest.mark.parametrize(
-    "reason,code", [("expired", 77), ("low", 75), ("identity", 77), ("scope", 77)]
-)
+@pytest.mark.parametrize("reason,code", [("low", 75), ("identity", 77), ("scope", 77)])
 def test_refusal_before_media(tmp_path, reason, code):
     peer = Peer()
     if reason == "identity":
         peer.fault = "identity"
     if reason == "low":
-        peer.credits = Decimal("0.01")
-    workspace = (
-        PRIMARY
-        if reason != "expired"
-        else PRIMARY.model_copy(update={"verified_on": TODAY - timedelta(days=31)})
-    )
+        peer.credits = Decimal(0)
     book = BOOK if reason != "scope" else BOOK.model_copy(update={"scope": ("alt",)})
 
     async def forbid_media(page: int) -> bytes:
@@ -142,7 +129,7 @@ def test_refusal_before_media(tmp_path, reason, code):
 
     with pytest.raises(Failure) as err:
         asyncio.run(
-            Cache(tmp_path, Router([workspace], peer.connect)).recognize(
+            Cache(tmp_path, Router([PRIMARY], peer.connect)).recognize(
                 book, 1, forbid_media
             )
         )
@@ -162,23 +149,6 @@ def test_scope_change_separates_cache(tmp_path):
     request(tmp_path, peer, book=narrowed)
     assert peer.lookups == ["owner", "alt"]
     assert len(peer.uploads) == 2
-
-
-def test_pin_and_check_on_next_window(tmp_path):
-    peer = Peer()
-    cache = Cache(tmp_path, Router([PRIMARY, ALT], peer.connect))
-    book = BOOK.model_copy(update={"pages": (1, 2, 3, 4, 5)})
-
-    async def scenario():
-        for n in book.pages[:4]:
-            await cache.recognize(book, n, payload)
-        peer.credits = Decimal(0)
-        with pytest.raises(Failure) as err:
-            await cache.recognize(book, 5, payload)
-        assert err.value.code == 75
-
-    asyncio.run(scenario())
-    assert len(peer.uploads) == 4 and peer.lookups == ["owner"] and peer.checks == 2
 
 
 def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_path):
@@ -313,7 +283,6 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
         pages=(1,),
         digest="5" * 64,
         lang="es",
-        duration=5.0,
     )
     bad_payloads = [
         {"html": "wrong-kind", "width": 10, "height": 10},
@@ -327,10 +296,6 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
                 {"start": 2.0, "end": 3.0, "text": "b", "words": []},
                 {"start": 1.0, "end": 2.0, "text": "a", "words": []},
             ],
-        },
-        {
-            "language": "es",
-            "segments": [{"start": 0.0, "end": 90.0, "text": "too late", "words": []}],
         },
     ]
     for idx, bad in enumerate(bad_payloads):

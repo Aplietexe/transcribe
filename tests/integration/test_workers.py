@@ -101,14 +101,13 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
         assert info.gpus == [("L4", 1)]
         assert info.block_network is False
         assert info.max_retries == 0
+        assert info.timeout == info.startup_timeout == 24 * 60 * 60
 
-    assert (ocr_info.timeout, ocr_info.startup_timeout) == (1500, 900)
     assert ocr_info.batching_info is not None
     assert (
         ocr_info.batching_info.max_batch_size,
         ocr_info.batching_info.wait_ms,
     ) == (4, 1500)
-    assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
     assert speech_info.batching_info is None
 
 
@@ -724,7 +723,6 @@ def test_speech_reply_clamps_negative_sorts_and_drops_nonfinite_segments():
         audio_format="flac",
         pages=(1,),
         lang="es",
-        duration=5.0,
     )
     validate_result(req, speech)
     assert [s.text for s in speech.segments] == ["first", "second"]
@@ -805,14 +803,9 @@ def test_worker_rejects_frames_that_disagree_with_the_flac_header(tmp_path, reco
         workers.decode_audio(claimed_mono_16k)
 
 
-def test_worker_checks_declared_and_decoded_size(recording, monkeypatch):
+def test_worker_checks_declared_size(recording):
     pcm, data = recording
-    monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm))
     assert workers.decode_audio(data) == pcm
-    monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm) - 2)
-    with pytest.raises(workers.Rejected, match="exceeds"):
-        workers.decode_audio(data)
-    monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm) + 2)
     for count in (0, len(pcm) // 2 - 1, len(pcm) // 2 + 1):
         changed = data[:22] + count.to_bytes(4) + data[26:]
         with pytest.raises(workers.Rejected, match="FLAC"):

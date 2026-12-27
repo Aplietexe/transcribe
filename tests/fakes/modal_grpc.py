@@ -77,6 +77,7 @@ class CallRecord:
     generic_result: api_pb2.GenericResult | None = None
     fetch_error: tuple[Status, str] | None = None
     fetches: int = 0
+    expired: bool = False
 
 
 def _provenance(call: CallRecord, settings: str, revision: str) -> dict[str, str]:
@@ -528,6 +529,10 @@ class FakeModalService:
             await asyncio.to_thread(gate.wait, 30.0)
         if record.fetch_error is not None:
             raise GRPCError(*record.fetch_error)
+        if record.expired:
+            await asyncio.sleep(req.timeout)
+            await stream.send_message(api_pb2.FunctionGetOutputsResponse())
+            return
         if record.generic_result is not None:
             result = record.generic_result
         else:

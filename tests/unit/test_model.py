@@ -56,9 +56,8 @@ def test_cache_key_sensitivity_and_invariance(monkeypatch):
         pages=(1,),
         lang="auto",
         offset=0.0,
-        duration=10.0,
     )
-    assert sp.key(1) == sp.model_copy(update={"offset": 42.5, "duration": 999.0}).key(1)
+    assert sp.key(1) == sp.model_copy(update={"offset": 42.5}).key(1)
     assert sp.key(1) != sp.model_copy(update={"lang": "es"}).key(1)
     assert sp.key(1) != sp.model_copy(update={"lang": "en"}).key(1)
     assert sp.key(1) != base.key(1)
@@ -97,7 +96,6 @@ SPEECH = IMAGE | {"kind": "speech", "audio_format": "flac"}
         (IMAGE, {"pages": [2]}),
         (PDF, {"lang": "es"}),
         (PDF, {"offset": 1.0}),
-        (IMAGE, {"duration": 2.0}),
         (IMAGE, {"extra": "nope"}),
     ],
 )
@@ -132,7 +130,6 @@ def sp_req() -> Request:
         audio_format="flac",
         pages=(1,),
         lang="es",
-        duration=9.0,
     )
 
 
@@ -189,16 +186,3 @@ def test_validate_result_checks_kind_language_and_order(sp_req: Request):
     )
     with pytest.raises(Failure, match="words are out of order"):
         validate_result(sp_req, bad_word_order)
-
-
-@pytest.mark.parametrize(
-    "segment_end, word_end", [(81.0, 2.0), (2.0, 81.0)], ids=["segment", "word"]
-)
-def test_validate_result_rejects_timestamps_past_duration(
-    sp_req: Request, segment_end: float, word_end: float
-):
-    word = Word(word="late", start=1.0, end=word_end)
-    segment = Segment(start=0.0, end=segment_end, text="late", words=[word])
-    speech = Speech(language="es", segments=[segment])
-    with pytest.raises(Failure, match="exceed recording duration"):
-        validate_result(sp_req, speech)

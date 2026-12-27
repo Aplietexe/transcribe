@@ -53,7 +53,6 @@ def test_switch_languages_with_silence(tmp_path, live_settings):
                     kind="speech",
                     audio_format="flac",
                     pages=(1,),
-                    duration=duration,
                 )
                 result = await Cache(tmp_path, Router([workspace], connect)).recognize(
                     request, 1, media

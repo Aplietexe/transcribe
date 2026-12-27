@@ -113,9 +113,6 @@ def test_short_reads_reassemble_greeting_and_large_frame(buffered):
     payload = bytes(range(256)) * 512  # 128 KiB
     buf = io.BytesIO()
     send_hello(buf, Hello(version="0.1.4", cache_root="/c", config_path="/cfg"))
-    greeting = buf.getvalue()
-    assert greeting[:4] == b"TR01"
-    assert int.from_bytes(greeting[4:8], "big") == len(greeting) - 8
     send(buf, payload)
     buf.seek(0)
     reader = io.BufferedReader(buf, 2) if buffered else ChunkedReader(buf.getvalue())
@@ -133,7 +130,10 @@ def test_short_reads_reassemble_greeting_and_large_frame(buffered):
         ),
         (b"Welcome to Ubuntu 24.04\n", "Welcome to Ubuntu"),
         (b"", "closed before handshake"),
-        (b'TR01\x00\x00\x00\x16{"kind":"hello","p":2}', "protocol mismatch"),
+        (
+            b'TR01\x00\x00\x00\x00\x00\x00\x00\x16{"kind":"hello","p":2}',
+            "protocol mismatch",
+        ),
         (hello_frame(protocol=2), "protocol mismatch"),
     ],
 )

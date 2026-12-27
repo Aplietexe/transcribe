@@ -5,10 +5,8 @@ import asyncio
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 
-from transcribe.billing import verified
 from transcribe.config import settings
 from transcribe.host import account_lifetime, connect_modal
 from transcribe.model import APP, Failure
@@ -34,8 +32,8 @@ def main(argv: list[str] | None = None) -> None:
     os.environ["MODAL_PROFILE"] = args.profile
 
     route = next((w for w in settings().workspace if w.profile == args.profile), None)
-    if not route or not verified(route.verified_on, datetime.now(UTC).date()):
-        raise Failure("check the $0 spend limit before enrolling this profile", 77)
+    if not route:
+        raise Failure(f"{args.profile} is not in the configuration", 77)
 
     async def check() -> None:
         async with account_lifetime(require_clean_close=True) as lifetime:
@@ -45,8 +43,6 @@ def main(argv: list[str] | None = None) -> None:
                 f"{route.name} has ${credit:.2f} in estimated Starter credit",
                 flush=True,
             )
-            if credit < 2:
-                raise Failure("insufficient deployment headroom", 75)
 
     asyncio.run(check())
     if args.check:

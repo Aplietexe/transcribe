@@ -2,7 +2,6 @@ import asyncio
 import fcntl
 import signal
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from decimal import Decimal
 from multiprocessing import get_context
 from unittest.mock import patch
@@ -71,7 +70,6 @@ def actor(root, pages, stop, pipe, fail_mode=None):
     workspace = Workspace(
         profile="primary",
         name="one",
-        verified_on=datetime.now(UTC).date(),
         grant=30,
         spend_limit=0,
     )
