@@ -196,7 +196,8 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
 @contextmanager
 def open_image(path: Path) -> Generator[Image.Image]:
     try:
-        with Image.open(path, formats=IMAGES) as image:
+        # Pillow's TIFF mmap path uses the rotated size to read unrotated rows.
+        with path.open("rb") as source, Image.open(source, formats=IMAGES) as image:
             yield image
     except UnidentifiedImageError:
         raise
