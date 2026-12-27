@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import modal
 import pytest
+from modal._partial_function import _find_callables_for_obj, _PartialFunctionFlags
 from PIL import Image
 
 from transcribe.model import (
@@ -102,6 +103,24 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
     ) == (4, 1500)
     assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
     assert speech_info.batching_info is None
+
+
+@pytest.mark.parametrize("worker", [workers.OCR, workers.Speech])
+def test_restores_get_distinct_worker_ids(worker, capsys):
+    cls = worker._get_user_cls()
+    assert _find_callables_for_obj(cls(), _PartialFunctionFlags.ENTER_PRE_SNAPSHOT)
+    for _ in range(2):
+        instance = cls()
+        hooks = _find_callables_for_obj(
+            instance, _PartialFunctionFlags.ENTER_POST_SNAPSHOT
+        )
+        for hook in hooks.values():
+            hook()
+        assert instance.worker
+        if worker is workers.OCR:
+            assert instance.batches == 0
+    first, second = logged(capsys)
+    assert first["worker"] != second["worker"]
 
 
 def test_app_imports_without_gpu_libraries():
