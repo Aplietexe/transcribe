@@ -405,7 +405,12 @@ ocr_image = (
     .uv_sync(str(HERE / "ocr"), uv_version=UV)
     .run_function(bake_ocr, env=BAKE_ENV)
     .env(
-        OFFLINE | {"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "VLLM_NO_USAGE_STATS": "1"}
+        OFFLINE
+        | {
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            "VLLM_NO_USAGE_STATS": "1",
+            "VLLM_HOST_IP": "127.0.0.1",
+        }
     )
 )
 speech_image = (
@@ -423,6 +428,8 @@ class _WorkerConfig(TypedDict):
     min_containers: int
     max_containers: int
     retries: int
+    enable_memory_snapshot: bool
+    experimental_options: dict[str, bool]
 
 
 WORKER: _WorkerConfig = {
@@ -431,6 +438,8 @@ WORKER: _WorkerConfig = {
     "min_containers": 0,
     "max_containers": 1,
     "retries": 0,
+    "enable_memory_snapshot": True,
+    "experimental_options": {"enable_gpu_snapshot": True},
 }
 app = modal.App(APP)
 
@@ -444,7 +453,7 @@ app = modal.App(APP)
     **WORKER,
 )
 class OCR:
-    @modal.enter()
+    @modal.enter(snap=True)
     def load(self):
         started = time.monotonic()
         import torch  # ty: ignore[import-not-found]
@@ -489,14 +498,14 @@ class OCR:
                 image = image.resize(size, Image.Resampling.LANCZOS)
             return scale_to_fit(image)
 
-        def generate(images, attempt):
+        def generate(images, attempt, max_tokens=MAX_TOKENS):
             sampling = (
-                SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, seed=0)
+                SamplingParams(temperature=0.0, max_tokens=max_tokens, seed=0)
                 if attempt == 0
                 else SamplingParams(
                     temperature=min(0.2 * attempt, 0.8),
                     top_p=0.95,
-                    max_tokens=MAX_TOKENS,
+                    max_tokens=max_tokens,
                     seed=attempt,
                 )
             )
@@ -515,18 +524,23 @@ class OCR:
                 len(text) > 50 and detect_repeat_token(text, cut_from_end=50)
             )
 
+        with Image.new("RGB", (512, 512), "white") as page:
+            generate([prepare(page)], 0, max_tokens=2)
         self.engine = prepare, generate, looping
-        self.worker = uuid.uuid4().hex[:8]
-        self.batches = 0
         emit(
             {
-                "event": "ready",
-                "worker": self.worker,
+                "event": "loaded",
                 "model": OCR_ID,
                 "device": torch.cuda.get_device_name(),
                 "seconds": round(time.monotonic() - started, 3),
             }
         )
+
+    @modal.enter()
+    def ready(self):
+        self.worker = uuid.uuid4().hex[:8]
+        self.batches = 0
+        emit({"event": "ready", "worker": self.worker, "model": OCR_ID})
 
     @modal.batched(max_batch_size=OCR_BATCH, wait_ms=OCR_WAIT_MS)
     def recognize(self, units: list[dict]) -> list[dict]:
@@ -548,7 +562,7 @@ class OCR:
     **WORKER,
 )
 class Speech:
-    @modal.enter()
+    @modal.enter(snap=True)
     def load(self):
         started = time.monotonic()
         import numpy as np  # ty: ignore[import-not-found]
@@ -565,16 +579,19 @@ class Speech:
             return audio
 
         self.engine = speech_handlers(asr, whisperx, samples)
-        self.worker = uuid.uuid4().hex[:8]
         emit(
             {
-                "event": "ready",
-                "worker": self.worker,
+                "event": "loaded",
                 "model": ASR_ID,
                 "device": torch.cuda.get_device_name(),
                 "seconds": round(time.monotonic() - started, 3),
             }
         )
+
+    @modal.enter()
+    def ready(self):
+        self.worker = uuid.uuid4().hex[:8]
+        emit({"event": "ready", "worker": self.worker, "model": ASR_ID})
 
     @modal.method()
     def recognize(self, unit: dict) -> dict:

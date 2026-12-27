@@ -51,6 +51,8 @@ spend_limit = 0
 
 Use `uv run --locked --extra host python scripts/deploy.py my-profile --check` to check identity and credit. Remove `--check` to deploy the two L4 workers. Deployments and tests consume resources. Each class scales down to zero. The model weights load offline. The worker needs network access to retrieve inputs from Modal's temporary blob storage. This command never edits billing settings. Other applications share each account's limit. Usage estimates can lag, and storage can continue to accrue.
 
+Both workers use [Modal GPU memory snapshots](https://modal.com/docs/guide/memory-snapshots), an alpha feature. The first calls after a deploy can still take several minutes while Modal captures the loaded models. Check the startup log for each container. A full start logs `loaded` followed by `ready`. A restored worker logs only `ready`.
+
 The Spanish aligner uses [VoxPopuli Spanish weights distributed by torchaudio under CC BY-NC 4.0](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
 
 ## Restrict a project
