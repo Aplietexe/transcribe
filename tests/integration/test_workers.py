@@ -197,9 +197,12 @@ def test_ocr_bounds_resizes_before_chandra_fits_the_page(monkeypatch):
         ratio = size[0] / size[1]
         assert fitted.width / fitted.height == pytest.approx(ratio, rel=0.01)
 
-    fit.side_effect = lambda image: Image.new("RGB", (34580, 168))
-    [reply] = worker.recognize.local([{"data": png(190, 1), "lang": "auto"}])
-    assert "aspect ratio" in reply["error"]
+    fit.side_effect = lambda image: Image.new("RGB", (33628, 168))
+    [reply] = worker.recognize.local([{"data": png(1672, 9), "lang": "auto"}])
+    assert reply["html"] == "ok"
+    [request] = generate.call_args.args[0]
+    image = request["multi_modal_data"]["image"]
+    assert image.width / image.height == pytest.approx(1672 / 9, rel=0.01)
 
 
 class Pages:
