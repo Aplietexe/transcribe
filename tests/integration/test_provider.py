@@ -421,7 +421,7 @@ def test_local_deserialization_execution_error_is_not_terminal():
 
 
 @pytest.mark.parametrize(
-    "change,code", [("expired", 77), ("depleted", 75), ("funded", 0)]
+    "change,code", [("expired", 77), ("depleted", 75), ("charged", 77), ("funded", 0)]
 )
 def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
     with FakeModalServer(tmp_path) as srv:
@@ -434,10 +434,17 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
                 return TODAY + timedelta(days=1)
             return TODAY
 
+        def clock():
+            if change != "expired" and srv.service.class_lookups:
+                return 60.0
+            return 0.0
+
         async def media(page):
             assert srv.service.billing_reads == ["owner"]
             if change == "depleted":
                 srv.service.workspaces["owner"].adjustments["Credits"] = "-30"
+            if change == "charged":
+                srv.service.workspaces["owner"].billed_cost = "0.01"
             return b"image"
 
         async def recognize():
@@ -446,7 +453,7 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
                     [route],
                     lambda w: ModalAccount.connect(w, stack),
                     today=today,
-                    clock=lambda: 60.0 if srv.service.class_lookups else 0.0,
+                    clock=clock,
                 )
                 return await Cache(tmp_path, router).recognize(req, 1, media)
 
