@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -41,13 +42,13 @@ class MultiWorkspaceLedger:
             "alt": Decimal("25.00"),
         }
         self.fault: str = "ok"
-        self.accepted_per_key: dict[str, list[tuple[str, str]]] = {}
+        self.accepted_per_key = defaultdict[str, list[tuple[str, str]]](list)
         self.rejected_per_key: Counter[str] = Counter()
         self.terminal_per_key: Counter[str] = Counter()
         self.calls: dict[str, tuple[str, Request, bytes, str]] = {}
         self._seq = 0
 
-    def account_for(self, workspace: Workspace) -> _WorkspaceAccount:
+    async def account_for(self, workspace: Workspace) -> _WorkspaceAccount:
         return _WorkspaceAccount(self, workspace.name)
 
 
@@ -70,7 +71,7 @@ class _WorkspaceAccount:
         self.ledger._seq += 1
         call_id = f"fc-{self.ledger._seq}"
         self.ledger.calls[call_id] = (self.name, request, data, key)
-        self.ledger.accepted_per_key.setdefault(key, []).append((self.name, call_id))
+        self.ledger.accepted_per_key[key].append((self.name, call_id))
         if self.ledger.fault == "lost_submit":
             raise ConnectionError("lost reply after acceptance")
         return call_id
@@ -98,6 +99,12 @@ SESSION_SCOPES: dict[int, tuple[str, ...] | None] = {
 }
 
 
+@dataclass
+class Session:
+    cache: Cache
+    eligible: set[str]
+
+
 class Histories(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
@@ -113,7 +120,7 @@ class Histories(RuleBasedStateMachine):
         # "absent" | "unresolved" | ("pending", ws, call_id) | "failed" | ("complete", marker)
         self.model_state: dict[str, str | tuple[str, ...]] = {}
         self.requests: dict[str, tuple[Request, bytes]] = {}
-        self.sessions = {sid: self._fresh_cache() for sid in SESSION_SCOPES}
+        self.sessions = {sid: self._fresh_session() for sid in SESSION_SCOPES}
 
     def _workspaces(self) -> list[Workspace]:
         return [
@@ -133,17 +140,16 @@ class Histories(RuleBasedStateMachine):
             ),
         ]
 
-    def _fresh_cache(self) -> Cache:
-        async def connect(w: Workspace):
-            return self.ledger.account_for(w)
-
+    def _fresh_session(self) -> Session:
+        workspaces = self._workspaces()
         router = Router(
-            self._workspaces(),
-            connect,
+            workspaces,
+            self.ledger.account_for,
             today=lambda: BASE_DAY,
             clock=lambda: self.mono,
         )
-        return Cache(Path(self.root.name), router)
+        eligible = {w.name for w in workspaces if w.verified_on == BASE_DAY}
+        return Session(Cache(Path(self.root.name), router), eligible)
 
     def teardown(self) -> None:
         with self.root, self.runner:
@@ -155,13 +161,13 @@ class Histories(RuleBasedStateMachine):
             for key, (req, raw) in self.requests.items():
                 if self.model_state.get(key) == "unresolved":
                     continue
-                self._run_request(self._fresh_cache(), req, raw, "ok")
+                self._run_request(self._fresh_session(), req, raw, "ok")
                 assert self.model_state[key] == ("complete", raw.decode())
             self.never_submits_twice_without_definitive_failure()
 
     def _run_request(
         self,
-        cache: Cache,
+        session: Session,
         req: Request,
         raw: bytes,
         fault: str,
@@ -172,17 +178,19 @@ class Histories(RuleBasedStateMachine):
         key = req.key(unit_page)
         marker = raw.decode()
         prev = self.model_state.get(key, "absent")
-        before_accepted = len(self.ledger.accepted_per_key.get(key, []))
+        accepted = self.ledger.accepted_per_key[key]
+        before_accepted = len(accepted)
         before_rejected = self.ledger.rejected_per_key[key]
+        new_work = prev in ("absent", "failed")
 
         async def media(_p: int) -> bytes:
             return raw
 
         try:
-            res = self.runner.run(cache.recognize(req, unit_page, media))
+            res = self.runner.run(session.cache.recognize(req, unit_page, media))
         except Failure as exc:
             event(f"{event_prefix}failure:{fault}:code={exc.code}")
-            after_accepted = len(self.ledger.accepted_per_key.get(key, []))
+            after_accepted = len(accepted)
             after_rejected = self.ledger.rejected_per_key[key]
             if prev == "unresolved":
                 assert after_accepted == before_accepted
@@ -200,7 +208,7 @@ class Histories(RuleBasedStateMachine):
                 else:
                     assert fault == "fetch_disconnect" and "retrieve" in str(exc)
             elif after_accepted > before_accepted:
-                ws, cid = self.ledger.accepted_per_key[key][-1]
+                ws, cid = accepted[-1]
                 if fault == "lost_submit":
                     self.model_state[key] = "unresolved"
                 elif fault in ("fetch_terminal", "worker_error"):
@@ -214,6 +222,12 @@ class Histories(RuleBasedStateMachine):
             elif after_rejected > before_rejected:
                 assert fault == f"not_submitted_{exc.code}"
                 self.model_state[key] = "failed"
+            elif fault == "ok":
+                assert not any(
+                    self.ledger.credits[name] > 0
+                    and (req.scope is None or name in req.scope)
+                    for name in session.eligible
+                ), f"funded request {key} unexpectedly refused: {exc}"
         else:
             assert prev != "unresolved"
             event(f"{event_prefix}success:{prev if isinstance(prev, str) else prev[0]}")
@@ -222,9 +236,15 @@ class Histories(RuleBasedStateMachine):
                 assert res.html == marker
             else:
                 assert isinstance(res, Speech) and res.segments[0].text == marker
-            if isinstance(prev, tuple) and prev[0] in ("complete", "pending"):
-                assert len(self.ledger.accepted_per_key.get(key, [])) == before_accepted
+            assert len(accepted) == before_accepted + int(new_work)
             self.model_state[key] = ("complete", marker)
+
+        if len(accepted) > before_accepted:
+            workspace, _ = accepted[-1]
+            assert workspace in session.eligible
+            session.eligible = {workspace}
+        if new_work and (len(accepted) == before_accepted or fault == "lost_submit"):
+            session.eligible.clear()
 
     @precondition(lambda self: bool(self.requests))
     @rule(
@@ -311,11 +331,14 @@ class Histories(RuleBasedStateMachine):
         self.ledger.credits["alt"] = alt_credit
         self.owner_verified_day = owner_verified
         self.mono += advance_sec
-        self.sessions[sid] = self._fresh_cache()
+        self.sessions[sid] = self._fresh_session()
 
     @invariant()
     def never_submits_twice_without_definitive_failure(self):
         for key, accepted in self.ledger.accepted_per_key.items():
+            scope = self.requests[key][0].scope
+            for workspace, _ in accepted:
+                assert scope is None or workspace in scope
             terminal = self.ledger.terminal_per_key[key]
             assert len(accepted) <= 1 + terminal, (
                 f"duplicate submission for {key}: accepted={accepted}, terminal={terminal}"
@@ -327,6 +350,7 @@ class Histories(RuleBasedStateMachine):
                 assert disk is None
             elif st_val == "unresolved":
                 assert isinstance(disk, Pending) and disk.call is None
+                assert disk.workspace == self.ledger.accepted_per_key[key][-1][0]
             elif isinstance(st_val, tuple) and st_val[0] == "pending":
                 assert (
                     isinstance(disk, Pending)
