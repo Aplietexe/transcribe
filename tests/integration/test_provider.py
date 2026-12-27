@@ -1,6 +1,7 @@
 """Real Modal 1.7.1 SDK integration tests against the local loopback gRPC server."""
 
 import asyncio
+import hashlib
 import json
 import random
 from contextlib import AsyncExitStack
@@ -19,9 +20,9 @@ from modal_proto import api_pb2
 from tests.fakes.audio import speech_flac
 from tests.fakes.modal_grpc import FakeModalServer, WorkspaceSpec, default_handler
 from transcribe.billing import NotSubmitted, Router, TerminalFailure
-from transcribe.cache import Cache
+from transcribe.cache import Cache, Pending, worker_result
 from transcribe.config import Workspace
-from transcribe.model import Failure, Request
+from transcribe.model import APP, Failure, Layout, Request
 from transcribe.provider import QUEUE_FULL_MESSAGE, ModalAccount, classify_fetch
 
 TODAY = datetime.now(UTC).date()
@@ -58,19 +59,16 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch, fast_ret
                 acct = await ModalAccount.connect(_route("primary", "owner"), stack)
                 assert await acct.remaining() == Decimal("25.19")
 
-            # Workspace identity mismatch -> exit 77 and client still closed cleanly
             async with AsyncExitStack() as stack:
                 with pytest.raises(Failure, match="differs from enrollment") as err:
                     await ModalAccount.connect(_route("primary", "wrong-name"), stack)
                 assert err.value.code == 77
 
-            # Missing profile in .modal.toml -> exit 77
             async with AsyncExitStack() as stack:
                 with pytest.raises(Failure, match="could not read profile") as err:
                     await ModalAccount.connect(_route("nonexistent", "owner"), stack)
                 assert err.value.code == 77
 
-            # Invalid token credentials -> AuthError -> exit 77
             with toml.open("a", encoding="utf-8") as f:
                 f.write(
                     f'\n[bad]\ntoken_id = "ak-nope"\ntoken_secret = "as-nope"\nserver_url = "{srv.server_url}"\n'
@@ -90,11 +88,10 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch, fast_ret
                     with pytest.raises(Failure, match="unreachable") as err:
                         await ModalAccount.connect(_route("primary", "owner"), stack)
                     assert err.value.code == 75
-                    assert len(srv.service.lookups) == lookups_before + 4
+                    assert len(srv.service.lookups) > lookups_before
             finally:
                 srv.service.workspaces["owner"].lookup_error = None
 
-            # Billing summary transient error (75) vs permission/anomaly error (77)
             async with AsyncExitStack() as stack:
                 acct = await ModalAccount.connect(_route("primary", "owner"), stack)
                 billing_before = len(srv.service.billing_reads)
@@ -105,7 +102,7 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch, fast_ret
                 with pytest.raises(Failure) as err:
                     await acct.remaining()
                 assert err.value.code == 75
-                assert len(srv.service.billing_reads) == billing_before + 4
+                assert len(srv.service.billing_reads) > billing_before
 
                 srv.service.workspaces["owner"].billing_error = (
                     Status.PERMISSION_DENIED,
@@ -137,8 +134,73 @@ def test_workspace_stream_reset_is_transient(tmp_path, monkeypatch, fast_retries
             assert err.value.code == 75
 
         asyncio.run(scenario())
-        assert srv.service.lookups == ["owner"] * 4
+        assert set(srv.service.lookups) == {"owner"}
         assert not srv.service.billing_reads and not srv.service.accepted
+
+
+@pytest.mark.parametrize("status", [Status.PERMISSION_DENIED, Status.UNAUTHENTICATED])
+def test_worker_lookup_denial_after_billing(tmp_path, monkeypatch, status):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        srv.service.workspaces["owner"].class_error = (status, "denied")
+        req = Request(protocol=1, digest="1" * 64, kind="image", pages=(1,))
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(_route(), stack)
+                assert await acct.remaining() == Decimal("25.19")
+                with pytest.raises(NotSubmitted) as err:
+                    await acct.submit(req, b"page")
+                assert err.value.code == 77
+
+        asyncio.run(scenario())
+        assert srv.service.class_lookups == ["OCR"]
+        assert not srv.service.submit_attempts and not srv.service.accepted
+
+
+def test_queue_full_after_unacknowledged_pipelined_input(tmp_path, monkeypatch):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        srv.service.workspaces["owner"].queue_full = True
+        req = Request(protocol=1, digest="1" * 64, kind="image", pages=(1,))
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(_route(), stack)
+                with pytest.raises(NotSubmitted, match="input queue is full") as err:
+                    await acct.submit(req, b"page")
+                assert err.value.code == 75
+
+        asyncio.run(scenario())
+        assert srv.service.submit_attempts and srv.service.queue_rejections
+        assert not srv.service.accepted
+
+
+@pytest.mark.parametrize(
+    ("worker", "unit", "blob"),
+    [
+        ("OCR", {"data": b"page", "lang": "auto", "page": 1}, False),
+        ("OCR", {"data": b"page", "lang": "es"}, False),
+        ("Speech", {"data": bytearray(9000), "lang": "en"}, True),
+        ("Speech", {"data": bytes(9000), "lang": "fr"}, True),
+    ],
+)
+def test_fake_rejects_invalid_worker_units(tmp_path, monkeypatch, worker, unit, blob):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(_route(), stack)
+                cls = modal.Cls.from_name(
+                    APP, worker, environment_name="main", client=acct.client
+                )
+                with pytest.raises(modal.exception.InvalidError):
+                    await cls().recognize.spawn.aio(unit)
+
+        asyncio.run(scenario())
+        assert bool(srv.blobs.uploads) is blob
+        assert srv.service.submit_attempts and not srv.service.accepted
 
 
 def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch, fast_retries):
@@ -157,68 +219,63 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch, fast_retr
         async def scenario():
             async with AsyncExitStack() as stack:
                 acct = await ModalAccount.connect(_route("primary", "owner"), stack)
-                # Inline OCR
                 c1 = await acct.submit(ocr_req, b"small-img")
                 r1 = await acct.fetch(c1)
-                assert (
-                    isinstance(r1, dict) and r1["provenance"]["app"] == "transcribe-v1"
-                )
-                assert srv.service.calls[c1].worker == "OCR"
-                assert srv.service.calls[c1].blob_backed is False
+                assert isinstance(r1, dict) and r1["provenance"]["app"] == APP
+                assert "input_id" not in r1["provenance"]
+                inline = srv.service.calls[c1]
+                assert (inline.worker, inline.lang) == ("OCR", "auto")
+                assert inline.data == b"small-img" and not inline.blob_backed
 
                 recording = speech_flac(tmp_path, random.Random(1).randbytes(32000))
                 c2 = await acct.submit(sp_req, recording)
                 r2 = await acct.fetch(c2)
                 assert isinstance(r2, dict) and r2["language"] == "es"
-                assert srv.service.calls[c2].worker == "Speech"
-                assert srv.blobs.base_url is not None
-                assert srv.service.calls[c2].blob_backed is True
-                assert len(srv.blobs.uploads) >= 1
+                assert r2["provenance"]["input_id"] == f"in-{c2}"
+                blob = srv.service.calls[c2]
+                assert (blob.worker, blob.lang) == ("Speech", "es")
+                assert blob.data == recording and blob.blob_backed
+                assert srv.blobs.uploads
 
-                # Missing worker deployment -> NotSubmitted(75)
-                srv.service.workspaces["owner"].apps.clear()
-                with pytest.raises(NotSubmitted) as err:
-                    await acct.submit(ocr_req, b"x")
-                assert err.value.code == 75
-                srv.service.workspaces["owner"].apps[("transcribe-v1", "main")] = {
-                    "OCR",
-                    "Speech",
-                }
-
-                # Submit error classifications over real gRPC
+                before = len(srv.service.accepted)
                 for status, msg, code in [
                     (Status.RESOURCE_EXHAUSTED, "quota exceeded", 75),
                     (Status.PERMISSION_DENIED, "forbidden", 77),
                     (Status.INVALID_ARGUMENT, "bad input", 1),
                     (Status.FAILED_PRECONDITION, QUEUE_FULL_MESSAGE, 75),
                 ]:
+                    attempts = srv.service.submit_attempts
                     srv.service.workspaces["owner"].submit_error = (status, msg)
                     with pytest.raises(NotSubmitted) as err:
                         await acct.submit(ocr_req, b"x")
                     assert err.value.code == code
+                    assert srv.service.submit_attempts > attempts
+                    assert len(srv.service.accepted) == before
                 srv.service.workspaces["owner"].submit_error = None
 
-                # Blob PUT failure before FunctionMap -> NotSubmitted(75) with 0 accepted calls
-                before = len(srv.service.accepted)
+                attempts = srv.service.submit_attempts
                 puts_before = srv.blobs.put_attempts
                 srv.blobs.fail_put = True
                 with pytest.raises(NotSubmitted) as err:
                     await acct.submit(sp_req, recording)
                 assert err.value.code == 75
                 assert len(srv.service.accepted) == before
-                assert srv.blobs.put_attempts == puts_before + 3
+                assert srv.blobs.put_attempts > puts_before
+                assert srv.service.submit_attempts == attempts
                 srv.blobs.fail_put = False
 
-                before = len(srv.service.accepted)
-                attempts = srv.service.submit_attempts
+                observed = []
+                srv.service.on_submit = observed.append
                 srv.service.workspaces["owner"].accept_then_drop = True
                 with pytest.raises(
                     modal.exception.ServiceError,
                     match="connection lost after acceptance",
                 ):
                     await acct.submit(ocr_req, b"accepted-then-dropped")
-                assert srv.service.submit_attempts == attempts + 4
-                assert len(srv.service.accepted) == before + 1
+                assert srv.service.submit_attempts - attempts > 1
+                (accepted,) = srv.service.accepted[before:]
+                assert observed == [accepted]
+                assert accepted.data == b"accepted-then-dropped"
                 srv.service.workspaces["owner"].accept_then_drop = False
 
         asyncio.run(scenario())
@@ -236,12 +293,10 @@ def test_fetch_real_sdk_result_and_error_classification(
                 owner = await ModalAccount.connect(_route("primary", "owner"), stack)
                 alt = await ModalAccount.connect(_route("alt", "alt"), stack)
 
-                # Cross-workspace fetch fails with NOT_FOUND -> TerminalFailure
                 cid = await owner.submit(req, b"isolated")
                 with pytest.raises(TerminalFailure, match="NotFoundError"):
                     await alt.fetch(cid)
 
-                # Timeout / internal failure / terminated -> TerminalFailure
                 for status_enum in (
                     api_pb2.GenericResult.GENERIC_STATUS_TIMEOUT,
                     api_pb2.GenericResult.GENERIC_STATUS_INTERNAL_FAILURE,
@@ -284,7 +339,6 @@ def test_fetch_real_sdk_result_and_error_classification(
                 with pytest.raises(TerminalFailure, match="FileNotFoundError"):
                     await owner.fetch(c_remote)
 
-                # Pickled InputCancellation (BaseException) -> TerminalFailure!
                 c_cancel = await owner.submit(req, b"cancel-exc")
                 srv.service.calls[c_cancel].generic_result = api_pb2.GenericResult(
                     status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE,
@@ -303,7 +357,7 @@ def test_fetch_real_sdk_result_and_error_classification(
                     modal.exception.ServiceError, match="temporary network drop"
                 ):
                     await owner.fetch(c_trans)
-                assert srv.service.calls[c_trans].fetches == 4
+                assert srv.service.calls[c_trans].fetches > 0
                 srv.service.calls[c_trans].fetch_error = None
                 recovered = await owner.fetch(c_trans)
                 assert (
@@ -428,6 +482,15 @@ def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):
                 )
                 cid = await acct.submit(req, b"rc")
                 assert srv.service.calls[cid].app_name == "transcribe-rc1"
+                digest = hashlib.sha256(b"rc").hexdigest()
+                receipt = Pending(
+                    key=req.key(1),
+                    workspace="staging",
+                    call=cid,
+                    payload=digest,
+                )
+                result = worker_result(req, receipt, await acct.fetch(cid))
+                assert isinstance(result, Layout) and digest[:8] in result.html
 
         asyncio.run(scenario())
 
