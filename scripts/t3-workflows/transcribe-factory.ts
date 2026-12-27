@@ -194,19 +194,13 @@ const isRule3HardStopPath = (file: string): boolean =>
   GOVERNANCE_BASENAMES.has(NodePath.posix.basename(file));
 
 const FEATURE_BY_FILE = new Map<string, FeatureIdValue>([
-  ["src/transcribe/billing.py", "billing-and-policy"],
-  ["src/transcribe/config.py", "billing-and-policy"],
   ["tests/unit/test_billing.py", "billing-and-policy"],
   ["tests/unit/test_config.py", "billing-and-policy"],
-  ["src/transcribe/cache.py", "cache-and-dedup"],
-  ["src/transcribe/model.py", "cache-and-dedup"],
   ["tests/unit/test_model.py", "cache-and-dedup"],
   ["tests/integration/test_coordinator.py", "cache-and-dedup"],
   ["tests/integration/test_histories.py", "cache-and-dedup"],
   ["tests/integration/test_races.py", "cache-and-dedup"],
   ["tests/integration/test_schedules.py", "cache-and-dedup"],
-  ["src/transcribe/wire.py", "wire-and-clients"],
-  ["src/transcribe/host.py", "wire-and-clients"],
   ["src/transcribe/cli.py", "wire-and-clients"],
   ["tests/unit/test_cli.py", "wire-and-clients"],
   ["tests/integration/test_transport.py", "wire-and-clients"],
@@ -215,8 +209,6 @@ const FEATURE_BY_FILE = new Map<string, FeatureIdValue>([
   ["src/transcribe/render.py", "media-and-rendering"],
   ["tests/unit/test_render.py", "media-and-rendering"],
   ["tests/integration/test_media.py", "media-and-rendering"],
-  ["src/transcribe/provider.py", "provider-and-workers"],
-  ["scripts/deploy.py", "provider-and-workers"],
   ["tests/fakes/modal_grpc.py", "provider-and-workers"],
   ["tests/unit/test_contracts.py", "provider-and-workers"],
   ["tests/integration/test_worker_contracts.py", "provider-and-workers"],
@@ -224,11 +216,6 @@ const FEATURE_BY_FILE = new Map<string, FeatureIdValue>([
   ["tests/integration/test_workers.py", "provider-and-workers"],
   ["tests/integration/test_deploy.py", "provider-and-workers"],
 ]);
-
-const FEATURE_BY_PREFIX: ReadonlyArray<readonly [string, FeatureIdValue]> = [
-  ["workers/", "provider-and-workers"],
-  ["tests/eval/", "quality-replay"],
-];
 
 type FileAudit = {
   readonly tierFloor: RiskTierValue;
@@ -258,9 +245,7 @@ const auditChangedFiles = (
   const features = new Set<FeatureIdValue>();
   let needsFullFallback = false;
   for (const file of changedFiles) {
-    const feature =
-      FEATURE_BY_FILE.get(file) ??
-      FEATURE_BY_PREFIX.find(([prefix]) => file.startsWith(prefix))?.[1];
+    const feature = file.startsWith("tests/eval/") ? "quality-replay" : FEATURE_BY_FILE.get(file);
     if (feature !== undefined) features.add(feature);
     else if (isTier2Path(file)) needsFullFallback = true;
   }
@@ -284,15 +269,19 @@ const auditChangedFiles = (
   };
 };
 
-const buildVerifyCommand = (
+const EXTENDED = "scripts/vm --extended";
+
+const verificationCommands = (
   tier: RiskTierValue,
   features: ReadonlyArray<FeatureIdValue>,
   needsFullFallback: boolean,
-): string => {
-  if (tier === "tier3") return "scripts/vm --extended";
-  if (tier !== "tier2") return "scripts/vm --fast";
-  if (!needsFullFallback && features.length === 1) return `scripts/vm --feature ${features[0]}`;
-  return "scripts/vm --full";
+): ReadonlyArray<string> => {
+  if (tier === "tier3") return [EXTENDED];
+  const fullSuite = ["scripts/vm --full", EXTENDED];
+  if (tier === "tier2" && !needsFullFallback && features.length === 1) {
+    return [`scripts/vm --feature ${features[0]}`, ...fullSuite];
+  }
+  return fullSuite;
 };
 
 const GOVERNANCE_BASENAME_GLOBS = Array.from(GOVERNANCE_BASENAMES, (name) => `**/${name}`);
@@ -331,7 +320,7 @@ const readPrSnapshot = (
       mergeability: detail.mergeability,
       baseBranch: detail.baseBranch,
       baseComparison: detail.baseComparison ?? "unknown",
-      headSha: detail.headSha ?? null,
+      headSha: detail.headSha && /^[0-9a-f]{40}$/iu.test(detail.headSha) ? detail.headSha : null,
       behindBy: detail.behindBy ?? null,
     })),
   );
@@ -369,7 +358,7 @@ const readPrChangedFiles = (
 const transcribeFactory = workflow(
   "transcribe-factory",
   {
-    version: 1,
+    version: 2,
     payload: FactoryPayload,
     asks: {
       merge: "Approve merge to main?",
@@ -442,7 +431,7 @@ const transcribeFactory = workflow(
         if (!initPr.headSha) {
           return {
             outcome: "stop" as const,
-            reason: "forge did not report PR headSha after implement",
+            reason: "forge did not report a valid PR headSha after implement",
           };
         }
 
@@ -458,13 +447,13 @@ const transcribeFactory = workflow(
         let currentHeadSha = initPr.headSha;
         let lastVerifier: typeof VerifierResult.Type | null = null;
         let lastAuditor: typeof AuditorResult.Type | null = null;
-        let priorProofFeedback: string | null = null;
+        let priorProofFeedback = "";
 
         for (let round = 1; round <= MAX_REVIEW_ROUNDS; round++) {
           const combinedFeatures = Array.from(
             new Set<FeatureIdValue>([...fileAudit.derivedFeatures, ...impl.value.affectedFeatures]),
           );
-          const verifyCmd = buildVerifyCommand(
+          const commands = verificationCommands(
             effectiveTier,
             combinedFeatures,
             fileAudit.needsFullFallback,
@@ -493,11 +482,12 @@ const transcribeFactory = workflow(
               `1. Fetch origin and checkout ${currentHeadSha} (detached HEAD). Verify git rev-parse HEAD == ${currentHeadSha} and git status --short is clean.`,
               `2. Read AGENTS.md and .agents/skills/verify-transcribe/SKILL.md plus affected files in .agents/skills/verify-transcribe/features/ derived directly from the diff.`,
               `3. Audit git diff origin/main...${currentHeadSha} for correctness bugs, spend-cap or duplicate-submission breaks, provenance/validation gaps, silent skips, or CLI/wire/cache breaks.`,
-              `4. Run real offline wheel verification ($0 Modal spend): ${verifyCmd} (use --extended if you assess tier3).`,
+              `4. Run real offline wheel verification ($0 Modal spend): ${commands[0]} (use --extended if you assess tier3).`,
               `   For tier3, also try to break the change with concrete offline repro commands against the built wheel.`,
               `5. Confirm zero live Modal calls and zero leftover processes from your run.`,
               `6. Check hard-stop rules:\n${HARD_STOP_RULES}`,
-              `7. Return full 40-char reviewedSha, assessedTier, every exact command in commandsRun, the built wheel SHA-256, and observed proofSummary. Return PASS or PASS+NOTES only if verification passed on ${currentHeadSha} with 0 blockers and 0 shoulds. Otherwise return FAIL with exact file:line findings.`,
+              `7. Return the full 40-char reviewedSha, assessedTier, each exact command as a separate commandsRun entry, the wheel SHA-256 and observed outputs including JUnit counts in proofSummary. Return PASS or PASS+NOTES only if verification passed on ${currentHeadSha} with zero skips and no code findings.`,
+              `8. Otherwise return FAIL. Put code or policy findings, including tests broken by the change, in blockers and shoulds with file:line evidence. Describe unavailable infrastructure or missing proof in proofSummary. Leave findings empty for a proof-only failure and use null if no wheel was built.`,
             ]
               .filter(Boolean)
               .join("\n"),
@@ -505,11 +495,7 @@ const transcribeFactory = workflow(
           });
 
           const expectedTierAfterVerify = maxTier(effectiveTier, verified.value.assessedTier);
-          const expectedVerifyCmd = buildVerifyCommand(
-            expectedTierAfterVerify,
-            combinedFeatures,
-            fileAudit.needsFullFallback,
-          );
+          const acceptedCommands = expectedTierAfterVerify === "tier3" ? [EXTENDED] : commands;
           // Runs in a fresh throwaway worktree with full-access so non-interactive read-only
           // `git fetch` / `git diff` commands execute without approval pauses; the agent is
           // instructed not to edit or push, and the worktree is discarded after completion.
@@ -528,8 +514,8 @@ const transcribeFactory = workflow(
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
               `Current risk tier: ${expectedTierAfterVerify} (independently classify assessedTier; tier3 if touching ${TIER3_PATHS}).`,
-              `Expected verification command: ${expectedVerifyCmd}`,
-              ``,
+              `Acceptable verification commands: ${acceptedCommands.join(" or ")}`,
+              priorProofFeedback ? `Prior proof audit feedback to address: ${priorProofFeedback}` : "",
               `Verifier (GPT-6.3 Astra) report to audit:`,
               JSON.stringify(verified.value, null, 2),
               ``,
@@ -564,20 +550,47 @@ const transcribeFactory = workflow(
             hardStopReason = audited.value.hardStopReason ?? "auditor flagged hard-stop trigger";
           }
 
-          const shaMatches =
-            verified.value.reviewedSha === currentHeadSha &&
-            audited.value.reviewedSha === currentHeadSha;
-          const hasCodeFindings =
-            verified.value.verdict === "FAIL" ||
-            audited.value.verdict !== "APPROVE" ||
-            verified.value.blockers.length > 0 ||
-            verified.value.shoulds.length > 0 ||
-            audited.value.blockers.length > 0 ||
-            audited.value.shoulds.length > 0;
-          const needsProofRerun =
-            !shaMatches || audited.value.proofVerdict !== "VALID" || tierUpgraded;
+          const reviews = [
+            { role: "Codex verifier", report: verified.value },
+            { role: "Gemini auditor", report: audited.value },
+          ];
+          const currentReviews = reviews.filter(
+            ({ report }) => report.reviewedSha === currentHeadSha,
+          );
+          const findings = currentReviews.filter(
+            ({ report }) => report.blockers.length > 0 || report.shoulds.length > 0,
+          );
+          const proofFeedbackParts: string[] = [];
+          if (currentReviews.length !== reviews.length) {
+            proofFeedbackParts.push(
+              `Reviewed SHA mismatch (expected ${currentHeadSha}, verifier=${verified.value.reviewedSha}, auditor=${audited.value.reviewedSha}).`,
+            );
+          }
+          if (tierUpgraded && effectiveTier === "tier3") {
+            proofFeedbackParts.push("Repeat review at Tier 3 with extended proof and adversarial checks.");
+          }
+          if (verified.value.verdict === "FAIL") {
+            proofFeedbackParts.push(`Verification failed: ${verified.value.proofSummary}`);
+          }
+          if (!/^[0-9a-f]{64}$/iu.test(verified.value.wheelSha256 ?? "")) {
+            proofFeedbackParts.push("Provide the built wheel's 64-digit SHA-256.");
+          }
+          if (!acceptedCommands.some((cmd) => verified.value.commandsRun.includes(cmd))) {
+            proofFeedbackParts.push("Run the requested verification command and record it verbatim.");
+          }
+          if (!verified.value.proofSummary.trim()) {
+            proofFeedbackParts.push("Report observed outputs and JUnit counts.");
+          }
+          if (audited.value.verdict !== "APPROVE") {
+            proofFeedbackParts.push(`Auditor requested changes: ${audited.value.summary}`);
+          }
+          if (audited.value.proofVerdict !== "VALID") {
+            proofFeedbackParts.push(
+              audited.value.proofNotes.trim() || "Insufficient proof. Identify the missing evidence.",
+            );
+          }
 
-          if (!hasCodeFindings && !needsProofRerun) {
+          if (findings.length === 0 && proofFeedbackParts.length === 0) {
             return {
               outcome: "cleared" as const,
               prUrl,
@@ -588,31 +601,16 @@ const transcribeFactory = workflow(
               lastAuditor: audited.value,
             };
           }
-
           if (round === MAX_REVIEW_ROUNDS) {
             break;
           }
 
-          const proofFeedbackParts = [];
-          if (!shaMatches) {
-            proofFeedbackParts.push(
-              `Reviewed SHA mismatch (expected ${currentHeadSha}, verifier=${verified.value.reviewedSha}, auditor=${audited.value.reviewedSha}).`,
-            );
-          }
-          if (tierUpgraded) {
-            proofFeedbackParts.push(
-              `Risk tier upgraded to ${effectiveTier}; re-run verification at ${effectiveTier} depth.`,
-            );
-          }
-          if (audited.value.proofVerdict !== "VALID") {
-            proofFeedbackParts.push(audited.value.proofNotes);
-          }
-          priorProofFeedback = proofFeedbackParts.length > 0 ? proofFeedbackParts.join(" ") : null;
-
-          if (!hasCodeFindings && needsProofRerun) {
+          if (findings.length === 0) {
+            priorProofFeedback = proofFeedbackParts.join(" ");
             continue;
           }
 
+          priorProofFeedback = "";
           const fix = yield* agent(`fix-r${round}`, {
             thread: impl.thread,
             timeout: "90 minutes",
@@ -620,15 +618,7 @@ const transcribeFactory = workflow(
             brief: [
               `Independent review round ${round}/${MAX_REVIEW_ROUNDS} on ${currentHeadSha} did not clear.`,
               `You may spawn subagents when useful. Never run a non-Gemini model on antigravity.`,
-              `Codex verifier (${verified.value.verdict}, tier=${verified.value.assessedTier} @ ${verified.value.reviewedSha}):`,
-              `  Blockers: ${JSON.stringify(verified.value.blockers)}`,
-              `  Shoulds: ${JSON.stringify(verified.value.shoulds)}`,
-              `  Proof: ${verified.value.proofSummary}`,
-              `Gemini auditor (${audited.value.verdict}, tier=${audited.value.assessedTier}, proof=${audited.value.proofVerdict} @ ${audited.value.reviewedSha}):`,
-              `  Blockers: ${JSON.stringify(audited.value.blockers)}`,
-              `  Shoulds: ${JSON.stringify(audited.value.shoulds)}`,
-              `  Proof notes: ${audited.value.proofNotes}`,
-              `  Summary: ${audited.value.summary}`,
+              ...findings.map(({ role, report }) => `${role}: ${JSON.stringify(report, null, 2)}`),
               ``,
               `Verify each finding against the code, fix every valid blocker/should without scope creep, run scripts/vm --fast, update the PR body if needed, and push to ${impl.value.branch}.`,
             ].join("\n"),
@@ -639,7 +629,7 @@ const transcribeFactory = workflow(
           if (!afterFix.headSha) {
             return {
               outcome: "stop" as const,
-              reason: `forge did not report PR headSha after fix round ${round}`,
+              reason: `forge did not report a valid PR headSha after fix round ${round}`,
             };
           }
           currentHeadSha = afterFix.headSha;
@@ -719,7 +709,7 @@ const transcribeFactory = workflow(
       `- **Reviewed HEAD:** \`${currentHeadSha}\``,
       `- **Risk tier:** \`${effectiveTier}\``,
       `- **Author:** \`${MODELS.author.instanceId}/${MODELS.author.model}\``,
-      `- **Independent Verifier:** \`${MODELS.verifier.instanceId}/${MODELS.verifier.model}\` — **${lastVerifier.verdict}** (\`wheel sha256\`: \`${lastVerifier.wheelSha256 ?? "n/a"}\`)`,
+      `- **Independent Verifier:** \`${MODELS.verifier.instanceId}/${MODELS.verifier.model}\` — **${lastVerifier.verdict}** (\`wheel sha256\`: \`${lastVerifier.wheelSha256}\`)`,
       `- **Third-Family Auditor & Proof Check:** \`${MODELS.auditor.instanceId}/${MODELS.auditor.model}\` — **${lastAuditor.verdict}** (proof: **${lastAuditor.proofVerdict}**)`,
       `- **Hard-stop triggers:** ${hardStopReason ?? "none"}`,
       `- **Proof summary:** ${lastVerifier.proofSummary}`,
@@ -799,10 +789,16 @@ const transcribeFactory = workflow(
             reason: `PR state is ${after.state} after merge attempt${detail}`,
           };
         }
-        if (after.headSha && after.headSha !== currentHeadSha) {
+        if (after.headSha !== currentHeadSha) {
           return {
             outcome: "head-mismatch" as const,
             mergedSha: after.headSha,
+          };
+        }
+        if (after.baseBranch !== "main") {
+          return {
+            outcome: "stop" as const,
+            reason: `PR merged into ${after.baseBranch} instead of main`,
           };
         }
         return {
@@ -810,7 +806,7 @@ const transcribeFactory = workflow(
           value: {
             merged: true,
             prUrl: buildResult.prUrl,
-            headSha: currentHeadSha,
+            headSha: after.headSha,
             riskTier: effectiveTier,
           },
         };
@@ -830,9 +826,12 @@ const transcribeFactory = workflow(
       );
     }
     if (mergeOutcome.outcome === "head-mismatch") {
+      const reason = mergeOutcome.mergedSha
+        ? `Merged PR head ${mergeOutcome.mergedSha} differs from verified ${currentHeadSha}`
+        : `Forge reported a merge without a valid PR head. Could not confirm ${currentHeadSha}`;
       yield* ask("escalate-head-mismatch", {
         kind: "escalate",
-        title: `WARNING: PR merged head ${mergeOutcome.mergedSha} differs from verified ${currentHeadSha}`,
+        title: reason,
         choices: ["acknowledge"],
         data: {
           prUrl: buildResult.prUrl,
@@ -841,9 +840,7 @@ const transcribeFactory = workflow(
         },
         timeout: "3 days",
       });
-      return yield* stop(
-        `merged head ${mergeOutcome.mergedSha} differed from verified ${currentHeadSha}`,
-      );
+      return yield* stop(reason);
     }
     if (mergeOutcome.outcome === "stop") {
       return yield* stop(mergeOutcome.reason);
@@ -855,7 +852,7 @@ const transcribeFactory = workflow(
 workflow(
   "transcribe-issue-factory",
   {
-    version: 1,
+    version: 2,
     payload: Issue,
     triggers: [issues.opened({ project: PROJECT, labels: ["transcribe-auto"] })],
   },
