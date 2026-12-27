@@ -225,6 +225,8 @@ def is_image(path: Path) -> bool:
 
 def load_image(path: Path) -> Image.Image:
     with open_image(path) as image:
+        if image.format == "TIFF":
+            image.load()
         picture = image
         unsigned32 = (
             image.mode == "I"
