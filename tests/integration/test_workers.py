@@ -601,7 +601,16 @@ def test_speech_rejects_damaged_flac_before_inference(recording):
         assert listener.detected == listener.transcribed == []
 
 
-def test_worker_rejects_frames_that_disagree_with_the_flac_header(tmp_path):
+def test_killed_decoder_is_a_worker_failure(tmp_path, monkeypatch, recording):
+    decoder = tmp_path / "ffmpeg"
+    decoder.write_text('#!/bin/sh\nkill -KILL "$$"\n')
+    decoder.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(RuntimeError, match="signal"):
+        Listener().hear({"data": recording[1], "lang": "auto"})
+
+
+def test_worker_rejects_frames_that_disagree_with_the_flac_header(tmp_path, recording):
     output = tmp_path / "wrong-rate.flac"
     subprocess.run(
         [
@@ -619,7 +628,8 @@ def test_worker_rejects_frames_that_disagree_with_the_flac_header(tmp_path):
         check=True,
     )
     data = output.read_bytes()
-    claimed_mono_16k = data[:18] + (16000 << 4).to_bytes(3) + data[21:]
+    _, mono_16k = recording
+    claimed_mono_16k = data[:18] + mono_16k[18:26] + data[26:]
     with pytest.raises(workers.Rejected, match="FLAC"):
         workers.decode_audio(claimed_mono_16k)
 
