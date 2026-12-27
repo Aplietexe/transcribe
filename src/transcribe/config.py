@@ -83,11 +83,10 @@ def settings() -> Settings:
     try:
         with path.open("rb") as f:
             config = Settings.model_validate(tomllib.load(f))
-        for field in ("name", "profile"):
-            if len({getattr(w, field) for w in config.workspace}) != len(
-                config.workspace
-            ):
-                raise Failure(f"duplicate workspace {field}", 77)
+        if len({w.name for w in config.workspace}) != len(config.workspace):
+            raise Failure("duplicate workspace name", 77)
+        if len({w.profile for w in config.workspace}) != len(config.workspace):
+            raise Failure("duplicate workspace profile", 77)
         return config
     except FileNotFoundError as exc:
         if sys.platform in ("win32", "darwin"):

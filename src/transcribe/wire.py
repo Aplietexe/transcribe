@@ -1,5 +1,6 @@
 import struct
-from typing import IO, Literal
+from collections.abc import Iterable
+from typing import IO, Literal, NamedTuple
 
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -66,7 +67,7 @@ def receive_hello(stream: IO[bytes]) -> Hello:
     if not head:
         raise Failure("WSL helper closed before handshake", 75)
     if head != MAGIC:
-        extra = stream.read(512) or b""
+        extra = stream.read(512)
         snippet = decode_banner(head + extra)
         detail = f": {snippet}" if snippet else ""
         raise Failure(
@@ -81,9 +82,16 @@ def receive_hello(stream: IO[bytes]) -> Hello:
         ) from exc
 
 
-def send(stream: IO[bytes], data: bytes) -> None:
-    stream.write(struct.pack(">I", len(data)))
-    stream.write(data)
+class Frame(NamedTuple):
+    size: int
+    chunks: Iterable[bytes]
+
+
+def send(stream: IO[bytes], data: bytes | Frame) -> None:
+    frame = Frame(len(data), (data,)) if isinstance(data, bytes) else data
+    stream.write(struct.pack(">I", frame.size))
+    for chunk in frame.chunks:
+        stream.write(chunk)
     stream.flush()
 
 

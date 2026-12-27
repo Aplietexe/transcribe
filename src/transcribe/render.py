@@ -1,9 +1,9 @@
+from __future__ import annotations
+
 import re
 from collections.abc import Callable
-from typing import Literal
-
-from bs4 import BeautifulSoup, Comment, Doctype, NavigableString, Tag
-from markdownify import MarkdownConverter
+from functools import cache
+from typing import TYPE_CHECKING, Literal
 
 from transcribe.model import (
     ExactProtocol,
@@ -14,6 +14,9 @@ from transcribe.model import (
     Speech,
     Word,
 )
+
+if TYPE_CHECKING:
+    from markdownify import MarkdownConverter
 
 PICTURES = {"Image", "Figure", "Diagram", "Chemical-Block"}
 SYMBOLS = {
@@ -61,41 +64,44 @@ class SpeechRecord(Record):
     warnings: list[str]
 
 
-class Converter(MarkdownConverter):
-    def convert_math(self, el, text, parent_tags):
-        tex = text.strip()
-        plain = re.sub(r"\\text(?:rm)?\{([^{}]*)\}", r"\1", tex)
-        plain = COMMANDS.sub(lambda command: SYMBOLS[command[0]], plain)
-        if not re.search(r"[\\^_{}]", plain):
-            return plain
-        if el.get("display") == "block":
-            return f"\n\n$${tex}$$\n\n"
-        return f"${tex}$"
+@cache
+def _converter() -> MarkdownConverter:
+    from markdownify import MarkdownConverter
 
-    def convert_table(self, el, text, parent_tags):
-        for math_el in el.find_all("math"):
-            math_el.replace_with(
-                self.convert_math(math_el, math_el.get_text(), set()).strip()
-            )
-        for tag in [el, *el.find_all(True)]:
-            tag.attrs = {
-                k: v for k, v in tag.attrs.items() if k in ("colspan", "rowspan")
-            }
-        return f"\n\n{el}\n\n"
+    class Converter(MarkdownConverter):
+        def convert_math(self, el, text, parent_tags):
+            tex = text.strip()
+            plain = re.sub(r"\\text(?:rm)?\{([^{}]*)\}", r"\1", tex)
+            plain = COMMANDS.sub(lambda command: SYMBOLS[command[0]], plain)
+            if not re.search(r"[\\^_{}]", plain):
+                return plain
+            if el.get("display") == "block":
+                return f"\n\n$${tex}$$\n\n"
+            return f"${tex}$"
 
-    def convert_input(self, el, text, parent_tags):
-        return "☑" if el.has_attr("checked") else "☐"
+        def convert_table(self, el, text, parent_tags):
+            for math_el in el.find_all("math"):
+                math_el.replace_with(
+                    self.convert_math(math_el, math_el.get_text(), set()).strip()
+                )
+            for tag in [el, *el.find_all(True)]:
+                tag.attrs = {
+                    k: v for k, v in tag.attrs.items() if k in ("colspan", "rowspan")
+                }
+            return f"\n\n{el}\n\n"
 
+        def convert_input(self, el, text, parent_tags):
+            return "☑" if el.has_attr("checked") else "☐"
 
-CONVERTER = Converter(
-    heading_style="ATX",
-    bullets="-",
-    escape_misc=False,
-    escape_underscores=False,
-    escape_asterisks=False,
-    sub_symbol="<sub>",
-    sup_symbol="<sup>",
-)
+    return Converter(
+        heading_style="ATX",
+        bullets="-",
+        escape_misc=False,
+        escape_underscores=False,
+        escape_asterisks=False,
+        sub_symbol="<sub>",
+        sup_symbol="<sup>",
+    )
 
 
 def render(
@@ -187,15 +193,18 @@ def _protect_math(layout: str) -> str:
 
 
 def markdown(layout: str) -> str:
+    from bs4 import BeautifulSoup, Comment, Doctype, NavigableString, Tag
+
+    converter = _converter()
     soup = BeautifulSoup(_protect_math(layout), "html.parser")
     for link in soup.find_all("a"):
         link.unwrap()
     blocks: list[str] = []
-    for child in list(soup.contents):
+    for child in soup.contents:
         if isinstance(child, (Comment, Doctype)):
             continue
         if isinstance(child, NavigableString):
-            text = str(child).strip()
+            text = child.strip()
             if text:
                 blocks.append(text)
             continue
@@ -208,7 +217,7 @@ def markdown(layout: str) -> str:
         alts = [" ".join(str(image.get("alt", "")).split()) for image in images]
         for image in images:
             image.decompose()
-        body = CONVERTER.convert_soup(child).strip()
+        body = converter.convert_soup(child).strip()
         if label in PICTURES:
             alt = "; ".join(a for a in alts if a)
             named = set(re.findall(r"\w+", alt.lower()))

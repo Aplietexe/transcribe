@@ -1,22 +1,31 @@
+from __future__ import annotations
+
 import io
 import math
 import re
 import subprocess
+import tempfile
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Annotated, NamedTuple
+from typing import IO, TYPE_CHECKING, Annotated, NamedTuple
 
-import pypdfium2 as pdfium
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
-from transcribe.model import Failure, Language, Request
+from transcribe import LANGUAGES
+from transcribe.model import MAX_PAGES, Failure, Request
+from transcribe.wire import MAX_MEDIA, Frame
 
+if TYPE_CHECKING:
+    import pypdfium2 as pdfium
+
+CHUNK = 1024 * 1024
 DPI = 300
 PIXELS = 2**25
 IMAGES = ["PNG", "JPEG", "WEBP", "TIFF"]
 DEMUXERS = "mov,matroska,ogg,mp3,wav,flac,aac,avi,asf,flv,mpegts,mpeg,aiff,caf,amr,w64"
 GUARD = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
-LANGUAGES: dict[str, Language] = {"auto": "auto", "es": "es", "en": "en"}
 UNSUPPORTED = "unsupported input: expected a PDF, a PNG, JPEG, WebP or TIFF image, or audio or video"
 PAGES_ONLY = "--pages applies only to PDF input"
 LANG_ONLY = "--lang applies only to audio and video input"
@@ -55,13 +64,55 @@ class Track(NamedTuple):
     duration: float
 
 
+class Media(NamedTuple):
+    request: Request
+    path: Path
+    pdf: pdfium.PdfDocument | None = None
+    track: Track | None = None
+
+    @contextmanager
+    def image(self, page: int) -> Generator[Image.Image]:
+        if self.pdf is None:
+            with closing(load_image(self.path)) as image:
+                yield image
+            return
+        with closing(self.pdf[page - 1]) as sheet:
+            width, height = sheet.get_size()
+            scale = DPI / 72 * fit(width * DPI / 72, height * DPI / 72)
+            with (
+                closing(sheet.render(scale=scale)) as bitmap,
+                closing(bitmap.to_pil()) as image,
+            ):
+                yield image
+
+    def is_white(self, page: int) -> bool:
+        with self.image(page) as image:
+            return image.getextrema() == ((255, 255),) * 3
+
+    @contextmanager
+    def payload(self, page: int) -> Generator[Frame]:
+        if self.track is not None:
+            with tempfile.TemporaryFile(dir=self.path.parent) as audio:
+                decode_audio(self.path, self.track.index, audio)
+                size = audio.tell()
+                audio.seek(0)
+                yield Frame(size, audio_chunks(audio, size))
+            return
+        with self.image(page) as image:
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG", compress_level=1)
+        data = buffer.getvalue()
+        yield Frame(len(data), (data,))
+
+
+@contextmanager
 def prepare(
     path: Path,
     digest: str,
     pages: str | None,
     lang: str | None,
     scope: tuple[str, ...] | None,
-) -> Request:
+) -> Generator[Media]:
     if lang is not None and lang not in LANGUAGES:
         raise Failure(f"unsupported language {lang!r}: use auto, es or en", 2)
     if is_image(path):
@@ -69,25 +120,36 @@ def prepare(
             raise Failure(PAGES_ONLY, 2)
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
-        return Request(protocol=1, digest=digest, kind="image", pages=(1,), scope=scope)
+        request = Request(
+            protocol=1, digest=digest, kind="image", pages=(1,), scope=scope
+        )
+        yield Media(request, path)
+        return
     with path.open("rb") as source:
         head = source.read(1024)
     if b"%PDF-" in head:
-        with open_pdf(path) as pdf:
-            count = len(pdf)
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
-        return Request(
-            protocol=1,
-            digest=digest,
-            kind="pdf",
-            pages=select(pages, count),
-            scope=scope,
-        )
+        import pypdfium2 as pdfium
+
+        try:
+            with pdfium.PdfDocument(path) as pdf:
+                pdf.init_forms()
+                request = Request(
+                    protocol=1,
+                    digest=digest,
+                    kind="pdf",
+                    pages=select(pages, len(pdf)),
+                    scope=scope,
+                )
+                yield Media(request, path, pdf=pdf)
+        except pdfium.PdfiumError as error:
+            raise Failure(f"unreadable PDF: {error}", 2) from None
+        return
     track = default_track(path)
     if pages is not None:
         raise Failure(PAGES_ONLY, 2)
-    return Request(
+    request = Request(
         protocol=1,
         digest=digest,
         kind="speech",
@@ -97,24 +159,15 @@ def prepare(
         offset=track.offset,
         duration=track.duration,
     )
-
-
-def payload(path: Path, request: Request, page: int) -> bytes:
-    match request.kind:
-        case "pdf":
-            return png(render_page(path, page))
-        case "image":
-            return png(load_image(path))
-        case "speech":
-            return pcm(path)
+    yield Media(request, path, track=track)
 
 
 def select(spec: str | None, count: int) -> tuple[int, ...]:
     if not count:
         raise Failure("the PDF has no pages", 2)
     if spec is None:
-        if count > 100000:
-            raise Failure("select at most 100000 pages", 2)
+        if count > MAX_PAGES:
+            raise Failure(f"select at most {MAX_PAGES} pages", 2)
         return tuple(range(1, count + 1))
     chosen: set[int] = set()
     for part in spec.split(","):
@@ -126,29 +179,12 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
             )
         if last > count:
             raise Failure(f"page {last} does not exist: the PDF has {count} pages", 2)
-        if last - first >= 100000:
-            raise Failure("select at most 100000 pages", 2)
+        if last - first >= MAX_PAGES:
+            raise Failure(f"select at most {MAX_PAGES} pages", 2)
         chosen.update(range(first, last + 1))
-        if len(chosen) > 100000:
-            raise Failure("select at most 100000 pages", 2)
+        if len(chosen) > MAX_PAGES:
+            raise Failure(f"select at most {MAX_PAGES} pages", 2)
     return tuple(sorted(chosen))
-
-
-def open_pdf(path: Path) -> pdfium.PdfDocument:
-    try:
-        return pdfium.PdfDocument(path)
-    except pdfium.PdfiumError as error:
-        raise Failure(f"unreadable PDF: {error}", 2) from None
-
-
-def render_page(path: Path, page: int) -> Image.Image:
-    with open_pdf(path) as pdf:
-        pdf.init_forms()
-        sheet = pdf[page - 1]
-        width, height = sheet.get_size()
-        return sheet.render(
-            scale=DPI / 72 * fit(width * DPI / 72, height * DPI / 72)
-        ).to_pil()
 
 
 def is_image(path: Path) -> bool:
@@ -174,7 +210,8 @@ def load_image(path: Path) -> Image.Image:
                     max(1, round(image.height * scale)),
                 )
             )
-            picture = ImageOps.exif_transpose(image)
+            ImageOps.exif_transpose(image, in_place=True)
+            picture: Image.Image = image
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise Failure(f"cannot decode the image: {error}", 2) from None
     if picture.mode == "F":
@@ -192,7 +229,7 @@ def load_image(path: Path) -> Image.Image:
     if picture.has_transparency_data:
         white = Image.new("RGBA", picture.size, "white")
         picture = Image.alpha_composite(white, picture.convert("RGBA"))
-    return picture.convert("RGB")
+    return picture if picture.mode == "RGB" else picture.convert("RGB")
 
 
 def fit(width: float, height: float) -> float:
@@ -201,23 +238,19 @@ def fit(width: float, height: float) -> float:
     return min(1.0, math.sqrt(PIXELS / (width * height)))
 
 
-def is_white(path: Path, request: Request, page: int) -> bool:
-    image = render_page(path, page) if request.kind == "pdf" else load_image(path)
-    return image.convert("RGB").getextrema() == ((255, 255),) * 3
-
-
-def png(image: Image.Image) -> bytes:
-    buffer = io.BytesIO()
-    image.save(buffer, "PNG")
-    return buffer.getvalue()
-
-
 def default_track(path: Path) -> Track:
     probe = ["ffprobe", "-v", "error", *GUARD, "-show_format", "-show_streams"]
-    output = run([*probe, "-of", "json", f"file:{path}"], UNSUPPORTED)
     try:
-        info = Probe.model_validate_json(output)
-    except ValidationError:
+        output = subprocess.run(
+            [*probe, "-of", "json", f"file:{path}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=True,
+        )
+        info = Probe.model_validate_json(output.stdout)
+    except FileNotFoundError:
+        raise Failure("ffprobe is not installed") from None
+    except (subprocess.CalledProcessError, ValidationError):
         raise Failure(UNSUPPORTED, 2) from None
     audio = [stream for stream in info.streams if stream.codec_type == "audio"]
     if not audio:
@@ -230,24 +263,42 @@ def default_track(path: Path) -> Track:
     return Track(track.index, max(0.0, start - origin), max(0.0, duration))
 
 
-def pcm(path: Path) -> bytes:
-    track = default_track(path)
+def decode_audio(path: Path, index: int, audio: IO[bytes]) -> None:
     decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *GUARD]
     mono = "-af aresample=async=1 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le pipe:1"
-    command = [*decode, "-i", f"file:{path}", "-map", f"0:{track.index}", *mono.split()]
-    audio = run(command, "cannot decode the audio track")
-    if not audio:
-        raise Failure("the audio track has no samples", 2)
-    return audio
-
-
-def run(command: list[str], failure: str) -> bytes:
+    command = [*decode, "-i", f"file:{path}", "-map", f"0:{index}", *mono.split()]
     try:
-        done = subprocess.run(
-            command, stdin=subprocess.DEVNULL, capture_output=True, check=False
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
     except FileNotFoundError:
-        raise Failure(f"{command[0]} is not installed", 1) from None
-    if done.returncode:
-        raise Failure(failure, 2)
-    return done.stdout
+        raise Failure("ffmpeg is not installed") from None
+    with proc:
+        assert proc.stdout is not None
+        try:
+            while chunk := proc.stdout.read(min(CHUNK, MAX_MEDIA - audio.tell() + 1)):
+                if audio.tell() + len(chunk) > MAX_MEDIA:
+                    raise Failure("media payload exceeds 1 GiB", 2)
+                audio.write(chunk)
+            if proc.wait():
+                raise Failure("cannot decode the audio track", 2)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    if not audio.tell():
+        raise Failure("the audio track has no samples", 2)
+
+
+def audio_chunks(audio: IO[bytes], size: int) -> Iterator[bytes]:
+    while size:
+        try:
+            chunk = audio.read(min(CHUNK, size))
+        except OSError as exc:
+            raise Failure(f"cannot read decoded audio: {exc}") from exc
+        if not chunk:
+            raise Failure("interrupted local audio read")
+        size -= len(chunk)
+        yield chunk

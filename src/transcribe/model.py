@@ -4,7 +4,10 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
+from . import Language
+
 APP = "transcribe-v1"
+MAX_PAGES = 100_000
 OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
 ASR = "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478"
 SPEECH_SETTINGS = (
@@ -12,7 +15,6 @@ SPEECH_SETTINGS = (
 )
 OCR_SETTINGS = "pdfium-300dpi/rgb/chandra0.2.0/layout/vllm0.25.1/bf16/12384"
 Kind = Literal["pdf", "image", "speech"]
-Language = Literal["auto", "es", "en"]
 Token = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
 Distro = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -29,9 +31,9 @@ ExitCode = Annotated[Literal[1, 2, 75, 77], BeforeValidator(exact_int)]
 
 
 class Failure(Exception):
-    def __init__(self, message: str, code: int = 1):
+    def __init__(self, message: str, code: ExitCode = 1):
         super().__init__(message)
-        self.code = code
+        self.code: ExitCode = code
 
 
 class Record(BaseModel):
@@ -49,7 +51,7 @@ class Request(Record):
     digest: Digest
     kind: Kind
     pages: tuple[Annotated[int, Field(gt=0)], ...] = Field(
-        min_length=1, max_length=100000
+        min_length=1, max_length=MAX_PAGES
     )
     lang: Language = "auto"
     scope: tuple[Token, ...] | None = None
