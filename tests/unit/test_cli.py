@@ -388,6 +388,7 @@ def test_v2_send_to_host_drains_queued_frames_to_surface_exit_77():
 def test_v2_exchange_surfaces_host_error_promptly_when_stdout_stalled(
     tmp_path, monkeypatch
 ):
+    import os
     import threading
     import time
 
@@ -421,6 +422,8 @@ def test_v2_exchange_surfaces_host_error_promptly_when_stdout_stalled(
     incoming.seek(0)
 
     gate = threading.Event()
+    unhandled: list[threading.ExceptHookArgs] = []
+    old_hook = threading.excepthook
 
     class StalledStdout:
         def __init__(self) -> None:
@@ -428,18 +431,27 @@ def test_v2_exchange_surfaces_host_error_promptly_when_stdout_stalled(
 
         def write(self, data: bytes) -> int:
             gate.wait(timeout=10)
-            return len(data)
+            raise BrokenPipeError("late downstream close")
 
         def flush(self) -> None:
             pass
 
+    r_fd, w_fd = os.pipe()
+    writer_f = os.fdopen(w_fd, "wb")
     monkeypatch.setattr(sys, "stdout", StalledStdout())
+    monkeypatch.setattr(threading, "excepthook", unhandled.append)
     t0 = time.monotonic()
     try:
         with pytest.raises(Failure, match="boom") as err:
-            exchange(req, tmp_path / "absent", False, incoming, io.BytesIO())
+            exchange(req, tmp_path / "absent", False, incoming, writer_f)
         elapsed = time.monotonic() - t0
     finally:
+        # Closing real FD writer before stalled stdout breaks must not leak ValueError
+        writer_f.close()
+        os.close(r_fd)
         gate.set()
+        time.sleep(0.05)
+        threading.excepthook = old_hook
     assert err.value.code == 77
     assert elapsed < 2.0, f"exchange stalled {elapsed:.2f}s waiting on stalled stdout"
+    assert unhandled == []

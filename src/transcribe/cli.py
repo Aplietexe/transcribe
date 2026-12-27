@@ -1,6 +1,5 @@
 import argparse
 import hashlib
-import io
 import os
 import queue
 import subprocess
@@ -132,7 +131,7 @@ class _V2OutputWriter:
         self._thread.start()
 
     def _send_credits(self, count: int) -> None:
-        with self._write_lock, suppress(BrokenPipeError, OSError):
+        with self._write_lock, suppress(BrokenPipeError, OSError, ValueError):
             send_v2_ack(self._writer, count)
 
     def _run(self) -> None:
@@ -162,7 +161,7 @@ class _V2OutputWriter:
             self._error = exc
             with (
                 self._write_lock,
-                suppress(OSError, io.UnsupportedOperation, AttributeError),
+                suppress(OSError, ValueError, AttributeError),
             ):
                 self._writer.fileno()
                 self._writer.close()
