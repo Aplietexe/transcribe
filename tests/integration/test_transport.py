@@ -1232,3 +1232,88 @@ def test_v2_channel_rejects_malformed_client_frames_and_empty_media(private):
     receive_hello(out4)
     assert json.loads(receive(out4)) == {"kind": "need", "page": 1}
     assert json.loads(receive(out4))["code"] == 1
+
+
+def test_v2_broken_pipe_cancels_slow_fetch_within_credit_window(
+    private, tmp_path, monkeypatch
+):
+    cfg_dir = private / "transcribe"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        '[[workspace]]\nname="owner"\nprofile="primary"\ngrant=30\nspend_limit=0\n'
+        f"verified_on={datetime.now(UTC).date()}\n"
+    )
+    req = Request(protocol=2, kind="pdf", digest="a" * 64, pages=(1, 2, 3, 4))
+    _write_cached_pages(private, req, (1, 2), pad=256)
+    monkeypatch.setattr(
+        media_mod,
+        "payload",
+        lambda _path, _req, page: f"slow-page-{page}".encode(),
+    )
+    fetch_cancelled = threading.Event()
+
+    class SlowFetchPeer:
+        def __init__(self) -> None:
+            self.calls: dict[str, bytes] = {}
+
+        async def remaining(self) -> Decimal:
+            return Decimal(25)
+
+        async def submit(self, request: Request, data: bytes) -> str:
+            _ = request
+            page = int(data.decode().split("-")[-1])
+            cid = f"fc-{page}"
+            self.calls[cid] = data
+            return cid
+
+        async def fetch(self, call_id: str) -> dict[str, object]:
+            _ = call_id
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                fetch_cancelled.set()
+                raise
+            return {}
+
+    peer = SlowFetchPeer()
+
+    async def connect(_route: Workspace, _lifetime: AsyncExitStack):
+        return peer
+
+    class BrokenAfterFirstStdout:
+        def __init__(self) -> None:
+            self.buffer = self
+            self.writes = 0
+
+        def write(self, data: bytes) -> int:
+            self.writes += 1
+            if self.writes >= 2:
+                raise BrokenPipeError("downstream head closed")
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", BrokenAfterFirstStdout())
+    c2h_r, c2h_w, h2c_r, h2c_w = _make_os_duplex()
+
+    def run_host():
+        try:
+            asyncio.run(serve(c2h_r, h2c_w, connect_factory=connect))
+        finally:
+            c2h_r.close()
+            h2c_w.close()
+
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        hf = pool.submit(run_host)
+        try:
+            with pytest.raises(BrokenPipeError):
+                exchange(req, tmp_path / "unused.pdf", False, h2c_r, c2h_w)
+        finally:
+            c2h_w.close()
+            h2c_r.close()
+        hf.result(timeout=10)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"BrokenPipeError hung {elapsed:.2f}s waiting on slow fetch"
+    assert fetch_cancelled.is_set()

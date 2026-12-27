@@ -1,6 +1,9 @@
 import asyncio
+import io
 import os
+import select
 import signal
+import stat
 import sys
 import threading
 from collections.abc import Awaitable, Callable
@@ -43,11 +46,23 @@ def _send_v2_done(writer: IO[bytes], done: Done) -> None:
     send(writer, encode_v2_json(done.model_dump_json().encode()))
 
 
+def _pipe_fd(stream: IO[bytes]) -> int | None:
+    try:
+        fd = stream.fileno()
+        mode = os.fstat(fd).st_mode
+    except (OSError, io.UnsupportedOperation, AttributeError, ValueError):
+        return None
+    if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+        return fd
+    return None
+
+
 class Channel:
     def __init__(self, reader: IO[bytes], writer: IO[bytes]):
         self.reader = reader
         self.writer = writer
         self.lock = asyncio.Lock()
+        self.reader_error: BaseException | None = None
 
     async def media(self, page: int) -> bytes:
         await asyncio.to_thread(
@@ -69,25 +84,50 @@ class Channel:
 
 
 class PipelinedChannel:
-    def __init__(self, reader: IO[bytes], writer: IO[bytes], total_pages: int):
+    def __init__(
+        self,
+        reader: IO[bytes],
+        writer: IO[bytes],
+        total_pages: int,
+        *,
+        on_error: Callable[[], None] | None = None,
+    ):
         self.reader = reader
         self.writer = writer
         self.lock = asyncio.Lock()
         self._loop = asyncio.get_running_loop()
         self._total_pages = total_pages
+        self._emitted = 0
         self._credits = V2_CREDIT_WINDOW
         self._credits_granted = 0
         self._credit_event = asyncio.Event()
         self._credit_event.set()
         self._pending_media: dict[int, asyncio.Future[bytes]] = {}
-        self._reader_error: BaseException | None = None
+        self.reader_error: BaseException | None = None
+        self._on_error = on_error
         self._cond = threading.Condition()
         self._expected_media = 0
         self._credits_remaining = max(0, total_pages - V2_CREDIT_WINDOW)
         self._stopped = False
+        self._fd = _pipe_fd(reader)
+        self._wake_r: int | None = None
+        self._wake_w: int | None = None
         self._thread: threading.Thread | None = None
-        if self._credits_remaining > 0:
+        if self._fd is not None:
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+            self._wake_r = wake_r
+            self._wake_w = wake_w
             self._ensure_reader()
+        elif self._credits_remaining > 0:
+            self._ensure_reader()
+
+    def _wake_locked(self) -> None:
+        if self._wake_w is not None:
+            with suppress(OSError):
+                os.write(self._wake_w, b"\x00")
+        self._cond.notify_all()
 
     def _ensure_reader(self) -> None:
         if self._thread is None:
@@ -102,14 +142,30 @@ class PipelinedChannel:
         try:
             while True:
                 with self._cond:
-                    while (
-                        not self._stopped
-                        and self._expected_media == 0
-                        and self._credits_remaining == 0
-                    ):
-                        self._cond.wait()
                     if self._stopped:
                         return
+                    need_frame = self._expected_media > 0 or self._credits_remaining > 0
+                    if not need_frame and self._fd is None:
+                        while (
+                            not self._stopped
+                            and self._expected_media == 0
+                            and self._credits_remaining == 0
+                        ):
+                            self._cond.wait()
+                        if self._stopped:
+                            return
+                        need_frame = True
+                    wake_r = self._wake_r
+                if not need_frame and self._fd is not None and wake_r is not None:
+                    readable, _, _ = select.select([self._fd, wake_r], [], [])
+                    if wake_r in readable:
+                        with suppress(OSError):
+                            os.read(wake_r, 64)
+                        with self._cond:
+                            if self._stopped:
+                                return
+                        if self._fd not in readable:
+                            continue
                 frame = receive_v2_client_frame(self.reader)
                 with self._cond:
                     if isinstance(frame, ClientAck):
@@ -123,9 +179,18 @@ class PipelinedChannel:
         except (Failure, OSError, ValueError) as exc:
             with suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(self._on_reader_error, exc)
+        finally:
+            with self._cond:
+                wake_r, wake_w = self._wake_r, self._wake_w
+                self._wake_r = None
+                self._wake_w = None
+            for fd in (wake_r, wake_w):
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
 
     def _on_client_frame(self, frame: ClientFrame) -> None:
-        if self._stopped or self._reader_error is not None:
+        if self._stopped or self.reader_error is not None:
             return
         if isinstance(frame, ClientAck):
             if self._credits_granted + frame.count > self._total_pages:
@@ -147,16 +212,20 @@ class PipelinedChannel:
             fut.set_result(frame.data)
 
     def _on_reader_error(self, exc: BaseException) -> None:
-        if self._reader_error is None:
-            self._reader_error = exc
+        if self._stopped:
+            return
+        if self.reader_error is None:
+            self.reader_error = exc
         with self._cond:
             self._stopped = True
-            self._cond.notify_all()
+            self._wake_locked()
         self._credit_event.set()
         for fut in list(self._pending_media.values()):
             if not fut.done():
                 fut.set_exception(exc)
         self._pending_media.clear()
+        if self._on_error is not None:
+            self._on_error()
 
     async def _send_need(self, page: int) -> None:
         raw = Need(page=page).model_dump_json().encode()
@@ -174,38 +243,45 @@ class PipelinedChannel:
             raise Failure("helper connection closed", 75) from exc
 
     async def media(self, page: int) -> bytes:
-        if self._reader_error is not None:
-            raise self._reader_error
+        if self.reader_error is not None:
+            raise self.reader_error
         fut: asyncio.Future[bytes] = self._loop.create_future()
         self._pending_media[page] = fut
         with self._cond:
             self._expected_media += 1
             self._ensure_reader()
-            self._cond.notify()
+            self._wake_locked()
         try:
             await self._send_need(page)
             return await fut
         except BaseException:
             self._pending_media.pop(page, None)
+            if fut.done() and not fut.cancelled():
+                fut.exception()
             raise
 
     async def emit(self, done: Done) -> None:
         while self._credits <= 0:
-            if self._reader_error is not None:
-                raise self._reader_error
+            if self.reader_error is not None:
+                raise self.reader_error
             self._credit_event.clear()
             await self._credit_event.wait()
-        if self._reader_error is not None:
-            raise self._reader_error
+        if self.reader_error is not None:
+            raise self.reader_error
         self._credits -= 1
         if self._credits == 0:
             self._credit_event.clear()
+        self._emitted += 1
+        if self._emitted >= self._total_pages:
+            with self._cond:
+                self._stopped = True
+                self._wake_locked()
         await self._send_done(done)
 
     def close(self) -> None:
         with self._cond:
             self._stopped = True
-            self._cond.notify_all()
+            self._wake_locked()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=0.05)
 
@@ -279,8 +355,16 @@ async def serve(
         )
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
+        run_task: asyncio.Task[None] | None = None
+
+        def on_reader_error() -> None:
+            if run_task is not None and not run_task.done():
+                run_task.cancel()
+
         if request.protocol == 2:
-            channel = PipelinedChannel(reader, writer, len(request.pages))
+            channel = PipelinedChannel(
+                reader, writer, len(request.pages), on_error=on_reader_error
+            )
             transfer: asyncio.Lock | None = None
         else:
             transfer = channel.lock
@@ -296,7 +380,24 @@ async def serve(
                 return await ModalAccount.connect(route, lifetime)
 
             router = Router(settings().workspace, connect)
-            await run(request, Cache(root, router, transfer), channel)
+            if channel.reader_error is not None:
+                raise channel.reader_error
+            run_task = asyncio.create_task(
+                run(request, Cache(root, router, transfer), channel)
+            )
+            current = asyncio.current_task()
+            try:
+                await run_task
+            except asyncio.CancelledError:
+                if channel.reader_error is not None and (
+                    current is None or not current.cancelling()
+                ):
+                    await asyncio.gather(run_task, return_exceptions=True)
+                    raise channel.reader_error
+                run_task.cancel()
+                await asyncio.gather(run_task, return_exceptions=True)
+                cancelled = True
+                raise
             completed = True
         except asyncio.CancelledError:
             cancelled = True

@@ -362,3 +362,84 @@ def test_v2_client_detects_rogue_host_exceeding_credit_window(tmp_path, monkeypa
             exchange(req, tmp_path / "absent", False, incoming, io.BytesIO())
     finally:
         gate.set()
+
+
+def test_v2_send_to_host_drains_queued_frames_to_surface_exit_77():
+    class BrokenWriter(io.BytesIO):
+        def write(self, b):
+            raise BrokenPipeError
+
+    queued = io.BytesIO()
+    done_raw = json.dumps(
+        {
+            "page": 1,
+            "result": {"html": "<p>" + ("x" * 1000) + "</p>", "width": 8, "height": 8},
+        }
+    ).encode()
+    send(queued, encode_v2_json(done_raw))
+    send(queued, json.dumps({"kind": "need", "page": 2}).encode())
+    send(queued, json.dumps({"message": "policy denied", "code": 77}).encode())
+    queued.seek(0)
+    with pytest.raises(Failure, match="policy denied") as err:
+        send_to_host(BrokenWriter(), b"abc", queued, protocol=2)
+    assert err.value.code == 77
+
+
+def test_v2_exchange_surfaces_host_error_promptly_when_stdout_stalled(
+    tmp_path, monkeypatch
+):
+    import threading
+    import time
+
+    pages = tuple(range(1, V2_CREDIT_WINDOW + 4))
+    req = Request(protocol=2, digest="5" * 64, kind="pdf", pages=pages)
+    incoming = io.BytesIO()
+    send_hello(
+        incoming,
+        Hello(protocol=2, version="0.1.4", cache_root="/c", config_path="/cfg"),
+    )
+    for page in range(1, V2_CREDIT_WINDOW + 1):
+        send(
+            incoming,
+            json.dumps(
+                {
+                    "page": page,
+                    "result": {
+                        "html": f"<p>{'a' * 2048} {page}</p>",
+                        "width": 8,
+                        "height": 8,
+                    },
+                }
+            ).encode(),
+        )
+    send(
+        incoming,
+        json.dumps(
+            {"message": f"unit {V2_CREDIT_WINDOW + 1}: boom", "code": 77}
+        ).encode(),
+    )
+    incoming.seek(0)
+
+    gate = threading.Event()
+
+    class StalledStdout:
+        def __init__(self) -> None:
+            self.buffer = self
+
+        def write(self, data: bytes) -> int:
+            gate.wait(timeout=10)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stdout", StalledStdout())
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(Failure, match="boom") as err:
+            exchange(req, tmp_path / "absent", False, incoming, io.BytesIO())
+        elapsed = time.monotonic() - t0
+    finally:
+        gate.set()
+    assert err.value.code == 77
+    assert elapsed < 2.0, f"exchange stalled {elapsed:.2f}s waiting on stalled stdout"

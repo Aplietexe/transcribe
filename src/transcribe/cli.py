@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import suppress
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
@@ -86,11 +87,15 @@ def _raise_host_write_error(
     exc: OSError, reader: IO[bytes] | None, protocol: int
 ) -> NoReturn:
     if reader is not None:
-        pending = None
+        found: Error | None = None
         with suppress(Failure, ValidationError, OSError):
-            pending = decode_message(receive(reader), protocol=protocol)
-        if isinstance(pending, Error):
-            raise Failure(pending.message, pending.code) from exc
+            while True:
+                pending = decode_message(receive(reader), protocol=protocol)
+                if isinstance(pending, Error):
+                    found = pending
+                    break
+        if found is not None:
+            raise Failure(found.message, found.code) from exc
     raise Failure("helper closed its input", 75) from exc
 
 
@@ -181,21 +186,40 @@ class _V2OutputWriter:
             except queue.Empty:
                 break
 
-    def close(self, *, drain: bool) -> None:
+    def close(self, *, drain: bool, drain_timeout: float | None = None) -> None:
         effective_drain = drain and not self._overflow and self._error is None
+        deadline = (
+            None
+            if (not effective_drain or drain_timeout is None)
+            else time.monotonic() + drain_timeout
+        )
         if not self._closed:
             self._closed = True
             if not effective_drain:
                 self._drain_pending()
             while self._thread.is_alive():
+                wait_s = 0.05
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self._drain_pending()
+                        with suppress(queue.Full):
+                            self._queue.put_nowait(None)
+                        break
+                    wait_s = min(wait_s, rem)
                 try:
-                    self._queue.put(None, timeout=0.05)
+                    self._queue.put(None, timeout=wait_s)
                     break
                 except queue.Full:
                     if not effective_drain:
                         self._drain_pending()
         if effective_drain:
-            self._thread.join()
+            if deadline is None:
+                self._thread.join()
+            else:
+                self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                if self._thread.is_alive():
+                    self._drain_pending()
         else:
             self._thread.join(timeout=0.05)
 
@@ -221,6 +245,8 @@ def _run_exchange(
                 if out_writer is not None:
                     out_writer.check_error()
                 raise
+            if out_writer is not None:
+                out_writer.check_error()
             event = decode_message(raw, protocol=protocol)
             if isinstance(event, Error):
                 raise Failure(event.message, event.code)
@@ -296,17 +322,22 @@ def exchange(
         if protocol == 2
         else None
     )
-    drain = True
+    completed = False
+    interrupted = False
     try:
         _run_exchange(
             request, path, jsonl, reader, writer, protocol, write_lock, out_writer
         )
+        completed = True
     except KeyboardInterrupt:
-        drain = False
+        interrupted = True
         raise
     finally:
         if out_writer is not None:
-            out_writer.close(drain=drain)
+            out_writer.close(
+                drain=not interrupted,
+                drain_timeout=None if completed else 0.25,
+            )
     if out_writer is not None:
         out_writer.check_error()
 
