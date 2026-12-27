@@ -1,19 +1,33 @@
+from __future__ import annotations
+
 import io
 import math
 import re
 import subprocess
 from pathlib import Path
-from typing import Annotated, NamedTuple
+from typing import TYPE_CHECKING, Annotated, NamedTuple
 
-import pypdfium2 as pdfium
-from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from transcribe.model import Failure, Language, Request
 
+if TYPE_CHECKING:
+    import pypdfium2 as pdfium
+    from PIL import Image
+
 DPI = 300
 PIXELS = 2**25
 IMAGES = ["PNG", "JPEG", "WEBP", "TIFF"]
+_IMAGE_PREFIXES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"MM\x00*",
+    b"II*\x00",
+    b"MM*\x00",
+    b"II\x00*",
+    b"MM\x00+",
+    b"II+\x00",
+)
 DEMUXERS = "mov,matroska,ogg,mp3,wav,flac,aac,avi,asf,flv,mpegts,mpeg,aiff,caf,amr,w64"
 GUARD = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
 LANGUAGES: dict[str, Language] = {"auto": "auto", "es": "es", "en": "en"}
@@ -135,6 +149,8 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
 
 
 def open_pdf(path: Path) -> pdfium.PdfDocument:
+    import pypdfium2 as pdfium
+
     try:
         return pdfium.PdfDocument(path)
     except pdfium.PdfiumError as error:
@@ -151,7 +167,18 @@ def render_page(path: Path, page: int) -> Image.Image:
         ).to_pil()
 
 
+def _looks_like_image(head: bytes) -> bool:
+    return head.startswith(_IMAGE_PREFIXES) or (
+        head.startswith(b"RIFF") and head[8:12] == b"WEBP"
+    )
+
+
 def is_image(path: Path) -> bool:
+    with path.open("rb") as source:
+        if not _looks_like_image(source.read(16)):
+            return False
+    from PIL import Image, UnidentifiedImageError
+
     try:
         with Image.open(path, formats=IMAGES) as image:
             frames = 1 if image.format == "MPO" else getattr(image, "n_frames", 1)
@@ -165,6 +192,8 @@ def is_image(path: Path) -> bool:
 
 
 def load_image(path: Path) -> Image.Image:
+    from PIL import Image, ImageOps
+
     try:
         with Image.open(path, formats=IMAGES) as image:
             scale = fit(image.width, image.height)

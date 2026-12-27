@@ -4,9 +4,9 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
-from importlib.metadata import PackageNotFoundError, version
 from typing import IO, Literal, Protocol
 
+from . import __version__
 from .billing import Account, Router
 from .cache import Cache
 from .config import Workspace, cache_root, config_path, settings
@@ -37,13 +37,6 @@ class Channel:
             send(self.writer, done.model_dump_json().encode())
             if await asyncio.to_thread(receive, self.reader, 0) != b"":
                 raise Failure("invalid acknowledgement")
-
-
-def _package_version() -> str:
-    try:
-        return version("transcribe-filter")
-    except PackageNotFoundError:
-        return "0.0.0"
 
 
 def _error_code(code: int) -> Literal[1, 2, 75, 77]:
@@ -91,7 +84,7 @@ async def serve(
 ) -> None:
     root = cache_root()
     hello = Hello(
-        version=_package_version(),
+        version=__version__,
         cache_root=str(root),
         config_path=str(config_path()),
     )

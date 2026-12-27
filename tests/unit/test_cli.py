@@ -1,12 +1,17 @@
 import hashlib
 import io
 import json
+import subprocess
 import sys
+import tomllib
+import wave
+from importlib.metadata import version as dist_version
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
+import transcribe
 from transcribe.cli import exchange, helper_command, main, send_to_host, snapshot
 from transcribe.config import Settings
 from transcribe.model import Failure, Request
@@ -231,3 +236,178 @@ def test_cli_flags_version_and_mutual_exclusion(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exited:
         main()
     assert exited.value.code == 2
+
+
+def test_package_version_matches_metadata_and_pyproject(monkeypatch, capsys):
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    declared = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    assert transcribe.__version__ == dist_version("transcribe-filter") == declared
+
+    monkeypatch.setattr(sys, "argv", ["transcribe", "--version"])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 0
+    assert capsys.readouterr().out == f"transcribe {transcribe.__version__}\n"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_code"),
+    [
+        (["--help"], 0),
+        (["--version"], 0),
+        (["--pag", "1", "x"], 2),
+    ],
+)
+def test_cli_fast_paths_do_not_import_heavy_modules(
+    argv: list[str], expected_code: int
+):
+    forbidden = (
+        "pydantic",
+        "pypdfium2",
+        "PIL",
+        "bs4",
+        "soupsieve",
+        "markdownify",
+        "modal",
+        "importlib.metadata",
+        "transcribe.config",
+        "transcribe.media",
+        "transcribe.render",
+        "transcribe.wire",
+        "transcribe.model",
+    )
+    script = (
+        "import json, sys\n"
+        "from transcribe.cli import main\n"
+        f"sys.argv = ['transcribe', *{argv!r}]\n"
+        "try:\n"
+        "    code = main()\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code\n"
+        f"loaded = [m for m in {forbidden!r} if m in sys.modules]\n"
+        "print('__RESULT__' + json.dumps({'code': code, 'loaded': loaded}), file=sys.stderr)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    marker = [
+        line for line in proc.stderr.splitlines() if line.startswith("__RESULT__")
+    ]
+    assert len(marker) == 1, proc.stderr
+    info = json.loads(marker[0].removeprefix("__RESULT__"))
+    assert info["code"] == expected_code
+    assert info["loaded"] == []
+    if argv == ["--version"]:
+        assert proc.stdout == f"transcribe {transcribe.__version__}\n"
+
+
+def test_speech_and_image_paths_defer_unused_media_and_html_deps(tmp_path):
+    wav = tmp_path / "clip.wav"
+    with wave.open(str(wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(bytes(16000 * 2 // 5))
+
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (8, 8), "red").save(photo, format="PNG")
+
+    pdf = tmp_path / "doc.pdf"
+    Image.new("RGB", (8, 8), "blue").save(pdf, format="PDF")
+
+    speech_script = (
+        "import io, json, sys\n"
+        "from pathlib import Path\n"
+        "from transcribe import cli, media, render\n"
+        "from transcribe.model import Segment, Speech, Word\n"
+        "from transcribe.wire import Hello, send, send_hello\n"
+        f"wav = Path({str(wav)!r})\n"
+        "req = media.prepare(wav, 'a' * 64, None, 'en', None)\n"
+        "assert req.kind == 'speech'\n"
+        "assert len(media.payload(wav, req, 1)) > 0\n"
+        "res = Speech(\n"
+        "    language='en',\n"
+        "    segments=[Segment(start=0.0, end=0.2, text='hi', words=[Word(word='hi', start=0.0, end=0.2)])],\n"
+        ")\n"
+        "assert '[00:00:00] hi' in render.render(req, 1, res, False)\n"
+        "assert json.loads(render.render(req, 1, res, True))['text'] == 'hi'\n"
+        "incoming = io.BytesIO()\n"
+        "send_hello(incoming, Hello(version='0.1.4', cache_root='/c', config_path='/cfg'))\n"
+        "send(incoming, json.dumps({'page': 1, 'result': res.model_dump()}).encode())\n"
+        "incoming.seek(0)\n"
+        "cli.exchange(req, wav, False, incoming, io.BytesIO())\n"
+        "forbidden = ('pypdfium2', 'PIL', 'bs4', 'soupsieve', 'markdownify', 'modal')\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert loaded == [], loaded\n"
+    )
+    proc_speech = subprocess.run(
+        [sys.executable, "-c", speech_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_speech.returncode == 0, proc_speech.stderr
+
+    image_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from transcribe import media\n"
+        f"photo = Path({str(photo)!r})\n"
+        "req = media.prepare(photo, 'b' * 64, None, None, None)\n"
+        "assert req.kind == 'image'\n"
+        "assert media.payload(photo, req, 1).startswith(b'\\x89PNG')\n"
+        "forbidden = ('pypdfium2', 'bs4', 'soupsieve', 'markdownify', 'modal')\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert loaded == [], loaded\n"
+    )
+    proc_image = subprocess.run(
+        [sys.executable, "-c", image_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_image.returncode == 0, proc_image.stderr
+
+    pdf_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from transcribe import media\n"
+        f"pdf = Path({str(pdf)!r})\n"
+        "req = media.prepare(pdf, 'c' * 64, None, None, None)\n"
+        "assert req.kind == 'pdf' and req.pages == (1,)\n"
+        "forbidden = ('PIL', 'bs4', 'soupsieve', 'markdownify', 'modal')\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "assert loaded == [], loaded\n"
+    )
+    proc_pdf = subprocess.run(
+        [sys.executable, "-c", pdf_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_pdf.returncode == 0, proc_pdf.stderr
+
+
+def test_is_image_rejects_corrupt_magic_bytes_and_riff_wave(tmp_path):
+    from transcribe.media import is_image
+
+    corrupt_png = tmp_path / "corrupt.png"
+    corrupt_png.write_bytes(b"\x89PNG\r\n\x1a\nnot-a-valid-png")
+    assert is_image(corrupt_png) is False
+
+    riff_wav = tmp_path / "hdr.wav"
+    riff_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+    assert is_image(riff_wav) is False
+
+    corrupt_webp = tmp_path / "corrupt.webp"
+    corrupt_webp.write_bytes(b"RIFF\x24\x00\x00\x00WEBPbad!")
+    assert is_image(corrupt_webp) is False
