@@ -1,7 +1,10 @@
 """Persistent multi-workspace, multi-fault RuleBasedStateMachine for Cache + Router."""
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
+import os
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -41,7 +44,7 @@ class MultiWorkspaceLedger:
         self.calls: dict[str, tuple[str, Request, bytes, str]] = {}
         self._seq = 0
 
-    def account_for(self, workspace: Workspace) -> "_WorkspaceAccount":
+    def account_for(self, workspace: Workspace) -> _WorkspaceAccount:
         return _WorkspaceAccount(self, workspace.name)
 
 
@@ -113,7 +116,11 @@ SESSION_SCOPES: dict[int, tuple[str, ...] | None] = {
 class Histories(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
-        self.root = TemporaryDirectory()
+        shm = Path("/dev/shm")
+        self.root = TemporaryDirectory(
+            dir=shm if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK) else None
+        )
+        self.runner = asyncio.Runner()
         self.ledger = MultiWorkspaceLedger()
         self.day_offset = 0
         self.mono = 0.0
@@ -161,27 +168,29 @@ class Histories(RuleBasedStateMachine):
         self.sessions[sid] = (cache, cache.router)
 
     def teardown(self) -> None:
-        # Liveness check: clear all faults, restore credits/date ->
-        # every previously touched non-unresolved key MUST complete cleanly
-        # in a fresh invocation!
-        self.ledger.fault = "ok"
-        self.ledger.credits["owner"] = Decimal("25.00")
-        self.ledger.credits["alt"] = Decimal("25.00")
-        self.day_offset = 0
-        self.owner_verified_day = 0
-        for key, (req, data) in self.requests.items():
-            if self.model_state.get(key) == "unresolved":
-                continue
+        with self.root, self.runner:
+            self.ledger.fault = "ok"
+            self.ledger.credits["owner"] = Decimal("25.00")
+            self.ledger.credits["alt"] = Decimal("25.00")
+            self.day_offset = 0
+            self.owner_verified_day = 0
+            for key, (req, data) in self.requests.items():
+                if self.model_state.get(key) == "unresolved":
+                    continue
 
-            async def media(_p: int, raw: bytes = data) -> bytes:
-                return raw
+                async def media(_p: int, raw: bytes = data) -> bytes:
+                    return raw
 
-            res = asyncio.run(self._fresh_cache().recognize(req, req.pages[0], media))
-            if isinstance(res, Layout):
-                assert res.html == data.decode()
-            else:
-                assert isinstance(res, Speech) and res.segments[0].text == data.decode()
-        self.root.cleanup()
+                res = self.runner.run(
+                    self._fresh_cache().recognize(req, req.pages[0], media)
+                )
+                if isinstance(res, Layout):
+                    assert res.html == data.decode()
+                else:
+                    assert (
+                        isinstance(res, Speech)
+                        and res.segments[0].text == data.decode()
+                    )
 
     @precondition(lambda self: bool(self.requests))
     @rule(
@@ -212,7 +221,7 @@ class Histories(RuleBasedStateMachine):
             return raw
 
         try:
-            res = asyncio.run(cache.recognize(req, unit_page, media))
+            res = self.runner.run(cache.recognize(req, unit_page, media))
         except Failure as exc:
             event(f"reinvoke:failure:{fault}:code={exc.code}")
             after_accepted = len(self.ledger.accepted_per_key.get(key, []))
@@ -298,7 +307,7 @@ class Histories(RuleBasedStateMachine):
             return data
 
         try:
-            res = asyncio.run(cache.recognize(req, unit_page, media))
+            res = self.runner.run(cache.recognize(req, unit_page, media))
         except Failure as exc:
             event(f"failure:{fault}:code={exc.code}")
             after_accepted = len(self.ledger.accepted_per_key.get(key, []))

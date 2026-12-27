@@ -52,15 +52,6 @@ const MODELS = {
   },
 };
 
-type RiskTierValue = "tier1" | "tier2" | "tier3";
-type FeatureIdValue =
-  | "billing-and-policy"
-  | "cache-and-dedup"
-  | "wire-and-clients"
-  | "media-and-rendering"
-  | "provider-and-workers"
-  | "eval-and-mutants";
-
 const RiskTier = Schema.Literals(["tier1", "tier2", "tier3"]);
 const FeatureId = Schema.Literals([
   "billing-and-policy",
@@ -70,6 +61,8 @@ const FeatureId = Schema.Literals([
   "provider-and-workers",
   "eval-and-mutants",
 ]);
+type RiskTierValue = typeof RiskTier.Type;
+type FeatureIdValue = typeof FeatureId.Type;
 const PrUrl = Schema.String.check(Schema.isPattern(PR_URL_PATTERN));
 
 const FactoryPayload = Schema.Struct({
@@ -142,65 +135,29 @@ const TIER_RANK: Record<RiskTierValue, number> = { tier1: 1, tier2: 2, tier3: 3 
 const maxTier = (...tiers: ReadonlyArray<RiskTierValue>): RiskTierValue =>
   tiers.reduce<RiskTierValue>((acc, cur) => (TIER_RANK[cur] > TIER_RANK[acc] ? cur : acc), "tier1");
 
-const TIER3_EXACT_PATHS = new Set([
-  "src/transcribe/billing.py",
-  "src/transcribe/cache.py",
-  "src/transcribe/provider.py",
-  "src/transcribe/config.py",
-  "src/transcribe/model.py",
-  "src/transcribe/wire.py",
-  "src/transcribe/host.py",
-  "pyproject.toml",
-  "uv.lock",
-  "scripts/deploy.py",
-  "scripts/check_mutants.py",
-  "scripts/check-suppressions.py",
-  "scripts/setup-worktree.sh",
-  "scripts/vm",
-  "scripts/warm-wheel",
+const GOVERNANCE_BASENAMES = new Set([
+  ".mcp.json",
+  ".ignore",
+  ".gitignore",
   "AGENTS.md",
   "AGENTS.override.md",
   "CLAUDE.md",
   "CLAUDE.local.md",
   "GEMINI.md",
-  "t3.json",
-  ".mcp.json",
-  ".ignore",
-  ".gitignore",
 ]);
-
-const TIER3_PREFIXES = [
-  "workers/",
-  "scripts/t3-workflows/",
-  ".agents/",
-  ".claude/",
-  ".codex/",
-  ".github/",
-];
 
 const RULE3_EXACT_PATHS = new Set([
   ".github/pull_request_template.md",
+  "pyproject.toml",
+  "uv.lock",
   "scripts/deploy.py",
-  "scripts/check-suppressions.py",
   "scripts/check_mutants.py",
+  "scripts/check-suppressions.py",
   "scripts/setup-worktree.sh",
   "scripts/vm",
   "scripts/warm-wheel",
-  "AGENTS.md",
-  "AGENTS.override.md",
-  "CLAUDE.md",
-  "CLAUDE.local.md",
-  "GEMINI.md",
+  "scripts/verify_gates.py",
   "t3.json",
-  ".mcp.json",
-  ".ignore",
-  ".gitignore",
-  "pyproject.toml",
-  "uv.lock",
-  "workers/ocr/pyproject.toml",
-  "workers/ocr/uv.lock",
-  "workers/speech/pyproject.toml",
-  "workers/speech/uv.lock",
 ]);
 
 const RULE3_PREFIXES = [
@@ -211,21 +168,22 @@ const RULE3_PREFIXES = [
   ".codex/",
 ];
 
-const GOVERNANCE_BASENAME_SUFFIXES = [
-  "/.ignore",
-  "/.gitignore",
-  "/AGENTS.md",
-  "/AGENTS.override.md",
-  "/CLAUDE.md",
-  "/CLAUDE.local.md",
-  "/GEMINI.md",
-  "/.mcp.json",
-];
+const TIER3_EXACT_PATHS = new Set([
+  ...RULE3_EXACT_PATHS,
+  "src/transcribe/billing.py",
+  "src/transcribe/cache.py",
+  "src/transcribe/provider.py",
+  "src/transcribe/config.py",
+  "src/transcribe/model.py",
+  "src/transcribe/wire.py",
+  "src/transcribe/host.py",
+]);
+const TIER3_PREFIXES = [...RULE3_PREFIXES, "workers/", ".github/"];
 
 const isTier3Path = (file: string): boolean =>
   TIER3_EXACT_PATHS.has(file) ||
   TIER3_PREFIXES.some((prefix) => file.startsWith(prefix)) ||
-  GOVERNANCE_BASENAME_SUFFIXES.some((suffix) => file.endsWith(suffix));
+  GOVERNANCE_BASENAMES.has(NodePath.posix.basename(file));
 
 const isTier2Path = (file: string): boolean =>
   file.startsWith("src/") || file.startsWith("scripts/") || file.startsWith("tests/");
@@ -233,93 +191,133 @@ const isTier2Path = (file: string): boolean =>
 const isRule3HardStopPath = (file: string): boolean =>
   RULE3_EXACT_PATHS.has(file) ||
   RULE3_PREFIXES.some((prefix) => file.startsWith(prefix)) ||
-  GOVERNANCE_BASENAME_SUFFIXES.some((suffix) => file.endsWith(suffix));
+  /^workers\/[^/]+\/(?:pyproject\.toml|uv\.lock)$/u.test(file) ||
+  GOVERNANCE_BASENAMES.has(NodePath.posix.basename(file));
 
-const deriveFeaturesFromFiles = (
-  files: ReadonlyArray<string>,
-): { readonly features: Array<FeatureIdValue>; readonly needsFullFallback: boolean } => {
-  const found = new Set<FeatureIdValue>();
-  let needsFullFallback = false;
+const FEATURE_BY_FILE = new Map<string, FeatureIdValue>([
+  ["src/transcribe/billing.py", "billing-and-policy"],
+  ["src/transcribe/config.py", "billing-and-policy"],
+  ["tests/unit/test_billing.py", "billing-and-policy"],
+  ["tests/unit/test_config.py", "billing-and-policy"],
+  ["src/transcribe/cache.py", "cache-and-dedup"],
+  ["src/transcribe/model.py", "cache-and-dedup"],
+  ["tests/unit/test_model.py", "cache-and-dedup"],
+  ["tests/integration/test_coordinator.py", "cache-and-dedup"],
+  ["tests/integration/test_histories.py", "cache-and-dedup"],
+  ["tests/integration/test_races.py", "cache-and-dedup"],
+  ["tests/integration/test_schedules.py", "cache-and-dedup"],
+  ["src/transcribe/wire.py", "wire-and-clients"],
+  ["src/transcribe/host.py", "wire-and-clients"],
+  ["src/transcribe/cli.py", "wire-and-clients"],
+  ["tests/unit/test_cli.py", "wire-and-clients"],
+  ["tests/integration/test_transport.py", "wire-and-clients"],
+  ["tests/system/test_installed.py", "wire-and-clients"],
+  ["src/transcribe/media.py", "media-and-rendering"],
+  ["src/transcribe/render.py", "media-and-rendering"],
+  ["tests/unit/test_render.py", "media-and-rendering"],
+  ["tests/integration/test_media.py", "media-and-rendering"],
+  ["src/transcribe/provider.py", "provider-and-workers"],
+  ["scripts/deploy.py", "provider-and-workers"],
+  ["tests/fakes/modal_grpc.py", "provider-and-workers"],
+  ["tests/unit/test_contracts.py", "provider-and-workers"],
+  ["tests/integration/test_worker_contracts.py", "provider-and-workers"],
+  ["tests/integration/test_provider.py", "provider-and-workers"],
+  ["tests/integration/test_workers.py", "provider-and-workers"],
+  ["tests/integration/test_deploy.py", "provider-and-workers"],
+  ["scripts/check_mutants.py", "eval-and-mutants"],
+  ["tests/integration/test_verification.py", "eval-and-mutants"],
+]);
 
-  for (const file of files) {
-    let matched = false;
-    if (
-      file === "src/transcribe/billing.py" ||
-      file === "src/transcribe/config.py" ||
-      file === "tests/unit/test_billing.py" ||
-      file === "tests/unit/test_config.py"
-    ) {
-      found.add("billing-and-policy");
-      matched = true;
-    }
-    if (
-      file === "src/transcribe/cache.py" ||
-      file === "src/transcribe/model.py" ||
-      file === "tests/unit/test_model.py" ||
-      file === "tests/integration/test_coordinator.py" ||
-      file === "tests/integration/test_histories.py" ||
-      file === "tests/integration/test_races.py" ||
-      file === "tests/integration/test_schedules.py"
-    ) {
-      found.add("cache-and-dedup");
-      matched = true;
-    }
-    if (
-      file === "src/transcribe/wire.py" ||
-      file === "src/transcribe/host.py" ||
-      file === "src/transcribe/cli.py" ||
-      file === "tests/unit/test_cli.py" ||
-      file === "tests/integration/test_transport.py" ||
-      file === "tests/system/test_installed.py"
-    ) {
-      found.add("wire-and-clients");
-      matched = true;
-    }
-    if (
-      file === "src/transcribe/media.py" ||
-      file === "src/transcribe/render.py" ||
-      file === "tests/unit/test_render.py" ||
-      file === "tests/integration/test_media.py"
-    ) {
-      found.add("media-and-rendering");
-      matched = true;
-    }
-    if (
-      file === "src/transcribe/provider.py" ||
-      file.startsWith("workers/") ||
-      file === "scripts/deploy.py" ||
-      file === "tests/fakes/modal_grpc.py" ||
-      file === "tests/unit/test_contracts.py" ||
-      file === "tests/integration/test_worker_contracts.py" ||
-      file === "tests/integration/test_provider.py" ||
-      file === "tests/integration/test_workers.py" ||
-      file === "tests/integration/test_deploy.py"
-    ) {
-      found.add("provider-and-workers");
-      matched = true;
-    }
-    if (file.startsWith("tests/eval/") || file === "scripts/check_mutants.py") {
-      found.add("eval-and-mutants");
-      matched = true;
-    }
-    if (
-      !matched &&
-      (file.startsWith("src/") || file.startsWith("scripts/") || file.startsWith("tests/"))
-    ) {
-      needsFullFallback = true;
-    }
-  }
+const FEATURE_BY_PREFIX: ReadonlyArray<readonly [string, FeatureIdValue]> = [
+  ["workers/", "provider-and-workers"],
+  ["tests/eval/", "eval-and-mutants"],
+];
 
-  return { features: Array.from(found), needsFullFallback };
+type FileAudit = {
+  readonly tierFloor: RiskTierValue;
+  readonly hardStopReason: string | null;
+  readonly changedFiles: ReadonlyArray<string>;
+  readonly derivedFeatures: ReadonlyArray<FeatureIdValue>;
+  readonly needsFullFallback: boolean;
 };
 
-const TIER3_PATHS =
-  "src/transcribe/billing.py, src/transcribe/cache.py, src/transcribe/provider.py, src/transcribe/config.py, src/transcribe/model.py, src/transcribe/wire.py, src/transcribe/host.py, workers/**, pyproject.toml, uv.lock, scripts/deploy.py, scripts/check_mutants.py, scripts/check-suppressions.py, scripts/setup-worktree.sh, scripts/vm, scripts/warm-wheel, scripts/t3-workflows/**, .agents/**, .claude/**, .codex/**, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, .github/**";
+const auditChangedFiles = (
+  outcome:
+    | { readonly outcome: "succeeded"; readonly value: ReadonlyArray<string> }
+    | { readonly outcome: "failed"; readonly reason: string },
+): FileAudit => {
+  if (outcome.outcome === "failed" || outcome.value.length === 0) {
+    const reason = outcome.outcome === "failed" ? outcome.reason : "empty file list";
+    return {
+      tierFloor: "tier3",
+      hardStopReason: `could not deterministically read PR changed files (${reason})`,
+      changedFiles: [],
+      derivedFeatures: [],
+      needsFullFallback: true,
+    };
+  }
+
+  const changedFiles = outcome.value;
+  const features = new Set<FeatureIdValue>();
+  let needsFullFallback = false;
+  for (const file of changedFiles) {
+    const feature =
+      FEATURE_BY_FILE.get(file) ??
+      FEATURE_BY_PREFIX.find(([prefix]) => file.startsWith(prefix))?.[1];
+    if (feature !== undefined) features.add(feature);
+    else if (isTier2Path(file)) needsFullFallback = true;
+  }
+
+  const tierFloor: RiskTierValue = changedFiles.some(isTier3Path)
+    ? "tier3"
+    : changedFiles.some(isTier2Path)
+      ? "tier2"
+      : "tier1";
+  const rule3Hits = changedFiles.filter(isRule3HardStopPath);
+  const hardStopReason =
+    rule3Hits.length > 0
+      ? `Rule 3 governance/build/CI path modified: ${rule3Hits.slice(0, 5).join(", ")}${rule3Hits.length > 5 ? ` (+${rule3Hits.length - 5} more)` : ""}`
+      : null;
+  return {
+    tierFloor,
+    hardStopReason,
+    changedFiles,
+    derivedFeatures: Array.from(features),
+    needsFullFallback,
+  };
+};
+
+const buildVerifyCommand = (
+  tier: RiskTierValue,
+  features: ReadonlyArray<FeatureIdValue>,
+  needsFullFallback: boolean,
+): string => {
+  if (tier === "tier3") return "scripts/vm --extended";
+  if (tier !== "tier2") return "scripts/vm --fast";
+  return !needsFullFallback && features.length > 0
+    ? features.map((f) => `scripts/vm --feature ${f}`).join(" && ")
+    : "scripts/vm --full";
+};
+
+const GOVERNANCE_BASENAME_GLOBS = Array.from(GOVERNANCE_BASENAMES, (name) => `**/${name}`);
+
+const TIER3_PATHS = [
+  ...TIER3_EXACT_PATHS,
+  ...TIER3_PREFIXES.map((prefix) => `${prefix}**`),
+  ...GOVERNANCE_BASENAME_GLOBS,
+].join(", ");
+
+const RULE3_PATHS = [
+  ...RULE3_PREFIXES,
+  ...RULE3_EXACT_PATHS,
+  ...GOVERNANCE_BASENAME_GLOBS,
+  "workers/*/pyproject.toml & workers/*/uv.lock",
+].join(", ");
 
 const HARD_STOP_RULES = [
   "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: ignore, # ruff: file-ignore, # ruff: disable, # isort: skip*, # fmt: off/skip, # yapf: disable/enable, @no_type_check, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, .ignore/.gitignore hiding tracked files, or pyproject.toml suppressions), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
   "2. Unrequested breaking changes to CLI flags, Markdown/JSONL schema, cache keys, TR01 wire protocol, $0 spend-cap checks, or [[rule]] scope enforcement.",
-  "3. Changes to .github/workflows/, .github/pull_request_template.md, scripts/deploy.py, scripts/check-suppressions.py, scripts/check_mutants.py, scripts/setup-worktree.sh, scripts/vm, scripts/warm-wheel, scripts/t3-workflows/, .agents/, .claude/, .codex/, **/.mcp.json, **/.ignore, **/.gitignore, **/AGENTS.md, **/AGENTS.override.md, **/CLAUDE.md, **/CLAUDE.local.md, **/GEMINI.md, t3.json, pyproject.toml, uv.lock, or workers/*/pyproject.toml & workers/*/uv.lock unless explicitly authorized in the task brief.",
+  `3. Changes to ${RULE3_PATHS} unless explicitly authorized in the task brief.`,
   "4. Any action touching live Modal workspaces (deployments, GPU runs, billing), ~/.config/transcribe, ~/.modal.toml, ~/.cache/transcribe, or fleet installs (~/.local/bin/transcribe).",
   "5. Production Python file crossing 1,000 lines without explicit justification, or material scope creep.",
 ].join("\n");
@@ -342,25 +340,20 @@ const readPrSnapshot = (
     })),
   );
 
-const readPrChangedFiles = (stepName: string, prUrl: string) =>
+const readPrChangedFiles = (
+  stepName: string,
+  prRef: { readonly owner: string; readonly repo: string; readonly number: string },
+) =>
   step.try(
     stepName,
     { returns: Schema.Array(Schema.String) },
     Effect.try(() => {
-      const match = PR_URL_PATTERN.exec(prUrl.trim());
-      if (!match) {
-        throw new Error(`Unsupported GitHub PR URL: ${prUrl}`);
-      }
-      const [, owner, repo, number] = match;
-      if (`${owner}/${repo}`.toLowerCase() !== EXPECTED_REPO) {
-        throw new Error(`PR URL repo ${owner}/${repo} does not match expected ${EXPECTED_REPO}`);
-      }
       const stdout = NodeChildProcess.execFileSync(
         "gh",
         [
           "api",
           "--paginate",
-          `repos/${owner}/${repo}/pulls/${number}/files`,
+          `repos/${prRef.owner}/${prRef.repo}/pulls/${prRef.number}/files`,
           "--jq",
           ".[] | .filename, (.previous_filename // empty)",
         ],
@@ -390,8 +383,9 @@ const transcribeFactory = workflow(
   Effect.fn(function* (payload) {
     const requestedTier = payload.riskTier ?? "tier2";
     const autoMerge = payload.autoMerge ?? false;
+    const modeTag = autoMerge ? "full-send" : "full-stop";
     yield* title(`Transcribe: ${payload.title}`);
-    yield* tags(["transcribe", requestedTier, autoMerge ? "full-send" : "full-stop"]);
+    yield* tags(["transcribe", requestedTier, modeTag]);
     if (payload.issueUrl && HTTP_URL_PATTERN.test(payload.issueUrl.trim())) {
       yield* subject(payload.issueUrl.trim());
     }
@@ -413,14 +407,11 @@ const transcribeFactory = workflow(
             `Implement the following Transcribe task in this isolated worktree, strictly following AGENTS.md and .agents/skills/transcribe-ship/SKILL.md.`,
             `You may spawn subagents when useful (e.g., for codebase research, /deslop, or the comment-sicko subagent). Never run a non-Gemini model on antigravity.`,
             `Do not run your own cross-model review or independent wheel verification — the workflow will run GPT-6.3 Astra and Gemini 4 Neon after you open the PR.`,
-            ``,
             `Task title: ${payload.title}`,
             `Minimum risk tier: ${requestedTier} (upgrade to tier3 if you touch ${TIER3_PATHS}).`,
             payload.issueUrl ? `Source issue: ${payload.issueUrl}` : "",
-            ``,
             `Brief:`,
             payload.brief,
-            ``,
             `Required steps before submitting your return object:`,
             `1. Respect .t3/setup-running before invoking uv.`,
             `2. Keep the change minimal and idiomatic. Update skill/SKILL.md if CLI behavior changed. Run /deslop and strip redundant comments.`,
@@ -433,14 +424,18 @@ const transcribeFactory = workflow(
           returns: ImplementResult,
         });
 
-        const prUrl = impl.value.prUrl.trim();
+        const prUrl = impl.value.prUrl;
         const prMatch = PR_URL_PATTERN.exec(prUrl);
-        if (!prMatch || `${prMatch[1]}/${prMatch[2]}`.toLowerCase() !== EXPECTED_REPO) {
+        const owner = prMatch?.[1];
+        const repo = prMatch?.[2];
+        const number = prMatch?.[3];
+        if (!owner || !repo || !number || `${owner}/${repo}`.toLowerCase() !== EXPECTED_REPO) {
           return {
             outcome: "stop" as const,
             reason: `implement returned invalid or out-of-repo PR URL: ${prUrl}`,
           };
         }
+        const prRef = { owner, repo, number };
 
         const pr = { project: PROJECT, url: prUrl };
         // Transition this factory run's subject from the source issue (retained by transcribe-issue-factory)
@@ -455,70 +450,29 @@ const transcribeFactory = workflow(
           };
         }
 
-        let effectiveTier = maxTier(requestedTier, impl.value.riskTier);
-        let hardStopReason = impl.value.hardStopTriggered
-          ? (impl.value.hardStopReason ?? "author flagged hard-stop trigger")
-          : null;
-        let currentChangedFiles: Array<string> = [];
-        let deterministicDerivedFeatures: Array<FeatureIdValue> = [];
-        let needsFullFallback = false;
-
-        const applyChangedFilesAudit = (
-          outcome:
-            | { readonly outcome: "succeeded"; readonly value: ReadonlyArray<string> }
-            | { readonly outcome: "failed"; readonly reason: string },
-        ) => {
-          if (outcome.outcome !== "succeeded") {
-            // Fail closed: if changed files cannot be read deterministically, treat as tier3 + hard-stop.
-            effectiveTier = "tier3";
-            needsFullFallback = true;
-            if (!hardStopReason) {
-              hardStopReason = `could not deterministically read PR changed files (${outcome.reason})`;
-            }
-            return;
-          }
-          currentChangedFiles = [...outcome.value];
-          const tier3Hits = currentChangedFiles.filter(isTier3Path);
-          if (tier3Hits.length > 0) {
-            effectiveTier = "tier3";
-          } else if (currentChangedFiles.some(isTier2Path)) {
-            effectiveTier = maxTier(effectiveTier, "tier2");
-          }
-          const rule3Hits = currentChangedFiles.filter(isRule3HardStopPath);
-          if (rule3Hits.length > 0 && !hardStopReason) {
-            hardStopReason = `Rule 3 governance/build/CI path modified: ${rule3Hits.slice(0, 5).join(", ")}${rule3Hits.length > 5 ? ` (+${rule3Hits.length - 5} more)` : ""}`;
-          }
-          const derived = deriveFeaturesFromFiles(currentChangedFiles);
-          deterministicDerivedFeatures = derived.features;
-          needsFullFallback = derived.needsFullFallback;
-        };
-
-        const initFiles = yield* readPrChangedFiles("read-files-init", prUrl);
-        applyChangedFilesAudit(initFiles);
-        yield* tags(["transcribe", effectiveTier, autoMerge ? "full-send" : "full-stop"]);
+        const initFiles = yield* readPrChangedFiles("read-files-init", prRef);
+        let fileAudit = auditChangedFiles(initFiles);
+        let effectiveTier = maxTier(requestedTier, impl.value.riskTier, fileAudit.tierFloor);
+        let hardStopReason =
+          (impl.value.hardStopTriggered
+            ? (impl.value.hardStopReason ?? "author flagged hard-stop trigger")
+            : null) ?? fileAudit.hardStopReason;
+        yield* tags(["transcribe", effectiveTier, modeTag]);
 
         let currentHeadSha = initPr.headSha;
-        let lastVerifier = null;
-        let lastAuditor = null;
+        let lastVerifier: typeof VerifierResult.Type | null = null;
+        let lastAuditor: typeof AuditorResult.Type | null = null;
         let priorProofFeedback: string | null = null;
-        let cleared = false;
 
         for (let round = 1; round <= MAX_REVIEW_ROUNDS; round++) {
           const combinedFeatures = Array.from(
-            new Set<FeatureIdValue>([...deterministicDerivedFeatures, ...impl.value.affectedFeatures]),
+            new Set<FeatureIdValue>([...fileAudit.derivedFeatures, ...impl.value.affectedFeatures]),
           );
-          const verifyCmd =
-            effectiveTier === "tier3"
-              ? "scripts/vm --extended"
-              : effectiveTier === "tier2" && !needsFullFallback && combinedFeatures.length > 0
-                ? combinedFeatures
-                    .map(
-                      (f) => `scripts/vm --feature ${f}`,
-                    )
-                    .join(" && ")
-                : effectiveTier === "tier2"
-                  ? "scripts/vm --full"
-                  : "scripts/vm --fast";
+          const verifyCmd = buildVerifyCommand(
+            effectiveTier,
+            combinedFeatures,
+            fileAudit.needsFullFallback,
+          );
 
           const verified = yield* agent(`verify-codex-r${round}`, {
             project: PROJECT,
@@ -535,11 +489,10 @@ const transcribeFactory = workflow(
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
               `Current risk tier: ${effectiveTier} (independently assess git diff --name-status origin/main...${currentHeadSha}: classify as tier3 if it touches or renames ${TIER3_PATHS}, and if you upgrade to tier3 run scripts/vm --extended immediately).`,
-              currentChangedFiles.length > 0
-                ? `Changed files from forge (${currentChangedFiles.length}): ${currentChangedFiles.join(", ")}`
+              fileAudit.changedFiles.length > 0
+                ? `Changed files from forge (${fileAudit.changedFiles.length}): ${fileAudit.changedFiles.join(", ")}`
                 : "",
               priorProofFeedback ? `Prior proof audit feedback to address: ${priorProofFeedback}` : "",
-              ``,
               `Steps:`,
               `1. Fetch origin and checkout ${currentHeadSha} (detached HEAD). Verify git rev-parse HEAD == ${currentHeadSha} and git status --short is clean.`,
               `2. Read AGENTS.md and .agents/skills/verify-transcribe/SKILL.md plus affected files in .agents/skills/verify-transcribe/features/ derived directly from the diff.`,
@@ -556,6 +509,11 @@ const transcribeFactory = workflow(
           });
 
           const expectedTierAfterVerify = maxTier(effectiveTier, verified.value.assessedTier);
+          const expectedVerifyCmd = buildVerifyCommand(
+            expectedTierAfterVerify,
+            combinedFeatures,
+            fileAudit.needsFullFallback,
+          );
           // Runs in a fresh throwaway worktree with full-access so non-interactive read-only
           // `git fetch` / `git diff` commands execute without approval pauses; the agent is
           // instructed not to edit or push, and the worktree is discarded after completion.
@@ -574,7 +532,7 @@ const transcribeFactory = workflow(
               `Branch: ${impl.value.branch}`,
               `Expected HEAD SHA: ${currentHeadSha}`,
               `Current risk tier: ${expectedTierAfterVerify} (independently classify assessedTier; tier3 if touching ${TIER3_PATHS}).`,
-              `Expected verification command: ${verifyCmd}`,
+              `Expected verification command: ${expectedVerifyCmd}`,
               ``,
               `Verifier (GPT-6.3 Astra) report to audit:`,
               JSON.stringify(verified.value, null, 2),
@@ -600,7 +558,7 @@ const transcribeFactory = workflow(
           const tierUpgraded = nextTier !== effectiveTier;
           effectiveTier = nextTier;
           if (tierUpgraded) {
-            yield* tags(["transcribe", effectiveTier, autoMerge ? "full-send" : "full-stop"]);
+            yield* tags(["transcribe", effectiveTier, modeTag]);
           }
 
           if (verified.value.hardStopTriggered && !hardStopReason) {
@@ -624,8 +582,15 @@ const transcribeFactory = workflow(
             !shaMatches || audited.value.proofVerdict !== "VALID" || tierUpgraded;
 
           if (!hasCodeFindings && !needsProofRerun) {
-            cleared = true;
-            break;
+            return {
+              outcome: "cleared" as const,
+              prUrl,
+              headSha: currentHeadSha,
+              effectiveTier,
+              hardStopReason,
+              lastVerifier: verified.value,
+              lastAuditor: audited.value,
+            };
           }
 
           if (round === MAX_REVIEW_ROUNDS) {
@@ -682,11 +647,13 @@ const transcribeFactory = workflow(
             };
           }
           currentHeadSha = afterFix.headSha;
-          const afterFixFiles = yield* readPrChangedFiles(`read-files-fix-r${round}`, prUrl);
+          const afterFixFiles = yield* readPrChangedFiles(`read-files-fix-r${round}`, prRef);
+          fileAudit = auditChangedFiles(afterFixFiles);
           const tierBeforeFix = effectiveTier;
-          applyChangedFilesAudit(afterFixFiles);
+          effectiveTier = maxTier(effectiveTier, fileAudit.tierFloor);
+          hardStopReason ??= fileAudit.hardStopReason;
           if (effectiveTier !== tierBeforeFix) {
-            yield* tags(["transcribe", effectiveTier, autoMerge ? "full-send" : "full-stop"]);
+            yield* tags(["transcribe", effectiveTier, modeTag]);
           }
           if (fix.value.hardStopTriggered && !hardStopReason) {
             hardStopReason = fix.value.hardStopReason ?? "fix round flagged hard-stop trigger";
@@ -694,7 +661,7 @@ const transcribeFactory = workflow(
         }
 
         return {
-          outcome: cleared ? ("cleared" as const) : ("not-cleared" as const),
+          outcome: "not-cleared" as const,
           prUrl,
           headSha: currentHeadSha,
           effectiveTier,
@@ -710,8 +677,6 @@ const transcribeFactory = workflow(
     }
 
     const pr = { project: PROJECT, url: buildResult.prUrl };
-    const { headSha: currentHeadSha, effectiveTier, hardStopReason, lastVerifier, lastAuditor } =
-      buildResult;
 
     if (buildResult.outcome !== "cleared") {
       yield* ask("escalate-review", {
@@ -720,14 +685,17 @@ const transcribeFactory = workflow(
         choices: ["acknowledge"],
         data: {
           prUrl: buildResult.prUrl,
-          headSha: currentHeadSha,
-          verifier: lastVerifier,
-          auditor: lastAuditor,
+          headSha: buildResult.headSha,
+          verifier: buildResult.lastVerifier,
+          auditor: buildResult.lastAuditor,
         },
         timeout: "3 days",
       });
       return yield* stop("review did not converge within round budget");
     }
+
+    const { headSha: currentHeadSha, effectiveTier, hardStopReason, lastVerifier, lastAuditor } =
+      buildResult;
 
     const standing = yield* pullRequests.wait("ci-checks", pr, {
       until: "checks",
@@ -755,10 +723,10 @@ const transcribeFactory = workflow(
       `- **Reviewed HEAD:** \`${currentHeadSha}\``,
       `- **Risk tier:** \`${effectiveTier}\``,
       `- **Author:** \`${MODELS.author.instanceId}/${MODELS.author.model}\``,
-      `- **Independent Verifier:** \`${MODELS.verifier.instanceId}/${MODELS.verifier.model}\` — **${lastVerifier?.verdict}** (\`wheel sha256\`: \`${lastVerifier?.wheelSha256 ?? "n/a"}\`)`,
-      `- **Third-Family Auditor & Proof Check:** \`${MODELS.auditor.instanceId}/${MODELS.auditor.model}\` — **${lastAuditor?.verdict}** (proof: **${lastAuditor?.proofVerdict}**)`,
+      `- **Independent Verifier:** \`${MODELS.verifier.instanceId}/${MODELS.verifier.model}\` — **${lastVerifier.verdict}** (\`wheel sha256\`: \`${lastVerifier.wheelSha256 ?? "n/a"}\`)`,
+      `- **Third-Family Auditor & Proof Check:** \`${MODELS.auditor.instanceId}/${MODELS.auditor.model}\` — **${lastAuditor.verdict}** (proof: **${lastAuditor.proofVerdict}**)`,
       `- **Hard-stop triggers:** ${hardStopReason ?? "none"}`,
-      `- **Proof summary:** ${lastVerifier?.proofSummary ?? ""}`,
+      `- **Proof summary:** ${lastVerifier.proofSummary}`,
     ].join("\n");
 
     yield* step("post-summary", { returns: Schema.Void }, pullRequests.comment(pr, reviewSummary));
@@ -776,8 +744,8 @@ const transcribeFactory = workflow(
           headSha: currentHeadSha,
           riskTier: effectiveTier,
           hardStopReason,
-          wheelSha256: lastVerifier?.wheelSha256 ?? null,
-          proofSummary: lastVerifier?.proofSummary ?? "",
+          wheelSha256: lastVerifier.wheelSha256,
+          proofSummary: lastVerifier.proofSummary,
         },
         timeout: "3 days",
       });

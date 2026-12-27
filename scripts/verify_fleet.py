@@ -13,17 +13,23 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import inspect
+import io
 import json
 import os
+import shlex
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
-from transcribe.model import Request
-from transcribe.wire import receive, receive_hello, send
+from transcribe.cache import Complete, publish
+from transcribe.cli import helper_command
+from transcribe.config import Settings
+from transcribe.model import Layout, Request
+from transcribe.wire import Error, receive, receive_hello, send
 
 
 def _run(cmd: list[str], *, input_bytes: bytes | None = None, timeout: int = 45):
@@ -37,60 +43,39 @@ def _run(cmd: list[str], *, input_bytes: bytes | None = None, timeout: int = 45)
 
 
 def _check_host_hello(label: str, cmd: list[str]) -> tuple[str, str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    request = Request(
+        protocol=1,
+        digest=hashlib.sha256(b"fleet-probe").hexdigest(),
+        kind="image",
+        pages=(1,),
+        scope=(),
     )
-    assert proc.stdin and proc.stdout and proc.stderr
-    try:
-        try:
-            hello = receive_hello(proc.stdout)
-        except Exception as exc:
-            err = proc.stderr.read().decode(errors="replace").strip()
-            raise RuntimeError(
-                f"{label} handshake failed: {exc} (stderr={err!r})"
-            ) from exc
-        req = Request(
-            protocol=1,
-            digest=hashlib.sha256(b"fleet-probe").hexdigest(),
-            kind="image",
-            pages=(1,),
-            scope=("__fleet_nonexistent_workspace__",),
-        )
-        send(proc.stdin, req.model_dump_json().encode())
-        reply = json.loads(receive(proc.stdout))
-        assert reply.get("code") == 77, (
-            f"{label}: expected exit-77 error frame, got {reply}"
-        )
-        send(proc.stdin, b"")
-        proc.stdin.close()
-        proc.wait(timeout=15)
-        return hello.version, hello.cache_root
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+    packet = io.BytesIO()
+    send(packet, request.model_dump_json().encode())
+    proc = subprocess.run(
+        cmd, input=packet.getvalue(), capture_output=True, timeout=15, check=True
+    )
+    stream = io.BytesIO(proc.stdout)
+    hello = receive_hello(stream)
+    reply = Error.model_validate_json(receive(stream))
+    if reply.code != 77:
+        raise RuntimeError(f"{label}: expected exit-77 error frame, got {reply}")
+    return hello.version, hello.cache_root
 
 
 def _check_pc_hello() -> tuple[str, str]:
     """Run the handshake + exit-77 check directly from Windows to wsl.exe (bypassing Windows sshd binary pipes)."""
-    probe = (
-        "import hashlib, json, subprocess; "
-        "from transcribe.config import settings; "
-        "from transcribe.cli import helper_command; "
-        "from transcribe.model import Request; "
-        "from transcribe.wire import receive, receive_hello, send; "
-        "cmd = helper_command(settings()); "
-        "p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE); "
-        "h = receive_hello(p.stdout); "
-        "req = Request(protocol=1, digest=hashlib.sha256(b'fleet-probe').hexdigest(), kind='image', pages=(1,), scope=('__fleet_nonexistent_workspace__',)); "
-        "send(p.stdin, req.model_dump_json().encode()); "
-        "reply = json.loads(receive(p.stdout)); "
-        "assert reply.get('code') == 77, reply; "
-        "send(p.stdin, b''); p.stdin.close(); p.wait(timeout=15); "
-        "print(json.dumps({'version': h.version, 'cache_root': h.cache_root}))"
+    probe = "\n".join(
+        [
+            "import hashlib, io, json, subprocess",
+            "from transcribe.cli import helper_command",
+            "from transcribe.config import settings",
+            "from transcribe.model import Request",
+            "from transcribe.wire import Error, receive, receive_hello, send",
+            inspect.getsource(_check_host_hello),
+            'version, cache_root = _check_host_hello("pc->wsl", helper_command(settings()))',
+            'print(json.dumps({"version": version, "cache_root": cache_root}))',
+        ]
     )
     b64 = base64.b64encode(probe.encode("utf-8")).decode("ascii")
     ps = (
@@ -109,73 +94,64 @@ def _check_large_frame_cli(hosts: list[str], cache_root: Path) -> dict[str, int]
     """Verify >160 KiB binary frame transfer end-to-end through real transcribe CLIs."""
     nonce = os.urandom(16).hex()
     large_text = f"fleet-ok-{nonce} " + ("x" * (170 * 1024))
-    with tempfile.TemporaryDirectory(prefix="transcribe-fleet-") as td:
-        img = Path(td) / "probe.png"
-        Image.new("RGB", (16, 16), "white").save(img, format="PNG")
-        raw = img.read_bytes() + nonce.encode()
-        # Append trailing comment chunk? Keep valid PNG by embedding nonce in tEXt via PIL PngInfo
-        from PIL.PngImagePlugin import PngInfo
-
-        info = PngInfo()
-        info.add_text("fleet", nonce)
-        Image.new("RGB", (16, 16), "white").save(img, format="PNG", pnginfo=info)
-        raw = img.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        req = Request(protocol=1, digest=digest, kind="image", pages=(1,))
-        key = req.key(1)
-        entry_path = cache_root / key[:2] / f"{key}.json"
-        entry_path.parent.mkdir(parents=True, exist_ok=True)
-        entry_path.write_text(
-            json.dumps(
-                {
-                    "key": key,
-                    "result": {
-                        "html": f"<div data-label='Text'><p>{large_text}</p></div>",
-                        "width": 16,
-                        "height": 16,
-                        "warnings": [],
-                    },
-                }
+    info = PngInfo()
+    info.add_text("fleet", nonce)
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "white").save(buf, format="PNG", pnginfo=info)
+    raw = buf.getvalue()
+    digest = hashlib.sha256(raw).hexdigest()
+    req = Request(protocol=1, digest=digest, kind="image", pages=(1,))
+    key = req.key(1)
+    entry_path = cache_root / key[:2] / f"{key}.json"
+    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    entry_path.parent.mkdir(exist_ok=True, mode=0o700)
+    publish(
+        entry_path,
+        Complete(
+            key=key,
+            result=Layout(
+                html=f"<div data-label='Text'><p>{large_text}</p></div>",
+                width=16,
+                height=16,
             ),
-            encoding="utf-8",
-        )
-        sizes: dict[str, int] = {}
-        try:
-            for host in hosts:
-                if host == "wsl":
-                    proc = _run(["transcribe", "--jsonl", "-"], input_bytes=raw)
-                elif host == "pc":
-                    win_tmp = (
-                        Path("/mnt/c/Users/pietr/AppData/Local/Temp")
-                        / f"fleet-{nonce}.png"
-                    )
-                    win_tmp.write_bytes(raw)
-                    try:
-                        proc = _run(
-                            [
-                                "ssh",
-                                "pc",
-                                f"transcribe --jsonl C:\\Users\\pietr\\AppData\\Local\\Temp\\fleet-{nonce}.png",
-                            ]
-                        )
-                    finally:
-                        win_tmp.unlink(missing_ok=True)
-                else:
-                    proc = _run(
-                        ["ssh", "mac", "~/.local/bin/transcribe --jsonl -"],
-                        input_bytes=raw,
-                    )
-                assert proc.returncode == 0, (
-                    f"{host} CLI large-frame check failed ({proc.returncode}): "
-                    f"{proc.stderr.decode(errors='replace')}"
+        ),
+    )
+    sizes: dict[str, int] = {}
+    try:
+        for host in hosts:
+            if host == "wsl":
+                proc = _run(["transcribe", "--jsonl", "-"], input_bytes=raw)
+            elif host == "pc":
+                win_tmp = (
+                    Path("/mnt/c/Users/pietr/AppData/Local/Temp") / f"fleet-{nonce}.png"
                 )
-                rec = json.loads(proc.stdout.decode("utf-8"))
-                assert f"fleet-ok-{nonce}" in rec["text"]
-                assert len(rec["text"]) > 160 * 1024
-                sizes[host] = len(proc.stdout)
-        finally:
-            entry_path.unlink(missing_ok=True)
-        return sizes
+                win_tmp.write_bytes(raw)
+                try:
+                    proc = _run(
+                        [
+                            "ssh",
+                            "pc",
+                            f"transcribe --jsonl C:\\Users\\pietr\\AppData\\Local\\Temp\\fleet-{nonce}.png",
+                        ]
+                    )
+                finally:
+                    win_tmp.unlink(missing_ok=True)
+            else:
+                proc = _run(
+                    ["ssh", "mac", "~/.local/bin/transcribe --jsonl -"],
+                    input_bytes=raw,
+                )
+            assert proc.returncode == 0, (
+                f"{host} CLI large-frame check failed ({proc.returncode}): "
+                f"{proc.stderr.decode(errors='replace')}"
+            )
+            rec = json.loads(proc.stdout.decode("utf-8"))
+            assert f"fleet-ok-{nonce}" in rec["text"]
+            assert len(rec["text"]) > 160 * 1024
+            sizes[host] = len(proc.stdout)
+    finally:
+        entry_path.unlink(missing_ok=True)
+    return sizes
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,40 +165,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wheel", type=Path, default=None)
     args = parser.parse_args(argv)
 
+    version_cmds: dict[str, list[str]] = {
+        "wsl": ["transcribe", "--version"],
+        "pc": ["ssh", "pc", "transcribe --version"],
+        "mac": ["ssh", "mac", "~/.local/bin/transcribe --version"],
+    }
+    hello_cmds: dict[str, tuple[str, list[str]]] = {
+        "wsl": ("wsl", ["transcribe-host"]),
+        "mac": (
+            "mac->wsl",
+            ["ssh", "mac", shlex.join(helper_command(Settings(host="wsl"), "darwin"))],
+        ),
+    }
+
     versions: dict[str, str] = {}
     hello_versions: dict[str, str] = {}
     cache_roots: dict[str, str] = {}
 
     for host in args.hosts:
-        if host == "wsl":
-            ver = _run(["transcribe", "--version"])
-            assert ver.returncode == 0, f"wsl version failed: {ver.stderr.decode()}"
-            versions[host] = ver.stdout.decode().strip()
-            hv, cr = _check_host_hello("wsl", ["transcribe-host"])
-            hello_versions[host], cache_roots[host] = hv, cr
-        elif host == "pc":
-            ver = _run(["ssh", "pc", "transcribe --version"])
-            assert ver.returncode == 0, (
-                f"pc unreachable or missing transcribe: {ver.stderr.decode()}"
-            )
-            versions[host] = ver.stdout.decode().strip()
-            hv, cr = _check_pc_hello()
-            hello_versions[host], cache_roots[host] = hv, cr
-        elif host == "mac":
-            ver = _run(["ssh", "mac", "~/.local/bin/transcribe --version"])
-            assert ver.returncode == 0, (
-                f"mac unreachable or missing transcribe: {ver.stderr.decode()}"
-            )
-            versions[host] = ver.stdout.decode().strip()
-            hv, cr = _check_host_hello(
-                "mac->wsl",
-                [
-                    "ssh",
-                    "mac",
-                    "ssh -T -o BatchMode=yes wsl '~/.local/bin/transcribe-host'",
-                ],
-            )
-            hello_versions[host], cache_roots[host] = hv, cr
+        ver = _run(version_cmds[host])
+        assert ver.returncode == 0, (
+            f"{host} unreachable or missing transcribe: "
+            f"{ver.stderr.decode(errors='replace')}"
+        )
+        versions[host] = ver.stdout.decode(errors="replace").strip()
+        hello_versions[host], cache_roots[host] = (
+            _check_pc_hello() if host == "pc" else _check_host_hello(*hello_cmds[host])
+        )
 
     assert len(set(versions.values())) == 1, f"version skew: {versions}"
     assert len(set(hello_versions.values())) == 1, (
