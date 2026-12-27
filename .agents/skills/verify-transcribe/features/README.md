@@ -12,6 +12,7 @@ This directory is the maintained source for verifying the user-facing guarantees
 ## Driving conventions
 
 - Use `scripts/vm --feature <id>` for a focused run. For Tier 3, use `scripts/vm --extended`. Adding `--extended` to a feature runs the full offline suite with coverage. Both modes save evidence in `.audit/heaven-*/proof-<slug>/`.
+- Billing, cache and wire runs include the installed-wheel system tests. Media, provider and quality runs exercise the checkout after the wheel audit. Choose `--full` or `--extended` to cover both in one run.
 - Treat every command and test selector as literal. Keep quoted names and flags unchanged.
 - For bespoke repros against the built wheel, always observe both CLI output (stdout/stderr/exit code) and an independent external effect (`FakeModalServer.service.accepted` count, on-disk cache JSON and permissions, or outbound-blocked socket check).
 - Remove temporary fixtures on teardown, never `.audit/heaven-*/proof-<slug>/`.
@@ -19,7 +20,7 @@ This directory is the maintained source for verifying the user-facing guarantees
 ## Proof and skip reporting
 
 - Record commit SHA, `sha256sum` of `dist/transcribe_filter-*.whl`, exact commands, exit codes, and observed outputs.
-- Every `--full`, `--extended`, and `--feature` run asserts `tests > 0 and skipped == 0 and failures == 0 and errors == 0` in JUnit XML.
+- Every `--full`, `--extended`, and `--feature` run asserts `tests > 0 and skipped == 0 and failures == 0 and errors == 0` in JUnit XML. Use `junit.xml` to identify the cases that ran. Read the test assertions for values that pytest captures on success.
 - Live GPU tests (`tests/live/`) are opt-in and never run during automated offline verification; report that explicitly under limits.
 
 ## Feature entry contract

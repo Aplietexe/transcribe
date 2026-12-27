@@ -9,7 +9,7 @@ Replay saved Chandra and WhisperX results to check OCR rendering and speech omis
 
 ## How to get to it (user POV)
 
-Run `scripts/vm --feature quality-replay` for the replay tests or `scripts/vm --extended` for the full suite with coverage.
+Run `scripts/vm --feature quality-replay` to select `tests/eval`. Add `--extended` to build a fresh wheel and run the full offline suite with coverage, including installed-wheel tests.
 
 ## Driving it with verify-transcribe
 
@@ -20,4 +20,4 @@ Confirm the report includes the saved probe replay and the damaged output cases 
 
 ## Gotchas
 
-These tests use saved model output. They cannot measure the quality of a new deployment.
+The focused run builds and audits a fresh wheel, then runs the replay tests against the checkout. These behavior checks use saved model output. They cannot measure the quality of a new deployment.

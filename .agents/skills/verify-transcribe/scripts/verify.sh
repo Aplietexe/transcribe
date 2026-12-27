@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/../../../.." && pwd)
-cd "$ROOT"
+ROOT=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 
 usage() {
     cat <<'EOF'
@@ -17,9 +16,9 @@ Modes (choose exactly one):
 
 Options:
   --extended                With --feature, expand the run to the full suite with coverage
-  --no-build                Reuse an existing wheel for --feature without --extended
+  --no-build                Reuse a wheel for --feature diagnostics only (no commit proof)
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
-  --evidence-dir <path>     Directory for proof logs and JUnit XML (default: .audit/proof-<mode>-<ts>)
+  --evidence-dir <path>     Save run.log and junit.xml outside dist/ without overwriting earlier runs
   -h, --help                Show this help
 
 Feature IDs:
@@ -30,7 +29,7 @@ EOF
 declare -A FEATURE_TESTS=(
     [billing-and-policy]="tests/unit/test_billing.py tests/unit/test_config.py tests/integration/test_provider.py tests/system/test_installed.py"
     [cache-and-dedup]="tests/unit/test_model.py tests/integration/test_coordinator.py tests/integration/test_histories.py tests/integration/test_races.py tests/integration/test_schedules.py tests/system/test_installed.py"
-    [wire-and-clients]="tests/unit/test_cli.py tests/unit/test_config.py tests/integration/test_transport.py tests/system/test_installed.py"
+    [wire-and-clients]="tests/unit/test_cli.py tests/unit/test_config.py tests/unit/test_contracts.py tests/integration/test_transport.py tests/integration/test_fleet.py tests/system/test_installed.py"
     [media-and-rendering]="tests/unit/test_render.py tests/integration/test_media.py tests/eval/test_quality_replay.py"
     [provider-and-workers]="tests/unit/test_contracts.py tests/integration/test_worker_contracts.py tests/integration/test_provider.py tests/integration/test_workers.py tests/integration/test_deploy.py"
     [quality-replay]="tests/eval"
@@ -73,8 +72,12 @@ while [[ $# -gt 0 ]]; do
         --require-wheel) REQUIRE_WHEEL=1 ;;
         --evidence-dir)
             shift
-            [[ $# -gt 0 ]] || { echo "ERROR: --evidence-dir requires a path" >&2; exit 2; }
-            EVIDENCE_DIR="$1"
+            [[ -n "${1:-}" ]] || { echo "ERROR: --evidence-dir requires a path" >&2; exit 2; }
+            EVIDENCE_DIR=$(realpath -m -- "$1")
+            if [[ "$EVIDENCE_DIR/" == "$ROOT/dist/"* ]]; then
+                echo "ERROR: choose an evidence directory outside the wheel build directory" >&2
+                exit 2
+            fi
             ;;
         -h|--help) usage; exit 0 ;;
         *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -105,19 +108,6 @@ if [[ -n "$EVIDENCE_DIR" && ( "$MODE" == "fast" || "$MODE" == "doctor" ) ]]; the
     echo "ERROR: --evidence-dir is only valid with --full, --extended, or --feature" >&2
     exit 2
 fi
-
-print_git_state() {
-    local head dirty_count
-    head=$(git rev-parse HEAD)
-    dirty_count=$(git status --porcelain | wc -l | tr -d '[:space:]')
-    echo "head: $head ($(git rev-parse --abbrev-ref HEAD))"
-    if [[ "$dirty_count" -gt 0 ]]; then
-        echo "tree: dirty ($dirty_count uncommitted path(s); NOT clean commit proof)"
-        git status --short
-    else
-        echo "tree: clean"
-    fi
-}
 
 wait_for_worktree_setup() {
     local marker="$ROOT/.t3/setup-running"
@@ -164,14 +154,10 @@ run_static() {
 }
 
 run_isolated() {
-    if ! unshare -Urn bash -c 'ip link set lo up' >/dev/null 2>&1; then
-        echo "ERROR: unprivileged unshare -Urn is unavailable; cannot prove offline isolation" >&2
-        return 1
-    fi
     unshare -Urn bash -euo pipefail -c '
         ip link set lo up
         .venv/bin/python scripts/verify_gates.py offline
-        UV_OFFLINE=1 "$@"
+        UV_OFFLINE=1 PYTEST_ADDOPTS= "$@"
     ' _ "$@"
 }
 
@@ -179,7 +165,6 @@ run_doctor() {
     local status=0
     echo "=== Transcribe Verification Doctor ==="
     echo "repo: $ROOT"
-    print_git_state
 
     for cmd in uv python3 git ffmpeg ffprobe jq rg; do
         if command -v "$cmd" >/dev/null 2>&1; then
@@ -219,16 +204,10 @@ run_doctor() {
         done
     fi
 
-    if [[ -f "$ROOT/.t3/setup-running" ]]; then
-        echo "notice: .t3/setup-running present (PID $(cat "$ROOT/.t3/setup-running"))"
-    elif [[ -f "$ROOT/.t3/setup-failed" ]]; then
-        echo "WARNING: .t3/setup-failed present" >&2
-    fi
-
     local wheels=(dist/transcribe_filter-*.whl)
     if [[ -e "${wheels[0]}" ]]; then
         if python3 scripts/verify_gates.py wheel; then
-            echo "ok: wheel RECORD clean"
+            echo "ok: wheel RECORD clean (existing wheel, source revision unknown)"
         else
             echo "BAD: wheel RECORD audit failed" >&2
             status=1
@@ -246,30 +225,47 @@ run_doctor() {
 run_suite() {
     local label="$1"
     shift
-    local evidence_dir="${EVIDENCE_DIR:-$ROOT/.audit/proof-${label}-$(date +%Y%m%d-%H%M%S)}"
+    local header kind=proof
+    if ((NO_BUILD)); then
+        kind=diagnostic
+        header="Diagnostic only (--no-build). The reused wheel is unbound to this checkout."
+    else
+        local head changes
+        head=$(git rev-parse HEAD)
+        changes=$(git status --short --untracked-files=normal)
+        header="head: $head"
+        if [[ -n "$changes" ]]; then
+            header+=$'\ntree: dirty (NOT clean commit proof)\n'"$changes"
+        else
+            header+=$'\ntree: clean'
+        fi
+    fi
+    local evidence_dir="${EVIDENCE_DIR:-$ROOT/.audit/$kind-$label-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$evidence_dir"
     local log="$evidence_dir/run.log"
     local junit="$evidence_dir/junit.xml"
+    if [[ -e "$junit" ]] || ! (set -o noclobber; : > "$log"); then
+        echo "ERROR: choose a new evidence directory for this run: $evidence_dir" >&2
+        return 1
+    fi
     {
-        if [[ "$MODE" == "feature" ]]; then
-            echo "=== Feature verification: $label ==="
-        fi
-        print_git_state
-        wait_for_worktree_setup
+        echo "=== Verification: $label ==="
+        echo "$header"
         run_static
         build_and_audit_wheel
         run_isolated .venv/bin/pytest --junitxml="$junit" "$@"
         .venv/bin/python scripts/verify_gates.py junit "$junit"
     } 2>&1 | tee "$log"
-    echo "Proof saved in $evidence_dir"
+    echo "Results saved in $evidence_dir"
 }
 
+cd "$ROOT"
+wait_for_worktree_setup
 case "$MODE" in
     doctor)
         run_doctor
         ;;
     fast)
-        wait_for_worktree_setup
         run_static
         run_isolated .venv/bin/pytest --no-cov tests/unit tests/eval -q
         ;;

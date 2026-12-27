@@ -5,7 +5,7 @@ Before dispatching new inference work, `transcribe-host` verifies workspace iden
 ## Sub-features
 
 - `spend-cap-gates` rejects non-zero `spend_limit`, `bool`/`float` TOML literals, expired or future `verified_on` dates, missing `Credits` adjustments, and non-zero billed or Plan Cost with exit `77`.
-- `router-pinning-and-failover` pins a multi-page job to one eligible workspace, re-checks credit every 4 PDF pages or 60 seconds, fails over when credit is low, and distinguishes exit `75` (transient/capacity/credit) from exit `77` (policy/auth/anomaly).
+- `router-pinning-and-failover` can try another workspace only before pinning new work. The router rechecks credit after four PDF dispatches or 60 seconds. Low credit on the pinned workspace stops new work with exit `75`.
 - `project-rules` intersects `[[rule]]` policies across input path, resolved symlink path, and current working directory using NFC-normalized paths (case-insensitive on macOS, Windows, and `/mnt/<drive>`), with `allow = []` blocking automatic runs.
 - `zero-cred-cache-hit` serves full cache hits without connecting to Modal or requiring workspace credentials.
 
@@ -23,7 +23,7 @@ Preconditions:
 - No manual override points `HOME`, `XDG_CONFIG_HOME`, or `XDG_CACHE_HOME` at real `~/.config/transcribe` or `~/.cache/transcribe`.
 
 - **Run full billing-and-policy feature suite.** Execute `scripts/vm --feature billing-and-policy`. Unit billing/config suites, real-SDK loopback gRPC billing/identity tests (`test_provider.py`), and installed-wheel policy/spend/cache-hit tests (`test_installed.py`) all pass inside `unshare -Urn` with `skipped == 0`.
-- **Verify zero Modal contact on policy refusal and full cache hit.** Inspect `.audit/heaven-*/proof-billing-and-policy-*/run.log` for `test_installed.py`: `FakeModalServer.service.lookups` and `billing_reads` stay at 0 on `allow = []` refusal and on zero-credential cache replay.
+- **Check refusal and replay separately.** In `junit.xml`, find the installed cases starting with `test_installed_spend_policy` and `test_cold_pdf_image_and_delayed_video`. The first asserts exit `77` and zero lookups, billing reads and accepted calls for `allow = []`. The second removes credentials after three accepted PDF pages. Replay by new filename and stdin leaves all three counters unchanged.
 - **Verify exit 75 vs. 77 split.** Inspect `test_provider.py` (`test_connect_remaining_and_identity_mismatch`): gRPC `UNAVAILABLE` during connect or billing yields exit `75`, while `PERMISSION_DENIED`, wrong workspace name, or non-zero `billed_cost` yields exit `77`.
 
 ## Gotchas

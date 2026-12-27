@@ -5,8 +5,8 @@
 ## Sub-features
 
 - `hello-handshake-and-banners` verifies `b"TR01"` + `Hello` version/cache-root framing and decodes UTF-8 or UTF-16LE `wsl.exe`/SSH error banners into exit `75` diagnostics.
-- `short-read-and-duplex-framing` loops `read_exact` across short/unbuffered pipe reads and surfaces queued `Error` frames over broken pipes.
-- `client-only-isolation` verifies the wheel installs without `modal` on client machines and serves `--version`, `--pages`, `--lang`, `--jsonl`, and stdin `-` cleanly.
+- `short-read-and-duplex-framing` reassembles short reads and surfaces queued `Error` frames over broken pipes. The allowed failure codes are `1`, `2`, `75` and `77`.
+- `client-only-isolation` exercises the installed client without Modal on Linux. Windows and macOS CI separately install the wheel, check that Modal is absent and run `--version`.
 - `cross-platform-helper-command` builds exact `wsl.exe --distribution <distro> --cd ~ --exec .local/bin/transcribe-host` on `win32` and `ssh -T -o BatchMode=yes ...` on `darwin`.
 
 ## How to get to it (user POV)
@@ -19,13 +19,15 @@
 
 Preconditions:
 
-- Fresh wheel built in `dist/` and `jq`/`rg` installed on `PATH`.
+- The VM runner builds the wheel and supplies `jq` and `rg`.
 
-- **Run full wire-and-clients feature suite.** Execute `scripts/vm --feature wire-and-clients`. Runs `test_cli.py`, `test_config.py`, `test_transport.py`, and `test_installed.py` (including both client-only and `[host]` venv installs, wheel `RECORD` audit, and `ssh` shim banner/framing tests) with `skipped == 0`.
-- **Verify client-only venv lacks `modal`.** Confirm `test_installed.py` asserts `import modal` exits non-zero in the client-only venv while Markdown/JSONL/stdin pipes succeed.
-- **Verify cross-machine parity (opt-in manual release check only, requires explicit user authorization, $0).** When explicitly authorized after a fleet rollout on live `wsl`/`pc`/`mac` installs, run `.venv/bin/python scripts/verify_fleet.py --wheel dist/transcribe_filter-*.whl` outside `unshare -Urn` to verify version, `Hello`, cache-root, and >160 KiB output parity. **Warning:** `verify_fleet.py` temporarily writes and deletes a random-nonce probe entry in live `~/.cache/transcribe`; never run it during automated PR verification (per `AGENTS.md`).
+- **Run offline.** Execute `scripts/vm --feature wire-and-clients`. Check `junit.xml` for CLI and config tests, wire exit codes in `test_contracts.py`, transport cases in `test_transport.py` and zero skips.
+- **Check both installs.** In `test_installed.py`, the fixture imports Modal in the host venv and checks for `ModuleNotFoundError` in the client venv. Find `test_pipes_and_format_change_without_modal_installed` for Markdown, JSONL and stdin. The development venv includes test dependencies and cannot prove client isolation.
+- **Check the offline fleet simulation.** Find both cases of `test_fleet_with_eligible_project_never_contacts_modal` in `test_fleet.py`. Temporary tool paths and an SSH shim simulate WSL and macOS. One case checks output over 160 KiB and the other rejects cache root skew. Both check for zero provider contact and no cache creation.
+- **Check actual machines only with explicit authorization after rollout.** From WSL outside the offline namespace, run `.venv/bin/python scripts/verify_fleet.py --wheel dist/transcribe_filter-*.whl`. The installed helper receives only an empty-scope request and must return a `77` error frame. Each client separately renders a synthetic reply from a temporary WSL file as over 160 KiB of JSONL. This writes no live cache entry.
 
 ## Gotchas
 
-- Windows OpenSSH (`sshd`) stalls on interactive bidirectional binary pipes, which is why `win32` uses `wsl.exe` directly; `verify_fleet.py` runs Windows handshake checks directly from Windows Python via `helper_command(settings())`.
+- The fleet script compares client versions with each other, helper `Hello` versions with each other, and cache roots across machines. It allows different client and helper versions. `--wheel` prints a reference digest only. It does not compare installed files.
+- For Windows the script uses `ssh pc` to start the installed uv tool's `Scripts\python.exe -I -c` via PowerShell. That Python process calls `wsl.exe` directly for the helper and separately for `/bin/cat` to read the synthetic frame.
 - Post-completion teardown errors in `host.py` or slow helper exit in `cli.py` must warn on stderr without corrupting already-complete stdout.
