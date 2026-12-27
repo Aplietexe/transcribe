@@ -71,14 +71,14 @@ async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
 async def connect_modal(
     route: Workspace, lifetime: AsyncExitStack, *, app_name: str = APP
 ) -> Account:
-    from grpclib.exceptions import GRPCError
-
     # Modal 1.7.1 reads the profile and prints to stdout on import failure.
     with redirect_stdout(sys.stderr):
         try:
             from .provider import ModalAccount
-        except (GRPCError, ValueError) as exc:
-            raise Failure("could not load Modal configuration", 77) from exc
+        except Exception as exc:
+            raise Failure(
+                f"could not initialize Modal ({type(exc).__name__})", 77
+            ) from exc
     return await ModalAccount.connect(route, lifetime, app_name=app_name)
 
 
@@ -178,11 +178,10 @@ def main() -> int:
                 signals=(signal.SIGTERM, signal.SIGHUP, signal.SIGINT),
             )
         )
-    except BrokenPipeError:
+    except (BrokenPipeError, KeyboardInterrupt, asyncio.CancelledError):
+        # A signal can interrupt cleanup after a failed write but before it surfaces.
         with open(os.devnull, "wb") as devnull:
             os.dup2(devnull.fileno(), sys.stdout.fileno())
-        return 1
-    except (KeyboardInterrupt, asyncio.CancelledError):
         return 1
     return 0
 
