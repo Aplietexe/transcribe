@@ -191,9 +191,9 @@ class ModalAccount(AccountWithLookup):
                 # Asked without a time, the library never says that the work is gone.
                 return await call.get.aio(timeout=5)
             except (modal.exception.InputCancellation, Exception) as exc:
-                if type(exc) is modal.exception.TimeoutError:
-                    continue  # still running
                 classified = classify_fetch(call_id, exc)
                 if classified is not None:
                     raise classified from exc
-                raise
+                if not isinstance(exc, TimeoutError):
+                    raise
+                # The work is still running.

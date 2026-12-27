@@ -458,6 +458,24 @@ def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retrie
         assert json.loads(receipt.read_bytes())["result"] == result.model_dump()
 
 
+def test_result_of_long_work_arrives(tmp_path, monkeypatch):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        srv.service.on_submit = lambda call: setattr(call, "seconds", 6)
+        req = Request(protocol=1, digest="6" * 64, kind="image", pages=(1,))
+
+        async def media(page):
+            return b"page"
+
+        async def recognize():
+            async with AsyncExitStack() as stack:
+                router = Router([_route()], lambda w: ModalAccount.connect(w, stack))
+                return await Cache(tmp_path, router).recognize(req, 1, media)
+
+        result = asyncio.run(recognize())
+        assert srv.service.accepted[0].sha256[:8] in result.html
+
+
 def test_work_that_modal_no_longer_has_is_run_again(tmp_path, monkeypatch):
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, tmp_path)
