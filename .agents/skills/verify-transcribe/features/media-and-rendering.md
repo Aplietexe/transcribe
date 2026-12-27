@@ -19,7 +19,7 @@ Preconditions:
 - `ffmpeg` and `ffprobe` are installed on `PATH` (`verify.sh --doctor` passes).
 
 - **Run full media-and-rendering feature suite.** Execute `scripts/vm --feature media-and-rendering`. Runs `test_render.py` (including Hypothesis block-marker and offset properties), `test_media.py` (real PDFium, Pillow, FFmpeg, FFprobe), and `test_quality_replay.py` with `skipped == 0`.
-- **Check audio.** Find `test_speech_flac_is_lossless_smaller_and_strips_metadata`, `test_default_audio_track_is_extracted_with_its_offset` and `test_speech_records_shift_segments_and_words_by_the_offset` in `junit.xml`. The media tests check extraction. The renderer applies the offset to segments and words.
+- **Check audio.** Find both cases of `test_audio_track_selection_and_offset` in `junit.xml`. `delayed-video-second-default` checks that the client selects the second track with a two-second offset. `audio-only-no-default` checks that it selects the first track with zero offset. Also find `test_speech_flac_is_lossless_smaller_and_strips_metadata` for FLAC extraction and `test_speech_records_shift_segments_and_words_by_the_offset` for segment and word timestamps.
 - **Check HTML rendering.** Confirm the render and replay cases cover raw `<` in math, bare sibling paragraphs, table math and HTML entities.
 
 ## Gotchas
