@@ -201,10 +201,10 @@ def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) ->
                             file=sys.stderr,
                         )
             finally:
+                p.stdout.close()
+                with suppress(OSError):
+                    p.stdin.close()
                 if p.poll() is None:
-                    p.stdout.close()
-                    with suppress(OSError):
-                        p.stdin.close()
                     try:
                         p.wait(timeout=WAIT_CLOSE_SECONDS)
                     except subprocess.TimeoutExpired:

@@ -1,13 +1,22 @@
+import argparse
 import hashlib
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from transcribe.cli import exchange, helper_command, main, send_to_host, snapshot
+from transcribe.cli import (
+    exchange,
+    helper_command,
+    main,
+    send_to_host,
+    snapshot,
+    transcribe,
+)
 from transcribe.config import Settings
 from transcribe.media import Media, prepare
 from transcribe.model import Failure, Request
@@ -176,6 +185,27 @@ def test_send_to_host_surfaces_queued_error_over_broken_pipe():
     with pytest.raises(Failure, match="closed its input") as err:
         send_to_host(BrokenWriter(), b"abc", io.BytesIO())
     assert err.value.code == 75
+
+
+def test_exited_helper_preserves_queued_error_on_pipe_close(tmp_path, monkeypatch):
+    path = tmp_path / "input.png"
+    Image.new("RGB", (8, 8), "blue").save(path)
+    cfg = tmp_path / "transcribe"
+    cfg.mkdir()
+    (cfg / "config.toml").write_text('host = "wsl"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    args = argparse.Namespace(file=str(path), pages=None, lang=None, jsonl=False)
+    data = replies({"code": 77, "message": "policy denied"}).getvalue()
+    with subprocess.Popen(
+        [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({data!r})"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as helper:
+        assert helper.wait(timeout=10) == 0
+        monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: helper)
+        with pytest.raises(Failure, match="policy denied") as err:
+            transcribe(args)
+        assert err.value.code == 77
 
 
 def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbinary):
