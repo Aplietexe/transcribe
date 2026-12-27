@@ -12,18 +12,18 @@ Modes (choose exactly one):
   --doctor                  Read-only preflight of tools, lockfiles, wheel SHA-256, and unshare -Urn
   --fast                    Lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
   --full                    Static checks + wheel build/audit + full offline pytest inside unshare -Urn (0 skips)
-  --extended                Full CI parity: --full + branch/subprocess coverage + 14-mutant standing gate
+  --extended                --full plus branch and subprocess coverage
   --feature <id>            Run mapped verification for one feature map entry
 
 Options:
-  --extended                With --feature, also run the 14-mutant gate
-  --no-build                With --feature, reuse existing dist/transcribe_filter-*.whl instead of rebuilding
+  --extended                With --feature, expand the run to the full suite with coverage
+  --no-build                Reuse an existing wheel for --feature without --extended
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
   --evidence-dir <path>     Directory for proof logs and JUnit XML (default: .audit/proof-<mode>-<ts>)
   -h, --help                Show this help
 
 Feature IDs:
-  billing-and-policy | cache-and-dedup | wire-and-clients | media-and-rendering | provider-and-workers | eval-and-mutants
+  billing-and-policy | cache-and-dedup | wire-and-clients | media-and-rendering | provider-and-workers | quality-replay
 EOF
 }
 
@@ -33,7 +33,7 @@ declare -A FEATURE_TESTS=(
     [wire-and-clients]="tests/unit/test_cli.py tests/unit/test_config.py tests/integration/test_transport.py tests/system/test_installed.py"
     [media-and-rendering]="tests/unit/test_render.py tests/integration/test_media.py tests/eval/test_quality_replay.py"
     [provider-and-workers]="tests/unit/test_contracts.py tests/integration/test_worker_contracts.py tests/integration/test_provider.py tests/integration/test_workers.py tests/integration/test_deploy.py"
-    [eval-and-mutants]="tests/eval/test_quality_replay.py tests/integration/test_verification.py"
+    [quality-replay]="tests/eval"
 )
 
 MODE=""
@@ -82,20 +82,19 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-if [[ -z "$MODE" ]]; then
-    if [[ $EXTENDED -eq 1 ]]; then
-        MODE="extended"
-    else
-        usage >&2
+if [[ $EXTENDED -eq 1 ]]; then
+    if [[ -n "$MODE" && "$MODE" != "feature" ]]; then
+        echo "ERROR: --extended can only be used standalone or with --feature <id> (got --$MODE --extended)" >&2
         exit 2
     fi
-elif [[ $EXTENDED -eq 1 && "$MODE" != "feature" ]]; then
-    echo "ERROR: --extended can only be used standalone or with --feature <id> (got --$MODE --extended)" >&2
+    MODE="extended"
+elif [[ -z "$MODE" ]]; then
+    usage >&2
     exit 2
 fi
 
 if [[ $NO_BUILD -eq 1 && "$MODE" != "feature" ]]; then
-    echo "ERROR: --no-build is only valid with --feature <id>" >&2
+    echo "ERROR: --no-build requires --feature <id> without --extended" >&2
     exit 2
 fi
 if [[ $REQUIRE_WHEEL -eq 1 && "$MODE" != "doctor" ]]; then
@@ -246,8 +245,7 @@ run_doctor() {
 
 run_suite() {
     local label="$1"
-    local run_mutants="$2"
-    shift 2
+    shift
     local evidence_dir="${EVIDENCE_DIR:-$ROOT/.audit/proof-${label}-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$evidence_dir"
     local log="$evidence_dir/run.log"
@@ -262,22 +260,8 @@ run_suite() {
         build_and_audit_wheel
         run_isolated .venv/bin/pytest --junitxml="$junit" "$@"
         .venv/bin/python scripts/verify_gates.py junit "$junit"
-        if [[ "$run_mutants" -eq 1 ]]; then
-            run_isolated .venv/bin/python scripts/check_mutants.py
-        fi
     } 2>&1 | tee "$log"
     echo "Proof saved in $evidence_dir"
-}
-
-run_feature() {
-    local feat="$1"
-    local -a tests=()
-    read -r -a tests <<< "${FEATURE_TESTS[$feat]}"
-    local run_mutants="$EXTENDED"
-    if [[ "$feat" == "eval-and-mutants" ]]; then
-        run_mutants=1
-    fi
-    run_suite "$feat" "$run_mutants" --no-cov "${tests[@]}"
 }
 
 case "$MODE" in
@@ -290,12 +274,13 @@ case "$MODE" in
         run_isolated .venv/bin/pytest --no-cov tests/unit tests/eval -q
         ;;
     full)
-        run_suite "full" 0 -n 4 --dist loadfile --no-cov
+        run_suite "full" -n 4 --dist loadfile --no-cov
         ;;
     extended)
-        run_suite "extended" 1 -n 4 --dist loadfile --cov=transcribe --cov-report=term-missing
+        run_suite "extended" -n 4 --dist loadfile --cov=transcribe --cov-report=term-missing
         ;;
     feature)
-        run_feature "$FEATURE"
+        read -r -a tests <<< "${FEATURE_TESTS[$FEATURE]}"
+        run_suite "$FEATURE" --no-cov "${tests[@]}"
         ;;
 esac

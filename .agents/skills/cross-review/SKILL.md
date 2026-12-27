@@ -31,7 +31,7 @@ Use for Tier 1–2 changes, or after fixing findings from `/thermos` or `/interr
   2. Exact `git diff origin/main...HEAD` (or file list + diff summary when large) and affected `AGENTS.md` guarantees.
   3. Previous round's findings and your responses/fixes (so the reviewer re-verifies fixes and checks for regressions without repeating resolved points).
   4. Instructions to report findings strictly as:
-     - `blocker` — correctness bug, spend-cap or duplicate-submission invariant violation, provenance/validation bypass, silent skip, lint/suppression/mutant weakening, or broken CLI/wire/cache contract.
+     - `blocker` — correctness bug, spend-cap or duplicate-submission invariant violation, provenance/validation bypass, silent skip, weakened lint, suppression, or behavior checks, or broken CLI/wire/cache contract.
      - `should` — real edge case, missing boundary validation, misleading error/doc/skill drift, or structural complexity that makes bugs easy to write.
      - `nit` — optional polish (never blocks merge).
   5. Explicit permission to use read-only subagents when the reviewer deems it useful (e.g., to trace callers, inspect invariants across modules, or investigate edge cases in parallel).

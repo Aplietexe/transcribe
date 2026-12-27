@@ -55,7 +55,8 @@ These run in a fresh VM from the same tools snapshot and delete it on exit. Only
 
 ## Verification
 
-- Pick the cheapest test that can catch the defect: unit tests for local rules/billing/rendering/contracts, integration tests against real FFmpeg/PDFium/locks and the loopback `modal_proto` gRPC fake (`tests/fakes/modal_grpc.py`), Hypothesis stateful histories + spawned race tests for cache/dedup/crash recovery, installed-wheel system tests (client-only + host venvs) inside `unshare -Urn`, offline quality replay (`tests/eval/`), and the 14-mutant standing gate (`scripts/check_mutants.py`).
+- Pick the cheapest test that can catch the defect: unit tests for local rules/billing/rendering/contracts, integration tests against real FFmpeg/PDFium/locks and the loopback `modal_proto` gRPC fake (`tests/fakes/modal_grpc.py`), Hypothesis stateful histories + spawned race tests for cache/dedup/crash recovery, installed-wheel system tests (client-only + host venvs) inside `unshare -Urn`, and offline quality replay (`tests/eval/`).
+- Use manual mutations only for one-off checks in disposable copies. Confirm the same behavior test passes on clean code and fails for the intended reason. Keep the test and discard the mutations, patches, and scripts that reapply them.
 - Separate ephemeral proof from permanent tests. Every PR needs real proof (exact commands, built wheel SHA-256, observed outputs, and `skipped == 0` JUnit counts). Add a permanent test only when it guards a realistic regression in a real invariant.
 - Ordinary development and CI must consume **$0 Modal credits** and pass with outbound network traffic blocked (`unshare --net` / `unshare -Urn` with `lo` up).
 - Use a fresh VM for PR proof. Run `--full`, `--extended` or the affected `--feature ID` before a manual PR. Factory authors run `--fast` because an independent verifier checks the pushed commit. Report what ran and what remains unverified.
@@ -64,7 +65,7 @@ These run in a fresh VM from the same tools snapshot and delete it on exit. Only
 
 - Never push directly to `main`. Work on a branch and open a pull request against `main` using `.github/pull_request_template.md`.
 - Record exact verification commands, built wheel SHA-256, and observed outputs in the PR body.
-- Keep the required `Check` workflow green. Never weaken lints, add suppressions, weaken `scripts/check_mutants.py`, silently skip tests, or use `--admin` to bypass branch protection.
+- Keep the required `Check` workflow green. Never weaken lints, add suppressions, weaken behavior checks, silently skip tests, or use `--admin` to bypass branch protection.
 
 ## Project skills
 

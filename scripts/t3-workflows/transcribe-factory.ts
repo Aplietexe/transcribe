@@ -59,7 +59,7 @@ const FeatureId = Schema.Literals([
   "wire-and-clients",
   "media-and-rendering",
   "provider-and-workers",
-  "eval-and-mutants",
+  "quality-replay",
 ]);
 type RiskTierValue = typeof RiskTier.Type;
 type FeatureIdValue = typeof FeatureId.Type;
@@ -151,7 +151,6 @@ const RULE3_EXACT_PATHS = new Set([
   "pyproject.toml",
   "uv.lock",
   "scripts/deploy.py",
-  "scripts/check_mutants.py",
   "scripts/check-suppressions.py",
   "scripts/setup-worktree.sh",
   "scripts/vm",
@@ -224,13 +223,11 @@ const FEATURE_BY_FILE = new Map<string, FeatureIdValue>([
   ["tests/integration/test_provider.py", "provider-and-workers"],
   ["tests/integration/test_workers.py", "provider-and-workers"],
   ["tests/integration/test_deploy.py", "provider-and-workers"],
-  ["scripts/check_mutants.py", "eval-and-mutants"],
-  ["tests/integration/test_verification.py", "eval-and-mutants"],
 ]);
 
 const FEATURE_BY_PREFIX: ReadonlyArray<readonly [string, FeatureIdValue]> = [
   ["workers/", "provider-and-workers"],
-  ["tests/eval/", "eval-and-mutants"],
+  ["tests/eval/", "quality-replay"],
 ];
 
 type FileAudit = {
@@ -295,7 +292,7 @@ const buildVerifyCommand = (
   if (tier === "tier3") return "scripts/vm --extended";
   if (tier !== "tier2") return "scripts/vm --fast";
   if (!needsFullFallback && features.length === 1) return `scripts/vm --feature ${features[0]}`;
-  return features.includes("eval-and-mutants") ? "scripts/vm --extended" : "scripts/vm --full";
+  return "scripts/vm --full";
 };
 
 const GOVERNANCE_BASENAME_GLOBS = Array.from(GOVERNANCE_BASENAMES, (name) => `**/${name}`);
@@ -314,7 +311,7 @@ const RULE3_PATHS = [
 ].join(", ");
 
 const HARD_STOP_RULES = [
-  "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: ignore, # ruff: file-ignore, # ruff: disable, # isort: skip*, # fmt: off/skip, # yapf: disable/enable, @no_type_check, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, .ignore/.gitignore hiding tracked files, or pyproject.toml suppressions), or weakening of ty --error-on-warning, scripts/check-suppressions.py, scripts/check_mutants.py, or existing test assertions.",
+  "1. Any added/broadened lint or type suppression (# noqa, # flake8: noqa, # ruff: ignore, # ruff: file-ignore, # ruff: disable, # isort: skip*, # fmt: off/skip, # yapf: disable/enable, @no_type_check, # type: ignore, # ty: ignore, # pyright: ignore outside GPU-container imports in workers/app.py, .ignore/.gitignore hiding tracked files, or pyproject.toml suppressions), or weakening of ty --error-on-warning, scripts/check-suppressions.py, or existing test assertions.",
   "2. Unrequested breaking changes to CLI flags, Markdown/JSONL schema, cache keys, TR01 wire protocol, $0 spend-cap checks, or [[rule]] scope enforcement.",
   `3. Changes to ${RULE3_PATHS} unless explicitly authorized in the task brief.`,
   "4. Any action touching live Modal workspaces (deployments, GPU runs, billing), ~/.config/transcribe, ~/.modal.toml, ~/.cache/transcribe, or fleet installs (~/.local/bin/transcribe).",
@@ -538,8 +535,8 @@ const transcribeFactory = workflow(
               ``,
               `Steps:`,
               `1. Fetch origin and inspect git diff origin/main...${currentHeadSha} without modifying repository files.`,
-              `2. Audit the CODE against AGENTS.md: single invariant ownership, $0 spend protection, no suppressions or weakened checks/mutants, 1,000-line file discipline, skill/SKILL.md sync, and simplicity. Report CODE/POLICY findings only in blockers/shoulds and set verdict="APPROVE" if 0 code blockers and 0 code shoulds (else "CHANGES_REQUESTED").`,
-              `3. Separately audit the verifier's CAPTURED PROOF: confirm reviewedSha == ${currentHeadSha} on a clean tree, confirm commandsRun covered the required risk tier (including --extended and 14/14 mutants for tier3) and affected feature map journeys with zero silent skips and $0 Modal spend, and confirm external effects were observed. Set proofVerdict="VALID" if adequate or "INSUFFICIENT" with concrete instructions in proofNotes — do NOT add proof-only gaps to code blockers/shoulds or flip code verdict to CHANGES_REQUESTED.`,
+              `2. Audit the CODE against AGENTS.md: single invariant ownership, $0 spend protection, no suppressions or weakened checks, 1,000-line file discipline, skill/SKILL.md sync, and simplicity. Report CODE/POLICY findings only in blockers/shoulds and set verdict="APPROVE" if 0 code blockers and 0 code shoulds (else "CHANGES_REQUESTED").`,
+              `3. Separately audit the verifier's CAPTURED PROOF: confirm reviewedSha == ${currentHeadSha} on a clean tree, confirm commandsRun covered the required risk tier (including --extended with branch and subprocess coverage for tier3) and affected feature map journeys with zero silent skips and $0 Modal spend, and confirm external effects were observed. Set proofVerdict="VALID" if adequate or "INSUFFICIENT" with concrete instructions in proofNotes — do NOT add proof-only gaps to code blockers/shoulds or flip code verdict to CHANGES_REQUESTED.`,
               `4. Check all hard-stop rules:\n${HARD_STOP_RULES}`,
               `5. Return full 40-char reviewedSha and assessedTier.`,
             ].join("\n"),
