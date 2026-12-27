@@ -37,11 +37,13 @@ fi
 
 ## Shared cache and timing
 
+The client needs temporary disk space for a copy of the input. On an audio or video cache miss, it also stores up to 1 GiB of decoded audio until the transfer finishes.
+
 `transcribe` dispatches work through `~/.local/bin/transcribe-host` on WSL (`wsl.exe` from `pc`, `ssh -T` from `mac`) and stores raw results in `~/.cache/transcribe` on WSL.
 
 The cache is keyed by file bytes, page number, language, model revision, inference settings, and the workspaces allowed for that folder. Renaming or copying a file reuses the cached result. Requesting `--jsonl` after Markdown, or requesting a subset or superset of pages, skips GPU work for pages already stored. If two agents request overlapping pages at the same time, the second waits on the file lock and receives the first agent's result once the first run finishes.
 
-A full cache hit needs WSL access and makes zero calls to Modal. Cold GPU starts on a cache miss take about 5 to 6 minutes for OCR (vLLM loading Chandra weights on an L4) and about 1 minute for audio and video (WhisperX large-v3 on an L4). Once a worker is warm, pages run concurrently and finish much faster, so give cold commands a generous timeout and do not kill and retry them after a minute.
+A full cache hit needs WSL access and makes zero calls to Modal. If the helper cannot look up a worker within 90 seconds, it returns exit 75 before submitting that work. Cold GPU starts on a cache miss take about 5 to 6 minutes for OCR (vLLM loading Chandra weights on an L4) and about 1 minute for audio and video (WhisperX large-v3 on an L4). Once a worker is warm, pages run concurrently and finish much faster, so give cold commands a generous timeout and do not kill and retry them after a minute.
 
 ## Safety, project rules, and billing
 
