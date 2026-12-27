@@ -34,5 +34,7 @@ branch = true
 patch = ["subprocess"]
 source = ["transcribe"]
 
+[tool.ruff]
+
 [tool.ty.src]
 include = ["src", "tests", "workers", "scripts"]

@@ -32,7 +32,7 @@ STRAY_CONFIG_NAMES = {
     "pyrightconfig.json",
 }
 SOURCE_DIRS = ("src", "scripts", "tests", "workers")
-DISALLOWED_TOOL_TABLES = ("ruff", "mypy", "pyright", "flake8", "isort")
+DISALLOWED_OTHER_TOOL_TABLES = ("mypy", "pyright", "flake8", "isort")
 
 PYTHON_SUPPRESSION = re.compile(
     r"#\s*(?:"
@@ -99,14 +99,22 @@ def check_pyproject(path: Path) -> list[str]:
         return [f"{rel}: [tool] must be a table"]
     hits: list[str] = []
 
-    for forbidden_tool in DISALLOWED_TOOL_TABLES:
+    for forbidden_tool in DISALLOWED_OTHER_TOOL_TABLES:
         if forbidden_tool in tool:
             hits.append(f"{rel}: [tool.{forbidden_tool}] is disallowed")
 
     if rel != Path("pyproject.toml"):
-        if "ty" in tool:
-            hits.append(f"{rel}: [tool.ty] is only permitted in root pyproject.toml")
+        for forbidden_tool in ("ruff", "ty"):
+            if forbidden_tool in tool:
+                hits.append(
+                    f"{rel}: [tool.{forbidden_tool}] is only permitted in root pyproject.toml"
+                )
         return hits
+
+    if tool.get("ruff") != {}:
+        hits.append(
+            f"{rel}: [tool.ruff] must exist and be empty to block inherited settings"
+        )
 
     def check_keys(section: str, table: dict[str, object], allowed: str) -> None:
         hits.extend(
