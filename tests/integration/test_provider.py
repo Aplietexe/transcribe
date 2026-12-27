@@ -361,7 +361,9 @@ def test_concurrent_submissions_share_lookups_until_deployment_disappears(
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, tmp_path)
         pdf = Request(protocol=1, digest="5" * 64, kind="pdf", pages=(1, 2, 3, 4))
-        speech = Request(protocol=1, digest="6" * 64, kind="speech", pages=(1,))
+        speech = Request(
+            protocol=1, digest="6" * 64, kind="speech", audio_format="flac", pages=(1,)
+        )
         workers = srv.service.workspaces["owner"].apps[("transcribe-v1", "main")]
 
         async def scenario():
