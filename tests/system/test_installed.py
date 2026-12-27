@@ -351,6 +351,30 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         assert b"no speech detected" in sil.stderr
 
 
+@pytest.mark.parametrize("status", [0, 1])
+def test_full_disk_never_submits_partial_audio(
+    installed_envs, invoke, tmp_path, status
+):
+    write_workspace_config(tmp_path / ".config")
+    wav = _make_wav(tmp_path / "voice.wav")
+    encoder = tmp_path / "ffmpeg"
+    encoder.write_text(
+        '#!/bin/sh\nPATH=${PATH#*:} ffmpeg "$@" || exit $?\n'
+        f'echo "Error writing trailer: No space left on device" >&2\nexit {status}\n'
+    )
+    encoder.chmod(0o755)
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        result = invoke(
+            wav,
+            binary=installed_envs["host_cli"],
+            extra_env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        )
+        assert result.returncode == 1 and result.stdout == b""
+        assert b"disk space" in result.stderr
+        assert not srv.service.accepted
+
+
 def test_concurrent_installed_clients_deduplicate_overlapping_page(
     installed_envs, invoke, tmp_path
 ):
