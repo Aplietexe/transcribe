@@ -9,10 +9,9 @@ import modal
 import pytest
 from grpclib.const import Status
 from modal._serialization import serialize
-from modal._utils.function_utils import _process_result
 from modal_proto import api_pb2
 
-from tests.fakes.modal_grpc import FakeModalServer, WorkspaceSpec
+from tests.fakes.modal_grpc import FakeModalServer
 from transcribe.billing import NotSubmitted, TerminalFailure
 from transcribe.config import Workspace
 from transcribe.model import Failure, Request
@@ -37,37 +36,29 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
 
         async def scenario():
             async with AsyncExitStack() as stack:
-                acct = await ModalAccount.connect(
-                    _route("primary", "owner"), stack, config_path=toml
-                )
+                acct = await ModalAccount.connect(_route("primary", "owner"), stack)
                 assert await acct.remaining() == Decimal("25.19")
 
             # Workspace identity mismatch -> exit 77 and client still closed cleanly
             async with AsyncExitStack() as stack:
                 with pytest.raises(Failure, match="differs from enrollment") as err:
-                    await ModalAccount.connect(
-                        _route("primary", "wrong-name"), stack, config_path=toml
-                    )
+                    await ModalAccount.connect(_route("primary", "wrong-name"), stack)
                 assert err.value.code == 77
 
             # Missing profile in .modal.toml -> exit 77
             async with AsyncExitStack() as stack:
                 with pytest.raises(Failure, match="could not read profile") as err:
-                    await ModalAccount.connect(
-                        _route("nonexistent", "owner"), stack, config_path=toml
-                    )
+                    await ModalAccount.connect(_route("nonexistent", "owner"), stack)
                 assert err.value.code == 77
 
             # Invalid token credentials -> AuthError -> exit 77
-            bad_toml = tmp_path / "bad.toml"
-            bad_toml.write_text(
-                f'[bad]\ntoken_id = "ak-nope"\ntoken_secret = "as-nope"\nserver_url = "{srv.server_url}"\n'
-            )
+            with toml.open("a", encoding="utf-8") as f:
+                f.write(
+                    f'\n[bad]\ntoken_id = "ak-nope"\ntoken_secret = "as-nope"\nserver_url = "{srv.server_url}"\n'
+                )
             async with AsyncExitStack() as stack:
                 with pytest.raises(Failure, match="could not verify") as err:
-                    await ModalAccount.connect(
-                        _route("bad", "owner"), stack, config_path=bad_toml
-                    )
+                    await ModalAccount.connect(_route("bad", "owner"), stack)
                 assert err.value.code == 77
 
             # Transient network outage during connect -> exit 75
@@ -78,18 +69,14 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
             try:
                 async with AsyncExitStack() as stack:
                     with pytest.raises(Failure, match="unreachable") as err:
-                        await ModalAccount.connect(
-                            _route("primary", "owner"), stack, config_path=toml
-                        )
+                        await ModalAccount.connect(_route("primary", "owner"), stack)
                     assert err.value.code == 75
             finally:
                 srv.service.workspaces["owner"].lookup_error = None
 
             # Billing summary transient error (75) vs permission/anomaly error (77)
             async with AsyncExitStack() as stack:
-                acct = await ModalAccount.connect(
-                    _route("primary", "owner"), stack, config_path=toml
-                )
+                acct = await ModalAccount.connect(_route("primary", "owner"), stack)
                 srv.service.workspaces["owner"].billing_error = (
                     Status.UNAVAILABLE,
                     "billing timeout",
@@ -117,7 +104,7 @@ def test_connect_remaining_and_identity_mismatch(tmp_path, monkeypatch):
 
 def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch):
     with FakeModalServer(tmp_path) as srv:
-        toml = srv.configure_in_process(monkeypatch, tmp_path)
+        srv.configure_in_process(monkeypatch, tmp_path)
         ocr_req = Request(protocol=1, digest="1" * 64, kind="image", pages=(1,))
         sp_req = Request(
             protocol=1, digest="2" * 64, kind="speech", pages=(1,), lang="es"
@@ -125,9 +112,7 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch):
 
         async def scenario():
             async with AsyncExitStack() as stack:
-                acct = await ModalAccount.connect(
-                    _route("primary", "owner"), stack, config_path=toml
-                )
+                acct = await ModalAccount.connect(_route("primary", "owner"), stack)
                 # Inline OCR
                 c1 = await acct.submit(ocr_req, b"small-img")
                 r1 = await acct.fetch(c1)
@@ -137,15 +122,15 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch):
                 assert srv.service.calls[c1].worker == "OCR"
                 assert srv.service.calls[c1].blob_backed is False
 
-                # Speech worker lookup + large blob-backed payload (>8 KiB when loopback is up)
+                # Speech worker lookup + large blob-backed payload (>8 KiB)
                 big_pcm = b"\x01\x00" * 16000  # 32 KiB
                 c2 = await acct.submit(sp_req, big_pcm)
                 r2 = await acct.fetch(c2)
                 assert isinstance(r2, dict) and r2["language"] == "es"
                 assert srv.service.calls[c2].worker == "Speech"
-                if srv.blobs.base_url is not None:
-                    assert srv.service.calls[c2].blob_backed is True
-                    assert len(srv.blobs.uploads) >= 1
+                assert srv.blobs.base_url is not None
+                assert srv.service.calls[c2].blob_backed is True
+                assert len(srv.blobs.uploads) >= 1
 
                 # Missing worker deployment -> NotSubmitted(75)
                 srv.service.workspaces["owner"].apps.clear()
@@ -171,21 +156,22 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch):
                 srv.service.workspaces["owner"].submit_error = None
 
                 # Blob PUT failure before FunctionMap -> NotSubmitted(75) with 0 accepted calls
-                if srv.blobs.base_url is not None:
-                    before = len(srv.service.accepted)
-                    srv.blobs.fail_put = True
-                    with pytest.raises(NotSubmitted) as err:
-                        await acct.submit(sp_req, big_pcm)
-                    assert err.value.code == 75
-                    assert len(srv.service.accepted) == before
-                    srv.blobs.fail_put = False
+                before = len(srv.service.accepted)
+                srv.blobs.fail_put = True
+                with pytest.raises(NotSubmitted) as err:
+                    await acct.submit(sp_req, big_pcm)
+                assert err.value.code == 75
+                assert len(srv.service.accepted) == before
+                srv.blobs.fail_put = False
 
                 # Accept-then-drop-reply -> NOT NotSubmitted (ambiguous!)
                 before = len(srv.service.accepted)
                 srv.service.workspaces["owner"].accept_then_drop = True
-                with pytest.raises(Exception) as err:
+                with pytest.raises(
+                    modal.exception.ServiceError,
+                    match="connection lost after acceptance",
+                ):
                     await acct.submit(ocr_req, b"accepted-then-dropped")
-                assert not isinstance(err.value, NotSubmitted)
                 assert len(srv.service.accepted) == before + 1
                 srv.service.workspaces["owner"].accept_then_drop = False
 
@@ -194,17 +180,13 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch):
 
 def test_fetch_real_sdk_result_and_error_classification(tmp_path, monkeypatch):
     with FakeModalServer(tmp_path) as srv:
-        toml = srv.configure_in_process(monkeypatch, tmp_path)
+        srv.configure_in_process(monkeypatch, tmp_path)
         req = Request(protocol=1, digest="3" * 64, kind="image", pages=(1,))
 
         async def scenario():
             async with AsyncExitStack() as stack:
-                owner = await ModalAccount.connect(
-                    _route("primary", "owner"), stack, config_path=toml
-                )
-                alt = await ModalAccount.connect(
-                    _route("alt", "alt"), stack, config_path=toml
-                )
+                owner = await ModalAccount.connect(_route("primary", "owner"), stack)
+                alt = await ModalAccount.connect(_route("alt", "alt"), stack)
 
                 # Cross-workspace fetch fails with NOT_FOUND -> TerminalFailure
                 cid = await owner.submit(req, b"isolated")
@@ -250,9 +232,10 @@ def test_fetch_real_sdk_result_and_error_classification(tmp_path, monkeypatch):
                     Status.UNAVAILABLE,
                     "temporary network drop",
                 )
-                with pytest.raises(Exception) as err:
+                with pytest.raises(
+                    modal.exception.ServiceError, match="temporary network drop"
+                ):
                     await owner.fetch(c_trans)
-                assert not isinstance(err.value, TerminalFailure)
                 # Clearing transient fault retrieves the same call cleanly!
                 srv.service.calls[c_trans].fetch_error = None
                 recovered = await owner.fetch(c_trans)
@@ -288,40 +271,3 @@ def test_local_deserialization_execution_error_is_not_terminal():
         ),
         TerminalFailure,
     )
-
-
-def test_process_result_remote_exception_without_traceback_classified_terminal():
-    res = api_pb2.GenericResult(
-        status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE,
-        data=serialize(ValueError("bad worker state")),
-        exception="ValueError: bad worker state",
-    )
-    with pytest.raises(ValueError) as caught:
-        asyncio.run(_process_result(res, api_pb2.DATA_FORMAT_PICKLE, stub=None))
-    classified = classify_fetch("fc-proc", caught.value)
-    assert isinstance(classified, TerminalFailure)
-
-
-def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):
-    spec = WorkspaceSpec(
-        name="staging",
-        token_id="ak-st",
-        token_secret="as-st",
-        apps={("transcribe-rc1", "main"): {"OCR"}},
-    )
-    with FakeModalServer(tmp_path, workspaces=[spec]) as srv:
-        toml = srv.configure_in_process(monkeypatch, tmp_path)
-        req = Request(protocol=1, digest="4" * 64, kind="image", pages=(1,))
-
-        async def scenario():
-            async with AsyncExitStack() as stack:
-                acct = await ModalAccount.connect(
-                    _route("staging", "staging"),
-                    stack,
-                    config_path=toml,
-                    app_name="transcribe-rc1",
-                )
-                cid = await acct.submit(req, b"rc")
-                assert srv.service.calls[cid].app_name == "transcribe-rc1"
-
-        asyncio.run(scenario())

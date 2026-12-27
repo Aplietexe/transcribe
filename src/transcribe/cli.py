@@ -6,7 +6,6 @@ import sys
 import tempfile
 from contextlib import suppress
 from functools import partial
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import IO
 
@@ -14,7 +13,14 @@ from pydantic import ValidationError
 
 from . import media, render
 from .config import Settings, settings
-from .model import Failure, Request, Speech, validate_result
+from .model import (
+    LANGUAGES,
+    Failure,
+    Request,
+    Speech,
+    package_version,
+    validate_result,
+)
 from .wire import MAX_MEDIA, Error, Need, message, receive, receive_hello, send
 
 WAIT_EXIT_SECONDS = 20.0
@@ -22,17 +28,10 @@ WAIT_CLOSE_SECONDS = 5.0
 WAIT_TERM_SECONDS = 60.0
 
 
-def _package_version() -> str:
-    try:
-        return version("transcribe-filter")
-    except PackageNotFoundError:
-        return "0.0.0"
-
-
-def helper_command(cfg: Settings, platform: str = sys.platform) -> list[str]:
+def helper_command(cfg: Settings) -> list[str]:
     if cfg.host == "local":
         return [sys.executable, "-I", "-m", "transcribe.host"]
-    if platform == "win32":
+    if sys.platform == "win32":
         return [
             "wsl.exe",
             "--distribution",
@@ -67,18 +66,15 @@ def snapshot(source: IO[bytes], path: Path) -> str:
     return digest.hexdigest()
 
 
-def send_to_host(
-    writer: IO[bytes], data: bytes, reader: IO[bytes] | None = None
-) -> None:
+def send_to_host(writer: IO[bytes], data: bytes, reader: IO[bytes]) -> None:
     try:
         send(writer, data)
-    except (BrokenPipeError, OSError) as exc:
-        if reader is not None:
-            pending = None
-            with suppress(Failure, ValidationError, OSError):
-                pending = message.validate_json(receive(reader))
-            if isinstance(pending, Error):
-                raise Failure(pending.message, pending.code) from exc
+    except OSError as exc:
+        pending = None
+        with suppress(Failure, ValidationError, OSError):
+            pending = message.validate_json(receive(reader))
+        if isinstance(pending, Error):
+            raise Failure(pending.message, pending.code) from exc
         raise Failure("helper closed its input", 75) from exc
 
 
@@ -156,10 +152,8 @@ def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) ->
             raise Failure("cannot start the WSL helper", 75) from e
         with p:
             assert p.stdin is not None and p.stdout is not None
-            completed = False
             try:
                 exchange(request, path, args.jsonl, p.stdout, p.stdin)
-                completed = True
                 try:
                     code = p.wait(timeout=WAIT_EXIT_SECONDS)
                 except subprocess.TimeoutExpired:
@@ -176,7 +170,7 @@ def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) ->
             finally:
                 if p.poll() is None:
                     p.stdout.close()
-                    with suppress(BrokenPipeError, OSError):
+                    with suppress(OSError):
                         p.stdin.close()
                     try:
                         p.wait(timeout=WAIT_CLOSE_SECONDS)
@@ -187,8 +181,6 @@ def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) ->
                         except subprocess.TimeoutExpired:
                             p.kill()
                             p.wait(timeout=5)
-                if completed and p.poll() is None:
-                    p.kill()
 
 
 def main() -> int:
@@ -198,11 +190,11 @@ def main() -> int:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"%(prog)s {_package_version()}",
+        version=f"%(prog)s {package_version()}",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--pages", metavar="RANGE", help="PDF pages, for example 2,5-8")
-    group.add_argument("--lang", choices=("auto", "es", "en"), help="speech language")
+    group.add_argument("--lang", choices=tuple(LANGUAGES), help="speech language")
     parser.add_argument(
         "--jsonl",
         action="store_true",

@@ -18,18 +18,12 @@ def _is_transient(exc: BaseException) -> bool:
     return isinstance(
         exc,
         (
-            TimeoutError,
-            ConnectionError,
             OSError,
             modal.exception.ConnectionError,
             modal.exception.TimeoutError,
             modal.exception.ServiceError,
         ),
     )
-
-
-def unit(request: Request, data: bytes) -> dict[str, bytes | str]:
-    return {"data": data, "lang": request.lang}
 
 
 def classify_submit(exc: BaseException) -> NotSubmitted | None:
@@ -41,8 +35,6 @@ def classify_submit(exc: BaseException) -> NotSubmitted | None:
         exc, (modal.exception.AuthError, modal.exception.PermissionDeniedError)
     ):
         return NotSubmitted("Modal rejected authorization", 77)
-    if isinstance(exc, modal.exception.RequestSizeError):
-        return NotSubmitted("Modal rejected oversized input", 2)
     if isinstance(exc, modal.exception.NotFoundError):
         return NotSubmitted("Modal worker deployment not found", 75)
     if isinstance(exc, modal.exception.InvalidError):
@@ -60,7 +52,7 @@ def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
         if isinstance(exc.__cause__, ModuleNotFoundError):
             return None
         return TerminalFailure(f"call {call_id} ended with ExecutionError")
-    terminal_types: tuple[type[BaseException], ...] = (
+    terminal_types = (
         modal.exception.FunctionTimeoutError,
         modal.exception.OutputExpiredError,
         modal.exception.RemoteError,
@@ -68,8 +60,6 @@ def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
         modal.exception.NotFoundError,
         modal.exception.DeserializationError,
     )
-    if hasattr(modal.exception, "FunctionCallError"):
-        terminal_types = (*terminal_types, modal.exception.FunctionCallError)
     if isinstance(exc, terminal_types):
         return TerminalFailure(f"call {call_id} ended with {type(exc).__name__}")
     if isinstance(exc, Exception) and not _is_transient(exc):
@@ -93,32 +83,18 @@ BILLING_TIMEOUT = 60
 
 
 class ModalAccount:
-    def __init__(
-        self,
-        client: modal.Client,
-        workspace: modal.Workspace,
-        *,
-        app_name: str = APP,
-        environment: str = "main",
-    ):
+    def __init__(self, client: modal.Client, workspace: modal.Workspace):
         self.client = client
         self.workspace = workspace
-        self.app_name = app_name
-        self.environment = environment
 
     @classmethod
     async def connect(
         cls,
         route: Workspace,
         lifetime: AsyncExitStack,
-        *,
-        config_path: Path | None = None,
-        app_name: str = APP,
-        environment: str = "main",
     ) -> "ModalAccount":
-        modal_toml = config_path or (Path.home() / ".modal.toml")
         try:
-            with modal_toml.open("rb") as f:
+            with (Path.home() / ".modal.toml").open("rb") as f:
                 auth = tomllib.load(f)[route.profile]
             token_id = auth["token_id"]
             token_secret = auth["token_secret"]
@@ -130,8 +106,6 @@ class ModalAccount:
                 lifetime.push_async_callback(client.close.aio)
                 workspace = modal.Workspace.from_context(client=client)
                 await workspace.hydrate.aio()
-        except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as e:
-            raise Failure(f"could not verify profile {route.profile}", 77) from e
         except Exception as e:
             if _is_transient(e):
                 raise Failure(
@@ -140,14 +114,12 @@ class ModalAccount:
             raise Failure(f"could not verify profile {route.profile}", 77) from e
         if workspace.name != route.name:
             raise Failure("authenticated workspace differs from enrollment", 77)
-        return cls(client, workspace, app_name=app_name, environment=environment)
+        return cls(client, workspace)
 
     async def remaining(self) -> Decimal:
         try:
             async with asyncio.timeout(BILLING_TIMEOUT):
                 summary = await self.workspace.billing.summary.aio()
-        except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as e:
-            raise Failure("unable to verify billing", 77) from e
         except Exception as e:
             if _is_transient(e):
                 raise Failure("Modal billing unreachable", 75) from e
@@ -158,18 +130,20 @@ class ModalAccount:
         name = "Speech" if request.kind == "speech" else "OCR"
         try:
             worker = modal.Cls.from_name(
-                self.app_name,
+                APP,
                 name,
-                environment_name=self.environment,
+                environment_name="main",
                 client=self.client,
             )
             await worker.hydrate.aio()
         except Exception as e:
             raise NotSubmitted(
-                f"{self.app_name}/{name} unavailable in {self.workspace.name}", 75
+                f"{APP}/{name} unavailable in {self.workspace.name}", 75
             ) from e
         try:
-            call = await worker().recognize.spawn.aio(unit(request, data))
+            call = await worker().recognize.spawn.aio(
+                {"data": data, "lang": request.lang}
+            )
         except Exception as e:
             classified = classify_submit(e)
             if classified is not None:
@@ -181,11 +155,7 @@ class ModalAccount:
         call = modal.FunctionCall.from_id(call_id, client=self.client)
         try:
             return await call.get.aio(timeout=4500)
-        except modal.exception.InputCancellation as exc:
-            classified = classify_fetch(call_id, exc)
-            assert classified is not None
-            raise classified from exc
-        except Exception as exc:
+        except (modal.exception.InputCancellation, Exception) as exc:
             classified = classify_fetch(call_id, exc)
             if classified is not None:
                 raise classified from exc

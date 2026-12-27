@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> None:
 
     async def check():
         async with AsyncExitStack() as lifetime:
-            account = await ModalAccount.connect(route, lifetime, app_name=args.app)
+            account = await ModalAccount.connect(route, lifetime)
             return await account.remaining()
 
     credit = asyncio.run(check())

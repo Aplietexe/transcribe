@@ -7,7 +7,6 @@ import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Literal
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
@@ -81,12 +80,6 @@ def publish(path: Path, entry: Entry) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _safe_code(code: int) -> Literal[1, 2, 75, 77]:
-    if code in (1, 2, 75, 77):
-        return code
-    return 1
-
-
 def record_failure(path: Path, key: str, exc: Failure) -> None:
     publish(
         path,
@@ -94,7 +87,7 @@ def record_failure(path: Path, key: str, exc: Failure) -> None:
             key=key,
             attempt=uuid4().hex,
             message=str(exc),
-            code=_safe_code(exc.code),
+            code=exc.code,
         ),
     )
 
@@ -265,29 +258,23 @@ class Cache:
                 raise Failure(
                     f"unable to retrieve {entry.call} on {entry.workspace}, rerun to resume"
                 ) from e
-            if isinstance(raw, dict) and isinstance(raw.get("error"), str):
-                rejected = Failure(raw["error"][:300])
-                record_failure(path, key, rejected)
-                raise rejected
-            if not isinstance(raw, dict):
-                invalid = Failure(f"invalid worker result for {entry.call}")
-                record_failure(path, key, invalid)
-                raise invalid
             try:
+                if not isinstance(raw, dict):
+                    raise Failure(f"invalid worker result for {entry.call}")
+                if isinstance(error := raw.get("error"), str):
+                    raise Failure(error[:300])
                 body = _check_provenance(request, entry, raw)
-            except Failure as mismatch:
-                record_failure(path, key, mismatch)
+                try:
+                    result = (
+                        Speech.model_validate(body)
+                        if request.kind == "speech"
+                        else Layout.model_validate(body)
+                    )
+                    validate(request, result)
+                except (ValidationError, Failure) as e:
+                    raise Failure(f"invalid worker result for {entry.call}") from e
+            except Failure as exc:
+                record_failure(path, key, exc)
                 raise
-            try:
-                result = (
-                    Speech.model_validate(body)
-                    if request.kind == "speech"
-                    else Layout.model_validate(body)
-                )
-                validate(request, result)
-            except (ValidationError, Failure) as e:
-                invalid = Failure(f"invalid worker result for {entry.call}")
-                record_failure(path, key, invalid)
-                raise invalid from e
             publish(path, Complete(key=key, result=result))
             return result

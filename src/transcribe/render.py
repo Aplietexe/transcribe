@@ -191,11 +191,11 @@ def markdown(layout: str) -> str:
     for link in soup.find_all("a"):
         link.unwrap()
     blocks: list[str] = []
-    for child in list(soup.contents):
+    for child in soup.contents:
         if isinstance(child, (Comment, Doctype)):
             continue
         if isinstance(child, NavigableString):
-            text = str(child).strip()
+            text = child.strip()
             if text:
                 blocks.append(text)
             continue

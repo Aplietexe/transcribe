@@ -9,14 +9,13 @@ import pypdfium2 as pdfium
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
-from transcribe.model import Failure, Language, Request
+from transcribe.model import LANGUAGES, MAX_PAGES, Failure, Request
 
 DPI = 300
 PIXELS = 2**25
 IMAGES = ["PNG", "JPEG", "WEBP", "TIFF"]
 DEMUXERS = "mov,matroska,ogg,mp3,wav,flac,aac,avi,asf,flv,mpegts,mpeg,aiff,caf,amr,w64"
 GUARD = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
-LANGUAGES: dict[str, Language] = {"auto": "auto", "es": "es", "en": "en"}
 UNSUPPORTED = "unsupported input: expected a PDF, a PNG, JPEG, WebP or TIFF image, or audio or video"
 PAGES_ONLY = "--pages applies only to PDF input"
 LANG_ONLY = "--lang applies only to audio and video input"
@@ -113,8 +112,8 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
     if not count:
         raise Failure("the PDF has no pages", 2)
     if spec is None:
-        if count > 100000:
-            raise Failure("select at most 100000 pages", 2)
+        if count > MAX_PAGES:
+            raise Failure(f"select at most {MAX_PAGES} pages", 2)
         return tuple(range(1, count + 1))
     chosen: set[int] = set()
     for part in spec.split(","):
@@ -126,11 +125,11 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
             )
         if last > count:
             raise Failure(f"page {last} does not exist: the PDF has {count} pages", 2)
-        if last - first >= 100000:
-            raise Failure("select at most 100000 pages", 2)
+        if last - first >= MAX_PAGES:
+            raise Failure(f"select at most {MAX_PAGES} pages", 2)
         chosen.update(range(first, last + 1))
-        if len(chosen) > 100000:
-            raise Failure("select at most 100000 pages", 2)
+        if len(chosen) > MAX_PAGES:
+            raise Failure(f"select at most {MAX_PAGES} pages", 2)
     return tuple(sorted(chosen))
 
 
@@ -203,7 +202,7 @@ def fit(width: float, height: float) -> float:
 
 def is_white(path: Path, request: Request, page: int) -> bool:
     image = render_page(path, page) if request.kind == "pdf" else load_image(path)
-    return image.convert("RGB").getextrema() == ((255, 255),) * 3
+    return image.getextrema() == ((255, 255),) * 3
 
 
 def png(image: Image.Image) -> bytes:

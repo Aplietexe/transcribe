@@ -66,7 +66,7 @@ def receive_hello(stream: IO[bytes]) -> Hello:
     if not head:
         raise Failure("WSL helper closed before handshake", 75)
     if head != MAGIC:
-        extra = stream.read(512) or b""
+        extra = stream.read(512)
         snippet = decode_banner(head + extra)
         detail = f": {snippet}" if snippet else ""
         raise Failure(

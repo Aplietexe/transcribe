@@ -20,13 +20,12 @@ from transcribe.wire import (
 )
 
 
-def replies(*events: dict[object, object], with_hello: bool = True) -> io.BytesIO:
+def replies(*events: dict[object, object]) -> io.BytesIO:
     incoming = io.BytesIO()
-    if with_hello:
-        send_hello(
-            incoming,
-            Hello(version="0.1.3", cache_root="/tmp/c", config_path="/tmp/cfg"),
-        )
+    send_hello(
+        incoming,
+        Hello(version="0.1.3", cache_root="/tmp/c", config_path="/tmp/cfg"),
+    )
     for event in events:
         send(incoming, json.dumps(event).encode())
     incoming.seek(0)
@@ -177,16 +176,18 @@ def test_snapshot_multichunk_and_empty(tmp_path):
     assert err.value.code == 2
 
 
-def test_helper_command_per_platform():
+def test_helper_command_per_platform(monkeypatch):
     local = Settings(host="local")
-    assert helper_command(local, "linux") == [
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert helper_command(local) == [
         sys.executable,
         "-I",
         "-m",
         "transcribe.host",
     ]
     remote = Settings(host="wsl", wsl_distribution="Ubuntu-24.04")
-    assert helper_command(remote, "win32") == [
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert helper_command(remote) == [
         "wsl.exe",
         "--distribution",
         "Ubuntu-24.04",
@@ -195,7 +196,8 @@ def test_helper_command_per_platform():
         "--exec",
         ".local/bin/transcribe-host",
     ]
-    mac_cmd = helper_command(remote, "darwin")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac_cmd = helper_command(remote)
     assert mac_cmd[:4] == ["ssh", "-T", "-o", "BatchMode=yes"]
     assert mac_cmd[-2:] == ["wsl", "~/.local/bin/transcribe-host"]
 
