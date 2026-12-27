@@ -211,3 +211,24 @@ def test_graceful_sigterm_during_submit_still_saves_call_id(tmp_path):
     with client(tmp_path, (2,)) as (restart, _, _):
         evs = restart()
     assert ("accepted", 2) not in evs and ("output", 2) in evs
+
+
+def test_multiple_waiters_recover_once_after_owner_sigkill_at_fetch(tmp_path):
+    with client(tmp_path, (2,), "fetch") as (owner, _, owner_proc):
+        owner(("paused", "fetch"))
+        with (
+            client(tmp_path, (2,)) as (waiter1, _, _),
+            client(tmp_path, (2,)) as (waiter2, _, _),
+            client(tmp_path, (2,)) as (waiter3, _, _),
+        ):
+            waiter1(("blocked", 2))
+            waiter2(("blocked", 2))
+            waiter3(("blocked", 2))
+            owner_proc.kill()
+            owner_proc.join(10)
+            e1, e2, e3 = waiter1(), waiter2(), waiter3()
+    all_events = e1 + e2 + e3
+    assert [n for ev, n in all_events if ev == "accepted"] == []
+    assert [n for ev, n in all_events if ev == "fetch"] == [2]
+    for evs in (e1, e2, e3):
+        assert ("output", 2) in evs

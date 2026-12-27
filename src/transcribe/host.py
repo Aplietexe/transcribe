@@ -116,7 +116,9 @@ async def serve(
                 return await ModalAccount.connect(route, lifetime)
 
             router = Router(settings().workspace, connect)
-            await run(request, Cache(root, router, channel.lock), channel)
+            cache = Cache(root, router, channel.lock)
+            lifetime.callback(cache.close)
+            await run(request, cache, channel)
             completed = True
         except asyncio.CancelledError:
             cancelled = True

@@ -1,5 +1,10 @@
 import asyncio
+import fcntl
+import gc
 import hashlib
+import os
+import struct
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -554,3 +559,342 @@ def test_waiting_caller_shares_terminal_failure_and_fresh_invocation_can_retry(
         assert fresh.uploads == [b"marker-1"]
 
     asyncio.run(scenario())
+
+
+def test_cache_hit_defers_mkdir_until_miss(tmp_path, monkeypatch):
+    peer = Peer()
+    assert request(tmp_path, peer, page=1).html == "marker-1"
+
+    mkdir_calls = 0
+    real_mkdir = Path.mkdir
+
+    def counted_mkdir(self, *args, **kwargs):
+        nonlocal mkdir_calls
+        mkdir_calls += 1
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", counted_mkdir)
+    # Cache hit on page 1 must not invoke mkdir at all
+    assert request(tmp_path, peer, page=1).html == "marker-1"
+    assert mkdir_calls == 0
+
+    # Cache miss on page 2 creates directories normally
+    assert request(tmp_path, peer, page=2).html == "marker-2"
+    assert mkdir_calls > 0
+
+
+def test_concurrent_followers_read_complete_lock_free_and_reuse_close_inotify_fd(
+    tmp_path, monkeypatch
+):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class GatedPeer(Peer):
+            async def fetch(self, handle):
+                entered.set()
+                await release.wait()
+                return await super().fetch(handle)
+
+        peer = GatedPeer()
+        owner_cache = Cache(tmp_path, Router([PRIMARY], peer.connect))
+        follower_caches = [
+            Cache(tmp_path, Router([PRIMARY], peer.connect)) for _ in range(5)
+        ]
+
+        lock_ex_after_release = 0
+        blocked_count = 0
+        target_blocked = len(follower_caches)
+        all_blocked = asyncio.Event()
+        released = False
+        real_flock = fcntl.flock
+
+        def tracked_flock(fd, flags):
+            nonlocal blocked_count, lock_ex_after_release
+            if released and (flags & fcntl.LOCK_EX):
+                lock_ex_after_release += 1
+            try:
+                return real_flock(fd, flags)
+            except BlockingIOError:
+                if flags & fcntl.LOCK_EX:
+                    blocked_count += 1
+                    if blocked_count >= target_blocked:
+                        all_blocked.set()
+                raise
+
+        monkeypatch.setattr(fcntl, "flock", tracked_flock)
+
+        try:
+            owner_task = asyncio.create_task(owner_cache.recognize(BOOK, 1, payload))
+            await entered.wait()
+
+            followers = [
+                asyncio.create_task(c.recognize(BOOK, 1, payload))
+                for c in follower_caches
+            ]
+            await asyncio.wait_for(all_blocked.wait(), 5)
+            await asyncio.sleep(0)
+            released = True
+            release.set()
+
+            results = await asyncio.gather(owner_task, *followers)
+            expected = Layout(html="marker-1", width=4, height=6)
+            assert all(res == expected for res in results)
+            assert peer.uploads == [b"marker-1"]
+            assert lock_ex_after_release == 0
+
+            # On Linux, verify single shared inotify fd is reused across pages and closed cleanly
+            if sys.platform == "linux":
+                reused_cache = follower_caches[0]
+                assert reused_cache._watcher is not None
+                fd_page1 = reused_cache._watcher._fd
+                assert fd_page1 >= 0
+
+                entered.clear()
+                release.clear()
+                all_blocked.clear()
+                blocked_count = 0
+                target_blocked = 1
+                released = False
+                owner2 = asyncio.create_task(owner_cache.recognize(BOOK, 2, payload))
+                await entered.wait()
+                f2 = asyncio.create_task(reused_cache.recognize(BOOK, 2, payload))
+                await asyncio.wait_for(all_blocked.wait(), 5)
+                await asyncio.sleep(0)
+                released = True
+                release.set()
+                assert await owner2 == Layout(html="marker-2", width=4, height=6)
+                assert await f2 == Layout(html="marker-2", width=4, height=6)
+                assert reused_cache._watcher is not None
+                assert reused_cache._watcher._fd == fd_page1
+
+                # Explicit close releases the shared inotify fd immediately
+                reused_cache.close()
+                with pytest.raises(OSError):
+                    os.fstat(fd_page1)
+
+                # GC finalizer closes inotify fd even if close() was never called
+                gc_cache = follower_caches.pop()
+                assert gc_cache._watcher is not None
+                gc_fd = gc_cache._watcher._fd
+                assert gc_fd >= 0
+                del gc_cache
+                gc.collect()
+                with pytest.raises(OSError):
+                    os.fstat(gc_fd)
+        finally:
+            owner_cache.close()
+            for c in follower_caches:
+                c.close()
+
+    asyncio.run(scenario())
+
+
+def test_shared_cache_same_key_cancel_keeps_sibling_waiter_watch_active(
+    tmp_path, monkeypatch
+):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        blocked = 0
+        both_blocked = asyncio.Event()
+        real_flock = fcntl.flock
+
+        def tracked_flock(fd, flags):
+            nonlocal blocked
+            try:
+                return real_flock(fd, flags)
+            except BlockingIOError:
+                if flags & fcntl.LOCK_EX:
+                    blocked += 1
+                    if blocked >= 2:
+                        both_blocked.set()
+                raise
+
+        monkeypatch.setattr(fcntl, "flock", tracked_flock)
+
+        class GatedPeer(Peer):
+            async def fetch(self, handle):
+                entered.set()
+                await release.wait()
+                return await super().fetch(handle)
+
+        peer = GatedPeer()
+        with (
+            Cache(tmp_path, Router([PRIMARY], peer.connect)) as owner_cache,
+            Cache(tmp_path, Router([PRIMARY], peer.connect)) as shared_waiter_cache,
+        ):
+            owner = asyncio.create_task(owner_cache.recognize(BOOK, 1, payload))
+            await entered.wait()
+
+            w1 = asyncio.create_task(shared_waiter_cache.recognize(BOOK, 1, payload))
+            w2 = asyncio.create_task(shared_waiter_cache.recognize(BOOK, 1, payload))
+            await asyncio.wait_for(both_blocked.wait(), 5)
+            await asyncio.sleep(0)
+
+            w1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await w1
+
+            # Sibling waiter must still have its watch active on the shared watcher
+            if sys.platform == "linux" and shared_waiter_cache._watcher is not None:
+                assert len(shared_waiter_cache._watcher._waiters) == 1
+
+            release.set()
+            expected = Layout(html="marker-1", width=4, height=6)
+            assert await owner == expected
+            assert await w2 == expected
+            assert peer.uploads == [b"marker-1"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["non_linux", "init_enfile", "watch_enospc"])
+def test_inotify_fallback_modes_wake_cleanly_without_leaks(tmp_path, monkeypatch, mode):
+    real_libc = cache_mod._load_inotify()
+
+    class _FakeLibc:
+        def inotify_init1(self, flags: int) -> int:
+            if mode == "init_enfile":
+                return -1
+            if real_libc is not None:
+                return int(real_libc.inotify_init1(flags))
+            return os.open(os.devnull, os.O_RDONLY)
+
+        def inotify_add_watch(self, fd: int, path: bytes, mask: int) -> int:
+            return -1
+
+        def inotify_rm_watch(self, fd: int, wd: int) -> int:
+            return 0
+
+    if mode == "non_linux":
+        monkeypatch.setattr(sys, "platform", "darwin")
+    else:
+        monkeypatch.setattr(cache_mod, "_load_inotify", lambda: _FakeLibc())
+
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class GatedPeer(Peer):
+            async def fetch(self, handle):
+                entered.set()
+                await release.wait()
+                return await super().fetch(handle)
+
+        peer = GatedPeer()
+        with (
+            Cache(tmp_path, Router([PRIMARY], peer.connect)) as owner_cache,
+            Cache(tmp_path, Router([PRIMARY], peer.connect)) as waiter_cache,
+        ):
+            owner = asyncio.create_task(owner_cache.recognize(BOOK, 1, payload))
+            await entered.wait()
+            waiter = asyncio.create_task(waiter_cache.recognize(BOOK, 1, payload))
+            await asyncio.sleep(0.02)
+            release.set()
+            expected = Layout(html="marker-1", width=4, height=6)
+            assert await owner == expected
+            assert await waiter == expected
+            assert peer.uploads == [b"marker-1"]
+
+            opened_fd = (
+                waiter_cache._watcher._fd if waiter_cache._watcher is not None else -1
+            )
+
+        if opened_fd >= 0:
+            with pytest.raises(OSError):
+                os.fstat(opened_fd)
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_followers_share_failed_entry_lock_free(tmp_path, monkeypatch):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class FailingPeer(Peer):
+            async def fetch(self, handle):
+                entered.set()
+                await release.wait()
+                raise TerminalFailure("worker exploded")
+
+        peer = FailingPeer()
+        owner_cache = Cache(tmp_path, Router([PRIMARY], peer.connect))
+        follower_caches = [
+            Cache(tmp_path, Router([PRIMARY], peer.connect)) for _ in range(4)
+        ]
+
+        lock_ex_after_release = 0
+        blocked_count = 0
+        all_blocked = asyncio.Event()
+        released = False
+        real_flock = fcntl.flock
+
+        def tracked_flock(fd, flags):
+            nonlocal blocked_count, lock_ex_after_release
+            if released and (flags & fcntl.LOCK_EX):
+                lock_ex_after_release += 1
+            try:
+                return real_flock(fd, flags)
+            except BlockingIOError:
+                if flags & fcntl.LOCK_EX:
+                    blocked_count += 1
+                    if blocked_count >= len(follower_caches):
+                        all_blocked.set()
+                raise
+
+        monkeypatch.setattr(fcntl, "flock", tracked_flock)
+        try:
+            owner_task = asyncio.create_task(owner_cache.recognize(BOOK, 1, payload))
+            await entered.wait()
+            followers = [
+                asyncio.create_task(c.recognize(BOOK, 1, payload))
+                for c in follower_caches
+            ]
+            await asyncio.wait_for(all_blocked.wait(), 5)
+            await asyncio.sleep(0)
+            released = True
+            release.set()
+
+            results = await asyncio.gather(
+                owner_task, *followers, return_exceptions=True
+            )
+            assert all(
+                isinstance(res, Failure) and "worker exploded" in str(res)
+                for res in results
+            )
+            assert peer.uploads == [b"marker-1"]
+            assert lock_ex_after_release == 0
+        finally:
+            owner_cache.close()
+            for c in follower_caches:
+                c.close()
+
+    asyncio.run(scenario())
+
+
+def test_lock_watcher_overflow_and_read_error_wake_waiters():
+    watcher = cache_mod._LockWatcher()
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    watcher._fd = r_fd
+    ev1 = asyncio.Event()
+    ev2 = asyncio.Event()
+    watcher._waiters = {1: {ev1}, 2: {ev2}}
+    try:
+        # IN_Q_OVERFLOW (wd=-1) must wake every registered waiter
+        os.write(w_fd, struct.pack("=iIII", -1, cache_mod._IN_Q_OVERFLOW, 0, 0))
+        watcher._on_readable()
+        assert ev1.is_set() and ev2.is_set()
+
+        # OSError during os.read must close the broken watcher and wake waiters
+        ev1.clear()
+        os.close(r_fd)
+        watcher._on_readable()
+        assert ev1.is_set()
+        assert watcher._fd == -1
+        assert watcher._waiters == {}
+    finally:
+        watcher.close()
+        os.close(w_fd)

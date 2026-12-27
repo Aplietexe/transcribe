@@ -1,13 +1,16 @@
 import asyncio
+import ctypes
 import fcntl
 import hashlib
 import os
+import struct
 import sys
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+import weakref
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, suppress
 from pathlib import Path
-from typing import Literal
+from typing import IO, Literal, Self
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
@@ -99,29 +102,185 @@ def record_failure(path: Path, key: str, exc: Failure) -> None:
     )
 
 
-@asynccontextmanager
-async def claim(
-    path: Path, transfer: asyncio.Lock | None
-) -> AsyncGenerator[AsyncExitStack]:
-    reported = False
-    with path.with_suffix(".lock").open("ab") as f:
+_IN_CLOSE_WRITE = 0x00000008
+_IN_UNMOUNT = 0x00002000
+_IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
+_INOTIFY_HEADER = struct.Struct("=iIII")
+_INOTIFY_SAFETY_TIMEOUT = 1.0
+_FALLBACK_INITIAL_DELAY = 0.005
+_FALLBACK_MAX_DELAY = 0.1
+
+_LIBC: ctypes.CDLL | None = None
+_LIBC_LOADED = False
+
+
+def _load_inotify() -> ctypes.CDLL | None:
+    global _LIBC, _LIBC_LOADED
+    if sys.platform != "linux":
+        return None
+    if not _LIBC_LOADED:
+        _LIBC_LOADED = True
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+            ]
+            libc.inotify_add_watch.restype = ctypes.c_int
+            libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+            libc.inotify_rm_watch.restype = ctypes.c_int
+            _LIBC = libc
+        except (AttributeError, OSError):
+            _LIBC = None
+    return _LIBC
+
+
+def _close_fd(fd: int) -> None:
+    with suppress(OSError):
+        os.close(fd)
+
+
+async def _fallback_sleep(attempt: int) -> None:
+    delay = min(_FALLBACK_INITIAL_DELAY * (1 << min(attempt, 6)), _FALLBACK_MAX_DELAY)
+    await asyncio.sleep(delay)
+
+
+class _LockWatcher:
+    """Shared per-Cache Linux inotify watcher with safe exponential-backoff fallback."""
+
+    def __init__(self) -> None:
+        self._libc: ctypes.CDLL | None = None
+        self._fd: int = -1
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._waiters: dict[int, set[asyncio.Event]] = {}
+        self._finalizer: weakref.finalize | None = None
+
+    def _ensure_fd(self) -> int:
+        if self._fd >= 0:
+            return self._fd
+        libc = _load_inotify()
+        if libc is None:
+            return -1
+        flags = getattr(os, "O_NONBLOCK", 0x800) | getattr(os, "O_CLOEXEC", 0x80000)
+        fd = int(libc.inotify_init1(flags))
+        if fd < 0:
+            return -1
+        self._libc = libc
+        self._fd = fd
+        self._finalizer = weakref.finalize(self, _close_fd, fd)
+        return fd
+
+    def _attach_reader(self, loop: asyncio.AbstractEventLoop, fd: int) -> None:
+        if self._loop is loop:
+            return
+        if self._loop is not None:
+            self._detach_reader(fd)
+        loop.add_reader(fd, self._on_readable)
+        self._loop = loop
+
+    def _detach_reader(self, fd: int) -> None:
+        loop = self._loop
+        self._loop = None
+        if loop is not None and not loop.is_closed():
+            with suppress(OSError, RuntimeError, ValueError):
+                loop.remove_reader(fd)
+
+    def _on_readable(self) -> None:
+        fd = self._fd
+        if fd < 0:
+            return
+        header_size = _INOTIFY_HEADER.size
         while True:
-            async with AsyncExitStack() as turn:
-                if transfer is not None:
-                    await turn.enter_async_context(transfer)
-                try:
-                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    if not reported:
-                        print(
-                            "transcribe: waiting for another caller's result",
-                            file=sys.stderr,
-                        )
-                        reported = True
-                else:
-                    yield turn
-                    return
-            await asyncio.sleep(0.1)
+            try:
+                buf = os.read(fd, 4096)
+            except BlockingIOError:
+                return
+            except OSError:
+                self.close()
+                return
+            if not buf:
+                return
+            offset = 0
+            end = len(buf)
+            while offset + header_size <= end:
+                wd, mask, _cookie, name_len = _INOTIFY_HEADER.unpack_from(buf, offset)
+                offset += header_size + name_len
+                if mask & _IN_Q_OVERFLOW:
+                    for events in self._waiters.values():
+                        for ev in events:
+                            ev.set()
+                elif mask & (_IN_CLOSE_WRITE | _IN_IGNORED | _IN_UNMOUNT) and (
+                    events := self._waiters.get(wd)
+                ):
+                    for ev in events:
+                        ev.set()
+
+    async def wait(self, lock_file: IO[bytes], lock_path: Path, attempt: int) -> None:
+        fd = self._ensure_fd()
+        libc = self._libc
+        if fd < 0 or libc is None:
+            await _fallback_sleep(attempt)
+            return
+
+        loop = asyncio.get_running_loop()
+        wd = int(libc.inotify_add_watch(fd, os.fsencode(lock_path), _IN_CLOSE_WRITE))
+        if wd < 0:
+            await _fallback_sleep(attempt)
+            return
+
+        event = asyncio.Event()
+        self._waiters.setdefault(wd, set()).add(event)
+        try:
+            try:
+                self._attach_reader(loop, fd)
+            except (NotImplementedError, OSError, RuntimeError):
+                await _fallback_sleep(attempt)
+                return
+
+            # Close the TOCTOU window between the caller's failed LOCK_EX and
+            # inotify_add_watch(). LOCK_SH is shared so concurrent waiters never
+            # block each other; it fails iff an owner still holds LOCK_EX.
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                with suppress(OSError):
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+                return
+
+            with suppress(TimeoutError):
+                async with asyncio.timeout(_INOTIFY_SAFETY_TIMEOUT):
+                    await event.wait()
+        finally:
+            active = self._waiters.get(wd)
+            if active is not None:
+                active.discard(event)
+                if not active:
+                    del self._waiters[wd]
+                    if self._fd == fd and self._libc is not None:
+                        self._libc.inotify_rm_watch(fd, wd)
+            if not self._waiters:
+                self._detach_reader(fd)
+
+    def close(self) -> None:
+        fd = self._fd
+        if fd < 0:
+            return
+        self._fd = -1
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        self._detach_reader(fd)
+        for events in self._waiters.values():
+            for ev in events:
+                ev.set()
+        self._waiters.clear()
+        _close_fd(fd)
 
 
 async def submit(
@@ -195,18 +354,112 @@ class Cache:
         self.root = root
         self.router = router
         self.stopped: Failure | None = None
+        self._watcher: _LockWatcher | None = None
+
+    def close(self) -> None:
+        if self._watcher is not None:
+            self._watcher.close()
+            self._watcher = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    async def _wait_for_lock(
+        self, lock_file: IO[bytes], lock_path: Path, attempt: int
+    ) -> None:
+        if self._watcher is None:
+            self._watcher = _LockWatcher()
+        await self._watcher.wait(lock_file, lock_path, attempt)
 
     async def recognize(
         self, request: Request, page: int, media: Callable[[int], Awaitable[bytes]]
     ) -> Result:
         key = request.key(page)
         folder = self.root / key[:2]
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        folder.mkdir(exist_ok=True, mode=0o700)
         path = folder / (key + ".json")
         if isinstance(hit := read(path, key), Complete):
             return validate(request, hit.result)
-        async with claim(path, self.transfer) as turn:
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder.mkdir(exist_ok=True, mode=0o700)
+        return await _resolve(self, request, page, media, path, key, hit)
+
+
+class _LockSession:
+    def __init__(self, cache: Cache, path: Path):
+        self._cache = cache
+        self._lock_path = path.with_suffix(".lock")
+        self._file: IO[bytes] | None = None
+        self._turn: AsyncExitStack | None = None
+        self._locked = False
+        self._reported = False
+        self._wait_attempts = 0
+
+    async def __aenter__(self) -> Self:
+        self._file = self._lock_path.open("ab")
+        return self
+
+    async def release_turn(self) -> None:
+        turn = self._turn
+        if turn is not None:
+            self._turn = None
+            await turn.aclose()
+
+    async def acquire_or_wait(self) -> AsyncExitStack | None:
+        assert self._file is not None
+        turn = AsyncExitStack()
+        await turn.__aenter__()
+        try:
+            if self._cache.transfer is not None:
+                await turn.enter_async_context(self._cache.transfer)
+            fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            await turn.aclose()
+            if not self._reported:
+                print(
+                    "transcribe: waiting for another caller's result",
+                    file=sys.stderr,
+                )
+                self._reported = True
+            await self._cache._wait_for_lock(
+                self._file, self._lock_path, self._wait_attempts
+            )
+            self._wait_attempts += 1
+            return None
+        except BaseException:
+            await turn.aclose()
+            raise
+        self._locked = True
+        self._turn = turn
+        return turn
+
+    async def __aexit__(self, *_exc: object) -> None:
+        try:
+            await self.release_turn()
+        finally:
+            if self._file is not None:
+                if self._locked:
+                    with suppress(OSError):
+                        fcntl.flock(self._file, fcntl.LOCK_UN)
+                    self._locked = False
+                self._file.close()
+                self._file = None
+
+
+async def _resolve(
+    cache: Cache,
+    request: Request,
+    page: int,
+    media: Callable[[int], Awaitable[bytes]],
+    path: Path,
+    key: str,
+    hit: Entry | None,
+) -> Result:
+    async with _LockSession(cache, path) as session:
+        while True:
+            turn = await session.acquire_or_wait()
             entry = read(path, key)
             if isinstance(entry, Complete):
                 return validate(request, entry.result)
@@ -214,15 +467,17 @@ class Cache:
                 if entry != hit:
                     raise Failure(entry.message, entry.code)
                 entry = None
+            if turn is None:
+                continue
             if entry is None:
-                if self.stopped:
-                    raise self.stopped
+                if cache.stopped:
+                    raise cache.stopped
                 try:
-                    name, account = await self.router.choose(request)
+                    name, account = await cache.router.choose(request)
                     data = await media(page)
-                    await turn.aclose()
-                    if self.stopped:
-                        raise self.stopped
+                    await session.release_turn()
+                    if cache.stopped:
+                        raise cache.stopped
                     pending = Pending(
                         key=key,
                         workspace=name,
@@ -242,18 +497,18 @@ class Cache:
                                 pass
                         raise
                 except Failure as exc:
-                    if self.stopped is None:
-                        self.stopped = Failure(
+                    if cache.stopped is None:
+                        cache.stopped = Failure(
                             f"submission stopped by unit {page}: {exc}", exc.code
                         )
                     raise
             else:
-                await turn.aclose()
+                await session.release_turn()
                 if not entry.call:
                     raise Failure(
                         f"unresolved submission for {key} on {entry.workspace}, inspect before retrying"
                     )
-                _, account = await self.router.choose(request, recover=entry.workspace)
+                _, account = await cache.router.choose(request, recover=entry.workspace)
             if not entry.call:
                 raise Failure(f"missing provider call ID for {key}")
             try:
