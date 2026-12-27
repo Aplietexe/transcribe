@@ -96,7 +96,9 @@ Callers already waiting for a failed request receive the same terminal error. A 
 Use `scripts/vm --fast` for a single check or `scripts/vm --extended` for offline PR proof.
 Run from the Git root with `hvn` signed in, Bash, `flock` and `jq`. A first run builds the shared
 tools snapshot. [Reuse a private checkout](AGENTS.md#heaven-for-linux-verification) for repeated tests.
-Linux CI runs on Heaven. The Windows and macOS client jobs use native GitHub runners.
+CI uses standard GitHub-hosted runners. Ubuntu builds and audits one wheel for all three platforms.
+Linux runs the full suite with outbound traffic blocked. Windows and macOS test the installed
+wheel without Modal. The separate `scripts/vm` checks still run on Heaven.
 
 Inside a prepared Linux environment with FFmpeg, jq, ripgrep and unprivileged network namespaces, run the same offline checks directly.
 

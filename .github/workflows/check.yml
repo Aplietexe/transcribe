@@ -15,7 +15,7 @@ permissions:
 jobs:
   static:
     name: Static checks
-    runs-on: heaven-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -31,13 +31,13 @@ jobs:
 
   wheel:
     name: Build & audit wheel
-    runs-on: heaven-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: false
       - run: rm -rf dist && uv build --wheel
       - name: Audit wheel RECORD and print digest
         run: python3 scripts/verify_gates.py wheel
@@ -51,7 +51,7 @@ jobs:
   offline-linux:
     name: Offline Linux suite
     needs: [wheel]
-    runs-on: heaven-medium
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -80,22 +80,15 @@ jobs:
               bash -euo pipefail -c "$7"
           ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)" "$offline_cmd"
 
-  offline-client-matrix:
-    name: Client-only (${{ matrix.os }})
+  windows:
+    name: Client-only (windows-latest)
+    runs-on: windows-latest
     needs: [wheel]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            archive: win64-clang-gpl.zip
-            sha256: b65dd5011a80b5abec08bd559489cf188217238c8e38b5bf553504c974f5694d
-          - os: macos-latest
-            archive: macarm64-gpl.tar.xz
-            sha256: d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    steps:
+    env:
+      FFMPEG_ARCHIVE: win64-clang-gpl.zip
+      FFMPEG_SHA256: b65dd5011a80b5abec08bd559489cf188217238c8e38b5bf553504c974f5694d
+    steps: &client-steps
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
@@ -104,18 +97,18 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/ffmpeg-archive
-          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.sha256 }}
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_SHA256 }}
       - name: Install FFmpeg and FFprobe
         shell: pwsh
         working-directory: ${{ runner.temp }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $version = '8.1.3-2'
-          $asset = "jellyfin-ffmpeg_${version}_portable_${{ matrix.archive }}"
+          $asset = "jellyfin-ffmpeg_${version}_portable_$env:FFMPEG_ARCHIVE"
           if (!(Test-Path ffmpeg-archive)) {
             curl -fsSL --retry 3 "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v$version/$asset" -o ffmpeg-archive
           }
-          if ((Get-FileHash ffmpeg-archive).Hash -ne '${{ matrix.sha256 }}') {
+          if ((Get-FileHash ffmpeg-archive).Hash -ne $env:FFMPEG_SHA256) {
             throw "SHA-256 mismatch for $asset"
           }
           New-Item -ItemType Directory ffmpeg-bin
@@ -127,46 +120,51 @@ jobs:
         with:
           name: transcribe-wheel
           path: dist
-      - name: Install client-only dependencies, verify built wheel, and prove modal is absent
+      - name: Check the wheel with only its runtime dependencies
         shell: bash
         run: |
-          set -euo pipefail
-          uv sync --locked
-          uv run --no-sync python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('modal') is None else 1)"
-          trap 'rm -rf .client-wheel-smoke' EXIT
-          rm -rf .client-wheel-smoke
-          mkdir -p .client-wheel-smoke
-          wheel=$(ls dist/transcribe_filter-*.whl)
-          uv export --locked --no-dev --no-emit-project --no-hashes -o .client-wheel-smoke/constraints.txt
-          uv venv --no-project --python 3.12 .client-wheel-smoke/venv
-          if [[ -f ".client-wheel-smoke/venv/Scripts/python.exe" ]]; then
-            py=".client-wheel-smoke/venv/Scripts/python.exe"
-            bin=".client-wheel-smoke/venv/Scripts/transcribe.exe"
-          else
-            py=".client-wheel-smoke/venv/bin/python"
-            bin=".client-wheel-smoke/venv/bin/transcribe"
-          fi
-          uv pip install --python "$py" -c .client-wheel-smoke/constraints.txt "$wheel"
-          "$py" -I -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('modal') is None else 1)"
-          "$bin" --version
+          uv venv --python 3.12
+          uv export --locked --no-dev --no-emit-project --no-hashes -o dist/constraints.txt
+          uv pip install -c dist/constraints.txt dist/transcribe_filter-*.whl
+          uv run --no-sync python -I -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('modal') is not None)"
+          uv run --no-sync transcribe --version
+      - name: Install locked test dependencies and the audited wheel
+        shell: bash
+        run: |
+          uv sync --locked --no-install-project
+          uv pip install --no-deps dist/transcribe_filter-*.whl
+          uv run --no-sync python -I -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('modal') is not None)"
       - name: Run client-only unit, eval, and media tests
         shell: bash
+        env:
+          UV_OFFLINE: "1"
         run: |
           uv run --no-sync pytest tests/unit tests/eval tests/integration/test_media.py -q --junitxml=junit-client.xml
           uv run --no-sync python scripts/verify_gates.py junit junit-client.xml
+
+  macos:
+    name: Client-only (macos-latest)
+    runs-on: macos-latest
+    needs: [wheel]
+    timeout-minutes: 20
+    env:
+      FFMPEG_ARCHIVE: macarm64-gpl.tar.xz
+      FFMPEG_SHA256: d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f
+    steps: *client-steps
 
   # Branch rulesets require this single aggregator job by name (`Check`).
   # `always()` ensures a cancelled or skipped upstream job still fails `Check`.
   check:
     name: Check
     if: ${{ always() }}
-    needs: [static, wheel, offline-linux, offline-client-matrix]
-    runs-on: heaven-small
+    needs: [static, wheel, offline-linux, windows, macos]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every job to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'all(to_entries[]; .value.result == "success")' > /dev/null
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'keys == ["macos", "offline-linux", "static", "wheel", "windows"]
+            and all(.[]; .result == "success")' <<< "$RESULTS"
