@@ -285,17 +285,21 @@ def encode_flac(path: Path, index: int, output: Path) -> int:
         f"file:{output}",
     ]
     try:
-        subprocess.run(
+        proc = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True,
+            stderr=subprocess.PIPE,
         )
     except FileNotFoundError:
         raise Failure("ffmpeg is not installed") from None
-    except subprocess.CalledProcessError:
-        raise Failure("cannot decode the audio track", 2) from None
+    with proc:
+        assert proc.stderr is not None
+        # FFmpeg 4.4 can exit successfully after a failed final write.
+        if any(b"No space left on device" in line for line in proc.stderr):
+            raise Failure("not enough temporary disk space to encode audio")
+    if proc.returncode:
+        raise Failure("cannot decode the audio track", 2)
     # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
     size = output.stat().st_size
     with output.open("rb") as audio:
