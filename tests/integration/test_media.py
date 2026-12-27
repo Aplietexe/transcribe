@@ -15,6 +15,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
+from transcribe import media
 from transcribe.media import PIXELS, payload, prepare
 from transcribe.model import Failure, Request
 
@@ -29,8 +30,10 @@ def ffmpeg(*args: str | Path) -> None:
     )
 
 
-def tone(path: Path, onset: float, rate: int = 48000, channels: int = 2) -> Path:
-    samples = array("h", bytes(2 * channels * rate * 3))
+def tone(
+    path: Path, onset: float, rate: int = 48000, channels: int = 2, seconds: int = 3
+) -> Path:
+    samples = array("h", bytes(2 * channels * rate * seconds))
     for i in range(int(onset * rate), int((onset + 0.3) * rate)):
         level = int(12000 * math.sin(2 * math.pi * 440 * i / rate))
         samples[i * channels : (i + 1) * channels] = array("h", [level] * channels)
@@ -226,7 +229,9 @@ def test_phone_jpeg_with_a_gain_map_uses_the_primary_image(tmp_path):
 
 @pytest.mark.timeout(300)
 def test_large_photo_is_scaled_into_the_pixel_budget(tmp_path):
-    Image.new("L", (9000, 4000), 200).save(tmp_path / "panorama", "PNG")
+    Image.new("L", (9000, 4000), 200).save(
+        tmp_path / "panorama", "PNG", compress_level=1
+    )
     request = prepare(tmp_path / "panorama", DIGEST, None, None, None)
     width, height = Image.open(
         io.BytesIO(payload(tmp_path / "panorama", request, 1))
@@ -250,9 +255,10 @@ def test_multipage_tiff_and_oversized_images_are_refused(tmp_path):
         assert failure.value.code == 2
 
 
-@pytest.fixture
-def lecture(tmp_path) -> Path:
-    path = tmp_path / "lecture"
+@pytest.fixture(scope="module")
+def lecture(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("lecture")
+    path = root / "lecture"
     ffmpeg(
         "-f",
         "lavfi",
@@ -261,11 +267,11 @@ def lecture(tmp_path) -> Path:
         "-itsoffset",
         "2",
         "-i",
-        tone(tmp_path / "other.wav", 0.5),
+        tone(root / "other.wav", 0.5),
         "-itsoffset",
         "2",
         "-i",
-        tone(tmp_path / "main.wav", 1.0),
+        tone(root / "main.wav", 1.0),
         "-map",
         "0:v",
         "-map",
@@ -347,30 +353,34 @@ def test_media_without_audio_and_unknown_inputs_are_refused(tmp_path):
         assert failure.value.code == 2
 
 
-@pytest.mark.parametrize(
-    ("name", "text"),
-    [
-        ("script", "ffconcat version 1.0\nfile clip.wav\n"),
-        (
-            "list.m3u8",
-            "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nclip.ts\n#EXT-X-ENDLIST\n",
-        ),
-    ],
-)
-def test_ffmpeg_does_not_follow_playlists(tmp_path, name, text):
-    tone(tmp_path / "clip.wav", 1.0)
+@pytest.fixture(scope="module")
+def playlist_media(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("playlist")
+    tone(root / "clip.wav", 1.0)
     ffmpeg(
         "-i",
-        tmp_path / "clip.wav",
+        root / "clip.wav",
         "-c:a",
         "aac",
         "-f",
         "mpegts",
-        tmp_path / "clip.ts",
+        root / "clip.ts",
     )
-    (tmp_path / name).write_text(text)
+    (root / "script").write_text(
+        "ffconcat version 1.0\nfile clip.wav\n", encoding="utf-8"
+    )
+    (root / "list.m3u8").write_text(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3,\nclip.ts\n#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+@pytest.mark.parametrize("name", ["script", "list.m3u8"])
+def test_ffmpeg_does_not_follow_playlists(playlist_media, name):
+    target = playlist_media / name
     unguarded = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", tmp_path / name],
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", target],
         capture_output=True,
         check=True,
     )
@@ -378,11 +388,11 @@ def test_ffmpeg_does_not_follow_playlists(tmp_path, name, text):
         "audio"
     ]
     with pytest.raises(Failure) as refused:
-        prepare(tmp_path / name, DIGEST, None, None, None)
+        prepare(target, DIGEST, None, None, None)
     assert refused.value.code == 2
     forged = Request(protocol=1, digest=DIGEST, kind="speech", pages=(1,))
     with pytest.raises(Failure):
-        payload(tmp_path / name, forged, 1)
+        payload(target, forged, 1)
 
 
 def test_path_that_looks_like_a_url_is_read_as_a_local_file(tmp_path, monkeypatch):
@@ -556,3 +566,60 @@ def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monke
     with pytest.raises(Failure, match="not installed") as err:
         prepare(webm, DIGEST, None, None, None)
     assert err.value.code == 1
+
+
+def test_speech_prepare_and_payload_invoke_ffprobe_once_and_invalidate_on_change(
+    tmp_path, monkeypatch
+):
+    clip = tone(tmp_path / "clip.wav", 1.0, seconds=3)
+    real_run = media.run
+    ffprobe_calls = 0
+
+    def spy_run(command: list[str], failure: str) -> bytes:
+        nonlocal ffprobe_calls
+        if command and command[0] == "ffprobe":
+            ffprobe_calls += 1
+        return real_run(command, failure)
+
+    monkeypatch.setattr(media, "run", spy_run)
+
+    req = prepare(clip, DIGEST, None, None, None)
+    assert req.kind == "speech" and req.duration == pytest.approx(3.0, abs=0.01)
+    assert ffprobe_calls == 1
+
+    pcm_data = payload(clip, req, 1)
+    assert ffprobe_calls == 1
+    assert onsets(pcm_data) == [pytest.approx(1.0, abs=0.005)]
+
+    # Modifying the file invalidates the stat-keyed probe cache and re-runs ffprobe once
+    tone(clip, 0.5, seconds=2)
+    req_updated = prepare(clip, DIGEST, None, None, None)
+    assert req_updated.duration == pytest.approx(2.0, abs=0.01)
+    assert ffprobe_calls == 2
+
+    pcm_updated = payload(clip, req_updated, 1)
+    assert ffprobe_calls == 2
+    assert onsets(pcm_updated) == [pytest.approx(0.5, abs=0.005)]
+
+
+def test_png_encoding_is_lossless():
+    image = Image.new("RGB", (128, 96))
+    pixels = [
+        ((x * 7 + y * 3) % 256, (x * 5 ^ y * 11) % 256, (255 - x + y) % 256)
+        for y in range(96)
+        for x in range(128)
+    ]
+    image.putdata(pixels)
+
+    fast_bytes = media.png(image)
+    ref_buf = io.BytesIO()
+    image.save(ref_buf, "PNG", compress_level=6)
+
+    with (
+        Image.open(io.BytesIO(fast_bytes)) as fast_img,
+        Image.open(io.BytesIO(ref_buf.getvalue())) as ref_img,
+    ):
+        assert fast_img.format == "PNG"
+        assert fast_img.size == image.size
+        assert fast_img.mode == "RGB"
+        assert fast_img.tobytes() == image.tobytes() == ref_img.tobytes()

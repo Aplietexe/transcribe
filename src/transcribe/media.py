@@ -1,7 +1,9 @@
 import io
 import math
+import os
 import re
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, NamedTuple
 
@@ -208,11 +210,11 @@ def is_white(path: Path, request: Request, page: int) -> bool:
 
 def png(image: Image.Image) -> bytes:
     buffer = io.BytesIO()
-    image.save(buffer, "PNG")
+    image.save(buffer, "PNG", compress_level=1)
     return buffer.getvalue()
 
 
-def default_track(path: Path) -> Track:
+def _probe_track(path: Path) -> Track:
     probe = ["ffprobe", "-v", "error", *GUARD, "-show_format", "-show_streams"]
     output = run([*probe, "-of", "json", f"file:{path}"], UNSUPPORTED)
     try:
@@ -228,6 +230,44 @@ def default_track(path: Path) -> Track:
     end = origin + (info.format.duration or 0.0)
     duration = end - start if track.duration is None else track.duration
     return Track(track.index, max(0.0, start - origin), max(0.0, duration))
+
+
+@lru_cache(maxsize=64)
+def _cached_track(
+    resolved: str,
+    mtime_ns: int,
+    ctime_ns: int,
+    size: int,
+    dev: int,
+    ino: int,
+    path_env: str,
+    run_fn: object,
+    sub_run: object,
+    raw_path: str,
+) -> Track:
+    return _probe_track(Path(raw_path))
+
+
+def default_track(path: Path) -> Track:
+    try:
+        st = path.stat()
+        resolved = str(path.resolve())
+        hash(run)
+        hash(subprocess.run)
+    except (OSError, TypeError):
+        return _probe_track(path)
+    return _cached_track(
+        resolved,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+        st.st_dev,
+        st.st_ino,
+        os.environ.get("PATH", ""),
+        run,
+        subprocess.run,
+        str(path),
+    )
 
 
 def pcm(path: Path) -> bytes:
