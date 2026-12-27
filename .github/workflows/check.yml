@@ -40,41 +40,7 @@ jobs:
           enable-cache: true
       - run: rm -rf dist && uv build --wheel
       - name: Audit wheel RECORD and print digest
-        run: |
-          python3 - <<'PY'
-          import base64, csv, hashlib, io, zipfile
-          from pathlib import Path
-          wheels = list(Path("dist").glob("transcribe_filter-*.whl"))
-          assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
-          wheel = wheels[0]
-          disallowed = ("tests/", "probes/", ".audit/", "workers/", "skill/")
-          with zipfile.ZipFile(wheel) as zf:
-              names = zf.namelist()
-              bad_zip = [n for n in names if n.startswith(disallowed)]
-              assert not bad_zip, f"unexpected files in wheel archive: {bad_zip}"
-              records = [n for n in names if n.endswith(".dist-info/RECORD")]
-              assert len(records) == 1, f"expected 1 RECORD entry, got {records}"
-              record_name = records[0]
-              rows = [row for row in csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"))) if row]
-              recorded = [row[0] for row in rows]
-              bad_rec = [n for n in recorded if n.startswith(disallowed)]
-              assert not bad_rec, f"unexpected files in wheel RECORD: {bad_rec}"
-              files = {n for n in names if not n.endswith("/")}
-              assert set(recorded) == files, "wheel RECORD/archive mismatch"
-              for path, digest, size in rows:
-                  if path == record_name:
-                      assert digest == "" and size == "", f"unexpected RECORD self-entry: {(path, digest, size)}"
-                      continue
-                  data = zf.read(path)
-                  expected = (
-                      "sha256="
-                      + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
-                  )
-                  assert digest == expected, f"RECORD hash mismatch for {path}: {digest} != {expected}"
-                  assert size == str(len(data)), f"RECORD size mismatch for {path}: {size} != {len(data)}"
-          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-          print(f"{digest}  {wheel}")
-          PY
+        run: python3 scripts/verify_gates.py wheel
       - uses: actions/upload-artifact@v4
         with:
           name: transcribe-wheel
@@ -102,35 +68,18 @@ jobs:
         run: scripts/warm-wheel
       - name: Run full offline suite and 14-mutant gate inside unshare --net
         run: |
+          read -r -d '' offline_cmd <<'EOF' || true
+          .venv/bin/python scripts/verify_gates.py offline
+          .venv/bin/pytest --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml
+          .venv/bin/python scripts/verify_gates.py junit junit-linux.xml
+          .venv/bin/python scripts/check_mutants.py
+          EOF
           sudo unshare --net -- bash -euo pipefail -c '
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --init-groups \
               env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" USER="$6" LOGNAME="$6" UV_OFFLINE=1 \
-              bash -euo pipefail -c "
-                .venv/bin/python - <<\"PY\"
-          import socket
-          s = socket.socket()
-          s.settimeout(1.0)
-          rc = s.connect_ex((\"1.1.1.1\", 443))
-          s.close()
-          assert rc != 0, \"expected outbound network to be blocked in unshare --net\"
-          PY
-                .venv/bin/pytest --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml
-                .venv/bin/python - <<\"PY\"
-          import xml.etree.ElementTree as ET
-          root = ET.parse(\"junit-linux.xml\").getroot()
-          suite = root if root.tag == \"testsuite\" else root.find(\"testsuite\")
-          assert suite is not None, \"missing testsuite\"
-          tests = int(suite.attrib[\"tests\"])
-          skipped = int(suite.attrib[\"skipped\"])
-          failures = int(suite.attrib[\"failures\"])
-          errors = int(suite.attrib[\"errors\"])
-          print(f\"offline-linux junit: tests={tests} skipped={skipped} failures={failures} errors={errors}\")
-          assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
-          PY
-                .venv/bin/python scripts/check_mutants.py
-              "
-          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)"
+              bash -euo pipefail -c "$7"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)" "$offline_cmd"
 
   offline-client-matrix:
     name: Client-only (${{ matrix.os }})
@@ -186,18 +135,7 @@ jobs:
         shell: bash
         run: |
           uv run --no-sync pytest tests/unit tests/eval tests/integration/test_media.py -q --junitxml=junit-client.xml
-          uv run --no-sync python - <<'PY'
-          import xml.etree.ElementTree as ET
-          root = ET.parse("junit-client.xml").getroot()
-          suite = root if root.tag == "testsuite" else root.find("testsuite")
-          assert suite is not None, "missing testsuite"
-          tests = int(suite.attrib["tests"])
-          skipped = int(suite.attrib["skipped"])
-          failures = int(suite.attrib["failures"])
-          errors = int(suite.attrib["errors"])
-          print(f"client-matrix junit: tests={tests} skipped={skipped} failures={failures} errors={errors}")
-          assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
-          PY
+          uv run --no-sync python scripts/verify_gates.py junit junit-client.xml
 
   # Branch rulesets require this single aggregator job by name (`Check`).
   # `always()` ensures a cancelled or skipped upstream job still fails `Check`.
