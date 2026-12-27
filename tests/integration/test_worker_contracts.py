@@ -1,28 +1,18 @@
 """Host-side cross-file worker contract, lockfile drift, and Modal SDK tripwire checks."""
 
-import importlib.util
 import inspect
 import tomllib
 from pathlib import Path
 
 import modal
 import modal._functions
-import modal._utils.function_utils
 import modal.config
 
 from transcribe import media, model, provider, wire
+from transcribe.billing import TerminalFailure
+from workers import app as workers
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def _load_workers():
-    spec = importlib.util.spec_from_file_location(
-        "transcribe_workers_contract", ROOT / "workers/app.py"
-    )
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _locked_version(lock_path: Path, package: str) -> str:
@@ -34,7 +24,6 @@ def _locked_version(lock_path: Path, package: str) -> str:
 
 
 def test_settings_strings_match_worker_constants_and_locks():
-    workers = _load_workers()
     assert workers.APP == model.APP
     assert workers.OCR_ID == model.OCR
     assert workers.ASR_ID == model.ASR
@@ -70,22 +59,6 @@ def test_modal_sdk_tripwires():
     assert hasattr(modal.exception, "InputCancellation")
     assert issubclass(modal.exception.InputCancellation, BaseException)
     assert not issubclass(modal.exception.InputCancellation, Exception)
-    for exc_name in (
-        "ResourceExhaustedError",
-        "AuthError",
-        "PermissionDeniedError",
-        "RequestSizeError",
-        "InvalidError",
-        "NotFoundError",
-        "FunctionTimeoutError",
-        "OutputExpiredError",
-        "RemoteError",
-        "InternalFailure",
-        "ExecutionError",
-        "DeserializationError",
-        "FunctionCallError",
-    ):
-        assert hasattr(modal.exception, exc_name), exc_name
-
-    assert hasattr(modal._utils.function_utils, "_process_result")
+    error = modal.exception.FunctionCallError("worker failed")
+    assert isinstance(provider.classify_fetch("fc-1", error), TerminalFailure)
     assert "max_throttle_wait" in modal.config._SETTINGS

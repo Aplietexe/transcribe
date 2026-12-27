@@ -87,7 +87,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            archive: win64-clang-gpl.zip
+            sha256: b65dd5011a80b5abec08bd559489cf188217238c8e38b5bf553504c974f5694d
+          - os: macos-latest
+            archive: macarm64-gpl.tar.xz
+            sha256: d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -95,16 +101,29 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - name: Install ffmpeg on macOS
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-      - name: Ensure ffmpeg on Windows
-        if: runner.os == 'Windows'
-        shell: bash
+      - name: Cache FFmpeg archive
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/ffmpeg-archive
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.sha256 }}
+      - name: Install FFmpeg and FFprobe
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            choco install -y ffmpeg
-          fi
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = '8.1.3-2'
+          $asset = "jellyfin-ffmpeg_${version}_portable_${{ matrix.archive }}"
+          if (!(Test-Path ffmpeg-archive)) {
+            curl -fsSL --retry 3 "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v$version/$asset" -o ffmpeg-archive
+          }
+          if ((Get-FileHash ffmpeg-archive).Hash -ne '${{ matrix.sha256 }}') {
+            throw "SHA-256 mismatch for $asset"
+          }
+          New-Item -ItemType Directory ffmpeg-bin
+          tar -xf ffmpeg-archive -C ffmpeg-bin
+          ./ffmpeg-bin/ffmpeg -version
+          ./ffmpeg-bin/ffprobe -version
+          (Resolve-Path ffmpeg-bin).Path >> $env:GITHUB_PATH
       - uses: actions/download-artifact@v4
         with:
           name: transcribe-wheel
