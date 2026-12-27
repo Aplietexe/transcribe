@@ -150,6 +150,8 @@ class Router:
                     self.pinned = w
                     return w.name, account
                 except Failure as error:
+                    if error is self.stopped:
+                        raise
                     if error.code == 75:
                         low_reason = str(error)
             if recover:
