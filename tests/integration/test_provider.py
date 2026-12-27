@@ -427,7 +427,8 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, tmp_path)
         route = _route().model_copy(update={"verified_on": TODAY - timedelta(days=30)})
-        req = Request(protocol=1, digest="b" * 64, kind="image", pages=(1,))
+        req = Request(protocol=1, digest="b" * 64, kind="pdf", pages=(1, 2, 3, 4))
+        prepared = asyncio.Barrier(len(req.pages))
 
         def today():
             if change == "expired" and srv.service.class_lookups:
@@ -445,7 +446,8 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
                 srv.service.workspaces["owner"].adjustments["Credits"] = "-30"
             if change == "charged":
                 srv.service.workspaces["owner"].billed_cost = "0.01"
-            return b"image"
+            await prepared.wait()
+            return bytes([page])
 
         async def recognize():
             async with AsyncExitStack() as stack:
@@ -455,16 +457,23 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
                     today=today,
                     clock=clock,
                 )
-                return await Cache(tmp_path, router).recognize(req, 1, media)
+                cache = Cache(tmp_path, router)
+                return await asyncio.gather(
+                    *(cache.recognize(req, page, media) for page in req.pages),
+                    return_exceptions=True,
+                )
 
+        results = asyncio.run(recognize())
         if code:
-            with pytest.raises(Failure) as err:
-                asyncio.run(recognize())
-            assert err.value.code == code
+            for page, result in zip(req.pages, results, strict=True):
+                assert isinstance(result, Failure) and result.code == code
+                key = req.key(page)
+                entry = json.loads((tmp_path / key[:2] / f"{key}.json").read_bytes())
+                assert entry["code"] == code
             assert not srv.service.submit_attempts and not srv.service.accepted
         else:
-            asyncio.run(recognize())
-            assert srv.service.submit_attempts == len(srv.service.accepted) == 1
+            assert not any(isinstance(result, BaseException) for result in results)
+            assert srv.service.submit_attempts == len(srv.service.accepted) == 4
         assert srv.service.class_lookups == ["OCR"]
         if change != "expired":
             assert srv.service.billing_reads == ["owner", "owner"]
