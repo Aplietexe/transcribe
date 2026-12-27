@@ -12,9 +12,10 @@ import asyncio
 import hashlib
 import io
 import os
-import socket
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -31,7 +32,7 @@ from modal._serialization import deserialize, serialize
 from modal_proto import api_pb2
 from PIL import Image
 
-from transcribe.model import APP, ASR, OCR, OCR_SETTINGS, SPEECH_SETTINGS
+from workers import app as workers
 
 Empty: type[Message] = symbol_database.Default().GetSymbol("google.protobuf.Empty")
 
@@ -51,11 +52,13 @@ class WorkspaceSpec:
         }
     )
     apps: dict[tuple[str, str], set[str]] = field(
-        default_factory=lambda: {(APP, "main"): {"OCR", "Speech"}}
+        default_factory=lambda: {(workers.APP, "main"): {"OCR", "Speech"}}
     )
     billing_error: tuple[Status, str] | None = None
     lookup_error: tuple[Status, str] | None = None
+    class_error: tuple[Status, str] | None = None
     submit_error: tuple[Status, str] | None = None
+    queue_full: bool = False
     accept_then_drop: bool = False
     reset_lookup: bool = False
 
@@ -78,11 +81,10 @@ class CallRecord:
 
 def _provenance(call: CallRecord, settings: str, revision: str) -> dict[str, str]:
     return {
-        "app": call.app_name,
+        "app": workers.APP,
         "settings": settings,
         "revision": revision,
         "sha256": call.sha256,
-        "input_id": f"in-{call.call_id}",
     }
 
 
@@ -109,7 +111,10 @@ def default_handler(call: CallRecord) -> dict[str, Any]:
                 }
             ],
             "warnings": [],
-            "provenance": _provenance(call, SPEECH_SETTINGS, ASR),
+            "provenance": {
+                **_provenance(call, workers.SPEECH_SETTINGS, workers.ASR_ID),
+                "input_id": f"in-{call.call_id}",
+            },
         }
     width, height = 64, 64
     marker = call.sha256[:8]
@@ -126,19 +131,8 @@ def default_handler(call: CallRecord) -> dict[str, Any]:
         "width": width,
         "height": height,
         "warnings": [],
-        "provenance": _provenance(call, OCR_SETTINGS, OCR),
+        "provenance": _provenance(call, workers.OCR_SETTINGS, workers.OCR_ID),
     }
-
-
-def _loopback_available() -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return True
-    except OSError:
-        return False
-    finally:
-        sock.close()
 
 
 class _BlobStore:
@@ -150,13 +144,10 @@ class _BlobStore:
         self.get_attempts: list[str] = []
         self.fail_get = False
         self._lock = threading.Lock()
-        self._server: ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
-        self.base_url: str | None = None
+        self.base_url: str
 
-    def start(self) -> None:
-        if not _loopback_available():
-            return
+    @contextmanager
+    def serve(self) -> Generator[None]:
         store = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -194,24 +185,17 @@ class _BlobStore:
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = self._server.server_address[1]
-        self.base_url = f"http://127.0.0.1:{port}"
-        self._thread = threading.Thread(
-            target=self._server.serve_forever,
-            kwargs={"poll_interval": 0.01},
-            daemon=True,
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            self.base_url = f"http://127.0.0.1:{server.server_port}"
+            thread = threading.Thread(
+                target=server.serve_forever, args=(0.01,), daemon=True
+            )
+            thread.start()
+            try:
+                yield
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
 
 
 class FakeModalService:
@@ -261,6 +245,12 @@ class FakeModalService:
                 api_pb2.FunctionMapRequest,
                 api_pb2.FunctionMapResponse,
             ),
+            "/modal.client.ModalClient/FunctionPutInputs": Handler(
+                self.FunctionPutInputs,
+                Cardinality.UNARY_UNARY,
+                api_pb2.FunctionPutInputsRequest,
+                api_pb2.FunctionPutInputsResponse,
+            ),
             "/modal.client.ModalClient/FunctionGetOutputs": Handler(
                 self.FunctionGetOutputs,
                 Cardinality.UNARY_UNARY,
@@ -279,10 +269,7 @@ class FakeModalService:
         }
         self.workspaces: dict[str, WorkspaceSpec] = {w.name: w for w in workspaces}
         self.blobs = blobs
-        if blobs.base_url is not None:
-            self.blob_threshold = 8192
-        else:
-            self.blob_threshold = 64 * 1024 * 1024
+        self.blob_threshold = 8192
 
         self.handler: Callable[[CallRecord], dict[str, Any]] = default_handler
         self.on_submit: Callable[[CallRecord], None] | None = None
@@ -292,6 +279,7 @@ class FakeModalService:
         self.billing_reads: list[str] = []
         self.class_lookups: list[str] = []
         self.submit_attempts = 0
+        self.queue_rejections: list[str] = []
         self.calls: dict[str, CallRecord] = {}
         self.accepted: list[CallRecord] = []
         self._idempotency: dict[tuple[str, str], str] = {}
@@ -348,6 +336,8 @@ class FakeModalService:
         ws = self._auth(stream)
         with self._lock:
             self.class_lookups.append(req.object_tag)
+        if ws.class_error is not None:
+            raise GRPCError(*ws.class_error)
         classes = ws.apps.get((req.app_name, req.environment_name or "main"), set())
         if req.object_tag not in classes:
             raise GRPCError(
@@ -412,8 +402,6 @@ class FakeModalService:
     async def BlobCreate(self, stream: Stream[Any, Any]) -> None:
         await stream.recv_message()
         self._auth(stream)
-        if self.blobs.base_url is None:
-            raise GRPCError(Status.UNAVAILABLE, "blob store unavailable")
         with self._lock:
             self._blob_seq += 1
             blob_id = f"bl-{self._blob_seq}"
@@ -429,27 +417,31 @@ class FakeModalService:
         req = await stream.recv_message()
         assert req is not None
         self._auth(stream)
-        if self.blobs.base_url is None:
-            raise GRPCError(Status.UNAVAILABLE, "blob store unavailable")
         await stream.send_message(
             api_pb2.BlobGetResponse(download_url=f"{self.blobs.base_url}/{req.blob_id}")
         )
 
     def _decode_input(
-        self, item: api_pb2.FunctionPutInputsItem
-    ) -> tuple[dict[str, Any], bool]:
+        self, item: api_pb2.FunctionPutInputsItem, worker: str
+    ) -> tuple[bytes, str, bool]:
         fn_input = item.input
         assert fn_input.method_name == "recognize"
         blob_backed = bool(fn_input.args_blob_id)
         raw = self.blobs.blobs[fn_input.args_blob_id] if blob_backed else fn_input.args
         args, kwargs = deserialize(raw, None)
-        assert not kwargs and len(args) == 1 and isinstance(args[0], dict)
-        return args[0], blob_backed
+        assert not kwargs and len(args) == 1
+        langs = ("auto", *workers.ALIGNERS) if worker == "Speech" else ("auto",)
+        try:
+            data, lang = workers.checked(args[0], langs)
+        except workers.Rejected as exc:
+            raise GRPCError(Status.INVALID_ARGUMENT, str(exc)) from exc
+        return data, lang, blob_backed
 
     async def FunctionMap(self, stream: Stream[Any, Any]) -> None:
         req = await stream.recv_message()
         assert req is not None
         ws = self._auth(stream)
+        (item,) = req.pipelined_inputs
         with self._lock:
             meta = self._func_meta.get(req.function_id)
             if meta is None or meta[0] != ws.name:
@@ -461,65 +453,42 @@ class FakeModalService:
 
         if ws.submit_error is not None:
             raise GRPCError(*ws.submit_error)
-
-        meta = stream.metadata or {}
-        idem_key = str(meta.get("x-idempotency-key", ""))
-        existing_id: str | None = None
-        if idem_key:
-            with self._lock:
-                existing_id = self._idempotency.get((ws.name, idem_key))
-
-        if existing_id is not None:
-            call_id = existing_id
-            pipelined_out = (
-                [
-                    api_pb2.FunctionPutInputsResponseItem(
-                        idx=req.pipelined_inputs[0].idx, input_id=f"in-{call_id}"
-                    )
-                ]
-                if req.pipelined_inputs
-                else []
-            )
-            if ws.accept_then_drop:
-                raise GRPCError(Status.UNAVAILABLE, "connection lost after acceptance")
+        if ws.queue_full:
             await stream.send_message(
                 api_pb2.FunctionMapResponse(
-                    function_call_id=call_id,
-                    pipelined_inputs=pipelined_out,
+                    function_call_id=f"fc-{req.function_id}-full"
                 )
             )
             return
 
+        key = str((stream.metadata or {}).get("x-idempotency-key", ""))
         with self._lock:
-            self._seq += 1
-            call_id = f"fc-{self._seq}"
-            if idem_key:
-                self._idempotency[(ws.name, idem_key)] = call_id
+            call_id = self._idempotency.get((ws.name, key))
+            if call_id is None:
+                data, lang, blob_backed = self._decode_input(item, worker)
+                self._seq += 1
+                call_id = f"fc-{self._seq}"
+                record = CallRecord(
+                    call_id=call_id,
+                    workspace=ws.name,
+                    app_name=app_name,
+                    worker=worker,
+                    lang=lang,
+                    data=data,
+                    sha256=hashlib.sha256(data).hexdigest(),
+                    blob_backed=blob_backed,
+                )
+                self.calls[call_id] = record
+                self.accepted.append(record)
+                if key:
+                    self._idempotency[(ws.name, key)] = call_id
+            else:
+                record = None
 
-        assert req.pipelined_inputs
-        item = req.pipelined_inputs[0]
-        unit_dict, blob_backed = self._decode_input(item)
-        data = unit_dict["data"]
-        lang = unit_dict["lang"]
-        assert isinstance(data, bytes) and isinstance(lang, str)
-        record = CallRecord(
-            call_id=call_id,
-            workspace=ws.name,
-            app_name=app_name,
-            worker=worker,
-            lang=lang,
-            data=data,
-            sha256=hashlib.sha256(data).hexdigest(),
-            blob_backed=blob_backed,
-        )
-        with self._lock:
-            self.calls[call_id] = record
-            self.accepted.append(record)
-        if self.on_submit is not None:
+        if record is not None and self.on_submit is not None:
             self.on_submit(record)
         if ws.accept_then_drop:
             raise GRPCError(Status.UNAVAILABLE, "connection lost after acceptance")
-
         await stream.send_message(
             api_pb2.FunctionMapResponse(
                 function_call_id=call_id,
@@ -530,6 +499,18 @@ class FakeModalService:
                 ],
             )
         )
+
+    async def FunctionPutInputs(self, stream: Stream[Any, Any]) -> None:
+        req = await stream.recv_message()
+        assert req is not None
+        ws = self._auth(stream)
+        assert ws.queue_full and req.function_call_id == f"fc-{req.function_id}-full"
+        (item,) = req.inputs
+        owner, _, worker = self._func_meta[req.function_id]
+        assert owner == ws.name
+        self._decode_input(item, worker)
+        self.queue_rejections.append(req.function_call_id)
+        await stream.send_message(api_pb2.FunctionPutInputsResponse())
 
     async def FunctionGetOutputs(self, stream: Stream[Any, Any]) -> None:
         req = await stream.recv_message()
@@ -593,19 +574,13 @@ class FakeModalServer:
                 name="alt",
                 token_id="ak-alt",
                 token_secret="as-alt",
-                adjustments={
-                    "Credits": "-2.00000000",
-                    "Free Storage": "0",
-                    "Plan Cost": "0",
-                },
             ),
         ]
         self._specs = specs
-        self.service: FakeModalService
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
-        self._ready = threading.Event()
-        self._error: BaseException | None = None
+        self.service = FakeModalService(specs, self.blobs)
+        self._ready: Future[None] = Future()
+        self._shutdown: Future[None] = Future()
+        self._thread = threading.Thread(target=self._run, daemon=True)
 
     def write_modal_toml(self, home: Path) -> Path:
         mapping = {"primary" if w.name == "owner" else w.name: w for w in self._specs}
@@ -645,45 +620,39 @@ class FakeModalServer:
         used = remaining - Decimal(30)
         self.service.workspaces[workspace].adjustments["Credits"] = f"{used:.8f}"
 
-    def start(self) -> Self:
-        self.blobs.start()
-        self.service = FakeModalService(self._specs, self.blobs)
-
-        def runner() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._loop = loop
+    async def _serve(self) -> None:
+        with self.blobs.serve():
             server = Server([self.service])
+            await server.start(path=str(self.socket_path))
             try:
-                loop.run_until_complete(server.start(path=str(self.socket_path)))
-            except BaseException as exc:
-                self._error = exc
-                loop.close()
-                raise
+                async with server:
+                    self._ready.set_result(None)
+                    await asyncio.wrap_future(self._shutdown)
             finally:
-                self._ready.set()
-            try:
-                loop.run_forever()
-            finally:
-                server.close()
-                loop.run_until_complete(server.wait_closed())
-                loop.close()
+                self.socket_path.unlink(missing_ok=True)
 
-        self._thread = threading.Thread(target=runner, daemon=True)
+    def _run(self) -> None:
+        try:
+            asyncio.run(self._serve())
+        except BaseException as exc:
+            if self._ready.done():
+                raise
+            self._ready.set_exception(exc)
+
+    def start(self) -> Self:
         self._thread.start()
-        assert self._ready.wait(timeout=10), "FakeModalServer failed to start"
-        if self._error is not None:
-            raise self._error
+        try:
+            self._ready.result(timeout=10)
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def stop(self) -> None:
-        if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread is not None:
-            self._thread.join(timeout=10)
-            self._thread = None
-        self.blobs.stop()
-        self.socket_path.unlink(missing_ok=True)
+        if not self._shutdown.done():
+            self._shutdown.set_result(None)
+        self._thread.join(timeout=10)
+        assert not self._thread.is_alive(), "FakeModalServer failed to stop"
 
     def __enter__(self) -> Self:
         return self.start()

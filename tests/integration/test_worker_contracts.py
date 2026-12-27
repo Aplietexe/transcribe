@@ -1,11 +1,9 @@
 """Host-side cross-file worker contract, lockfile drift, and Modal SDK tripwire checks."""
 
-import inspect
 import tomllib
 from pathlib import Path
 
 import modal
-import modal._functions
 import modal.config
 
 from transcribe import media, model, provider, wire
@@ -52,13 +50,10 @@ def test_settings_strings_match_worker_constants_and_locks():
     assert model.SPEECH_SETTINGS == expected_speech
 
 
-def test_modal_sdk_tripwires():
-    fn_src = inspect.getsource(modal._functions)
-    assert provider.QUEUE_FULL_MESSAGE in fn_src
-
-    assert hasattr(modal.exception, "InputCancellation")
+def test_modal_sdk_tripwires(monkeypatch):
+    monkeypatch.setenv("MODAL_MAX_THROTTLE_WAIT", "10")
+    assert modal.config.config.get("max_throttle_wait") == 10
     assert issubclass(modal.exception.InputCancellation, BaseException)
     assert not issubclass(modal.exception.InputCancellation, Exception)
     error = modal.exception.FunctionCallError("worker failed")
     assert isinstance(provider.classify_fetch("fc-1", error), TerminalFailure)
-    assert "max_throttle_wait" in modal.config._SETTINGS
