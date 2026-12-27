@@ -479,11 +479,14 @@ def test_dispatch_after_worker_lookup(tmp_path, monkeypatch, change, code, reads
 
         results = asyncio.run(recognize())
         if code:
+            failures = []
             for page, result in zip(req.pages[:4], results, strict=True):
                 assert isinstance(result, Failure) and result.code == code
                 key = req.key(page)
-                entry = json.loads((tmp_path / key[:2] / f"{key}.json").read_bytes())
-                assert entry["code"] == code
+                path = tmp_path / key[:2] / f"{key}.json"
+                if path.exists():
+                    failures.append(json.loads(path.read_bytes())["code"])
+            assert failures == [code]
             assert not srv.service.submit_attempts and not srv.service.accepted
         else:
             assert not any(isinstance(result, BaseException) for result in results)
