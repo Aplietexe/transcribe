@@ -26,7 +26,7 @@ async def _snapshot_credits(cfg: Settings) -> dict[str, Decimal]:
     return credits
 
 
-@pytest.mark.timeout(2000)
+@pytest.mark.timeout(2000, func_only=True)
 def test_deployed_workers(tmp_path, live_settings):
     fixtures = Path(os.environ["TRANSCRIBE_FIXTURES"]).resolve()
     binary = Path(os.environ["TRANSCRIBE_BIN"]).resolve(strict=True)
@@ -85,12 +85,16 @@ def test_deployed_workers(tmp_path, live_settings):
             == []
         )
 
-    # Pure cache hit must work with zero credentials
-    env["XDG_CONFIG_HOME"] = str(tmp_path / "no-credentials")
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    env = {
+        "HOME": str(empty_home),
+        "PATH": os.environ["PATH"],
+        "XDG_CACHE_HOME": env["XDG_CACHE_HOME"],
+    }
     assert check("1-4", [1, 2, 3, 4]) == a + b[1:]
     assert a[1] == b[0]
 
-    # Budget guard: credit delta stays strictly inside approved allowance
     after = asyncio.run(_snapshot_credits(live_settings))
     for name, start_credit in before.items():
         spent = start_credit - after[name]
