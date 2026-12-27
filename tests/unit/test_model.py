@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from transcribe import model
+from transcribe import cache, model, wire
 from transcribe.model import (
     Failure,
     Interval,
@@ -212,3 +212,453 @@ def test_validate_result_checks_kind_language_order_and_duration():
     )
     with pytest.raises(Failure, match="exceed recording duration"):
         validate_result(sp_req, past_duration)
+
+
+@pytest.mark.parametrize(
+    "bad_speech",
+    [
+        {"language": "fr", "segments": []},
+        {"language": True, "segments": []},
+        {
+            "language": None,
+            "segments": [{"start": 0.0, "end": 1.0, "text": "a", "words": []}],
+        },
+        {"language": "en", "segments": [], "warnings": None},
+        {"language": "en", "segments": [], "warnings": [1]},
+        {"language": "en", "segments": [], "warnings": [True]},
+        {"language": "en", "segments": [], "extra": 1},
+        {"language": "en", "segments": [], "warnings": [], "extra": 1},
+        {"segments": []},
+        {"language": "en"},
+        {"language": "en", "segments": "not-a-list"},
+        {"language": "en", "segments": ["not-a-dict"]},
+        {"language": "en", "segments": [{"start": 0.0, "end": 1.0, "text": "a"}]},
+        {
+            "language": "en",
+            "segments": [
+                {"start": 0.0, "end": 1.0, "text": "a", "words": [], "extra": 1}
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": True, "end": 1.0, "text": "a", "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": 0.0, "end": False, "text": "a", "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": "0.0", "end": 1.0, "text": "a", "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": -0.1, "end": 1.0, "text": "a", "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": 2.0, "end": 1.0, "text": "a", "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": 0.0, "end": 10**400, "text": "a", "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": 0.0, "end": 1.0, "text": 123, "words": []}],
+        },
+        {
+            "language": "en",
+            "segments": [{"start": 0.0, "end": 1.0, "text": "a", "words": {}}],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {"start": 0.0, "end": 1.0, "text": "a", "words": ["not-a-dict"]}
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": 0.0, "end": 1.0}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": 0.0, "end": 1.0, "word": "a", "extra": 1}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": False, "end": 1.0, "word": "a"}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": 0.0, "end": True, "word": "a"}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": -0.01, "end": 1.0, "word": "a"}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": 1.5, "end": 1.0, "word": "a"}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": 0.0, "end": 10**400, "word": "a"}],
+                }
+            ],
+        },
+        {
+            "language": "en",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "a",
+                    "words": [{"start": 0.0, "end": 1.0, "word": 123}],
+                }
+            ],
+        },
+        {"html": "<p>x</p>", "width": 10, "height": 10, "segments": []},
+    ],
+)
+def test_speech_strict_validation_rejects_malformed_payloads(
+    bad_speech: dict[str, Any],
+):
+    raw_speech = json.dumps(bad_speech).encode()
+    raw_done = json.dumps({"page": 1, "result": bad_speech}).encode()
+    raw_complete = json.dumps({"key": "a" * 64, "result": bad_speech}).encode()
+
+    with pytest.raises(ValidationError):
+        Speech.model_validate_json(raw_speech)
+    with pytest.raises(ValidationError):
+        Speech.model_validate(bad_speech)
+    with pytest.raises(ValidationError):
+        wire.message.validate_json(raw_done)
+    with pytest.raises(ValidationError):
+        cache.state.validate_json(raw_complete)
+
+
+@pytest.mark.parametrize(
+    "raw_speech_json",
+    [
+        b'{"language":"en","segments":[{"start":NaN,"end":1.0,"text":"a","words":[]}]}',
+        b'{"language":"en","segments":[{"start":0.0,"end":Infinity,"text":"a","words":[]}]}',
+        b'{"language":"en","segments":[{"start":-Infinity,"end":1.0,"text":"a","words":[]}]}',
+        b'{"language":"en","segments":[{"start":0.0,"end":1.0,"text":"a","words":[{"start":NaN,"end":1.0,"word":"a"}]}]}',
+        b'{"language":"en","segments":[{"start":0.0,"end":1.0,"text":"a","words":[{"start":0.0,"end":Infinity,"word":"a"}]}]}',
+        b"[]",
+        b"{",
+    ],
+)
+def test_speech_rejects_nan_inf_and_bad_json_across_entry_points(
+    raw_speech_json: bytes,
+):
+    with pytest.raises(ValidationError):
+        Speech.model_validate_json(raw_speech_json)
+    with pytest.raises(ValidationError):
+        wire.message.validate_json(b'{"page":1,"result":' + raw_speech_json + b"}")
+    with pytest.raises(ValidationError):
+        cache.state.validate_json(
+            b'{"key":"' + b"a" * 64 + b'","result":' + raw_speech_json + b"}"
+        )
+
+
+@pytest.mark.parametrize("bad_float", [float("nan"), float("inf"), float("-inf")])
+def test_speech_model_validate_rejects_python_nonfinite_floats(bad_float: float):
+    seg_payload = {
+        "language": "en",
+        "segments": [{"start": 0.0, "end": bad_float, "text": "a", "words": []}],
+    }
+    word_payload = {
+        "language": "en",
+        "segments": [
+            {
+                "start": 0.0,
+                "end": 1.0,
+                "text": "a",
+                "words": [{"start": 0.0, "end": bad_float, "word": "a"}],
+            }
+        ],
+    }
+    with pytest.raises(ValidationError):
+        Speech.model_validate(seg_payload)
+    with pytest.raises(ValidationError):
+        Speech.model_validate(word_payload)
+
+
+def test_union_discriminators_dispatch_and_reject_invalid_frames_and_entries():
+    assert wire.message.validate_json(b'{"page":1}') == wire.Need(page=1)
+    assert wire.message.validate_json(b'{"page":2,"kind":"need"}') == wire.Need(page=2)
+    assert wire.message.validate_json(b'{"message":"busy","code":75}') == wire.Error(
+        message="busy", code=75
+    )
+    done_layout = wire.message.validate_json(
+        b'{"page":1,"result":{"html":"<p>ok</p>","width":10,"height":20}}'
+    )
+    assert isinstance(done_layout, wire.Done) and isinstance(done_layout.result, Layout)
+
+    for bad_msg in [
+        b"{}",
+        b"[]",
+        b'{"page":true,"result":{"language":"en","segments":[]}}',
+        b'{"page":1.0,"result":{"language":"en","segments":[]}}',
+        b'{"page":0,"result":{"language":"en","segments":[]}}',
+        b'{"page":1,"result":{"language":"en","segments":[]},"extra":1}',
+        b'{"page":1,"kind":"need","result":{"language":"en","segments":[]}}',
+        b'{"message":"bad","code":true}',
+        b'{"message":"bad","code":75.0}',
+        b'{"message":"bad","code":99}',
+        b'{"page":1,"message":"bad","code":1}',
+    ]:
+        with pytest.raises(ValidationError):
+            wire.message.validate_json(bad_msg)
+
+    key = "a" * 64
+    assert isinstance(
+        cache.state.validate_json(
+            json.dumps({"key": key, "workspace": "owner"}).encode()
+        ),
+        cache.Pending,
+    )
+    assert isinstance(
+        cache.state.validate_json(
+            json.dumps(
+                {"key": key, "attempt": "att1", "message": "err", "code": 77}
+            ).encode()
+        ),
+        cache.Failed,
+    )
+    complete_layout = cache.state.validate_json(
+        json.dumps(
+            {"key": key, "result": {"html": "<p>ok</p>", "width": 10, "height": 20}}
+        ).encode()
+    )
+    assert isinstance(complete_layout, cache.Complete) and isinstance(
+        complete_layout.result, Layout
+    )
+
+    for bad_entry in [
+        b"{}",
+        json.dumps({"key": key}).encode(),
+        json.dumps(
+            {"key": "A" * 64, "result": {"language": "en", "segments": []}}
+        ).encode(),
+        json.dumps(
+            {"key": key + "\n", "result": {"language": "en", "segments": []}}
+        ).encode(),
+        json.dumps(
+            {
+                "key": key,
+                "workspace": "owner",
+                "result": {"language": "en", "segments": []},
+            }
+        ).encode(),
+        json.dumps(
+            {"key": key, "attempt": "att1", "message": "err", "code": True}
+        ).encode(),
+        json.dumps(
+            {"key": key, "attempt": "att1", "message": "err", "code": 1.0}
+        ).encode(),
+    ]:
+        with pytest.raises(ValidationError):
+            cache.state.validate_json(bad_entry)
+
+
+def test_speech_fast_path_preserves_model_semantics_and_standalone_intervals():
+    with pytest.raises(ValidationError):
+        Interval(start=2.0, end=1.0)
+    with pytest.raises(ValidationError):
+        Word(word="bad", start=2.0, end=1.0)
+    with pytest.raises(ValidationError):
+        Segment(start=2.0, end=1.0, text="bad", words=[])
+
+    raw_dict: dict[str, Any] = {
+        "language": "es",
+        "segments": [
+            {
+                "start": 0,
+                "end": 2,
+                "text": "hola mundo",
+                "words": [
+                    {"start": 0, "end": 1, "word": "hola"},
+                    {"start": 1.1, "end": 2, "word": "mundo"},
+                ],
+            }
+        ],
+        "warnings": ["low volume"],
+    }
+    direct = Speech(
+        language="es",
+        segments=[
+            Segment(
+                start=0.0,
+                end=2.0,
+                text="hola mundo",
+                words=[
+                    Word(word="hola", start=0.0, end=1.0),
+                    Word(word="mundo", start=1.1, end=2.0),
+                ],
+            )
+        ],
+        warnings=["low volume"],
+    )
+    from_json = Speech.model_validate_json(json.dumps(raw_dict).encode())
+    from_dict = Speech.model_validate(raw_dict)
+
+    # Mutating caller dict must not mutate validated Speech
+    raw_dict["segments"][0]["text"] = "MUTATED"
+    raw_dict["warnings"].append("MUTATED")
+
+    assert from_json == direct
+    assert from_dict == direct
+    assert from_json == from_dict
+    assert from_json.model_dump() == direct.model_dump()
+    assert from_json.model_dump(mode="json") == direct.model_dump(mode="json")
+    assert from_json.model_dump_json() == direct.model_dump_json()
+
+    # Mutating dumped dict must not mutate validated Speech
+    dumped = from_json.model_dump(mode="json")
+    dumped["segments"][0]["text"] = "MUTATED"
+    assert from_json == direct
+
+    # Round-trip through Complete and Done preserves exact JSON schema
+    key = "b" * 64
+    comp = cache.Complete(key=key, result=from_json)
+    assert cache.state.validate_json(comp.model_dump_json().encode()) == comp
+    done = wire.Done(page=1, result=from_json)
+    assert wire.message.validate_json(done.model_dump_json().encode()) == done
+
+    # model_copy works both before and after materialization
+    copied_lang = from_json.model_copy(update={"language": "en"})
+    assert copied_lang.language == "en"
+    assert json.loads(copied_lang.model_dump_json())["language"] == "en"
+    assert from_json.language == "es"
+    copied_segs = from_json.model_copy(update={"segments": []})
+    assert copied_segs.segments == []
+    assert json.loads(copied_segs.model_dump_json())["segments"] == []
+
+    # Accessing .segments materializes genuine Segment and Word instances with float timestamps
+    assert isinstance(from_json.segments[0], Segment)
+    assert isinstance(from_json.segments[0].words[0], Word)
+    assert type(from_json.segments[0].start) is float
+    assert type(from_json.segments[0].words[0].start) is float
+    assert "hola mundo" in repr(from_json)
+    missing_attr = "nonexistent_field"
+    with pytest.raises(AttributeError):
+        getattr(from_json, missing_attr)
+
+    # validate_result catches order and duration errors on JSON-parsed (lazy) Speech too
+    sp_req = Request(
+        protocol=1, digest="a" * 64, kind="speech", pages=(1,), lang="es", duration=9.0
+    )
+    bad_seg_lazy = Speech.model_validate_json(
+        json.dumps(
+            {
+                "language": "es",
+                "segments": [
+                    {"start": 2.0, "end": 3.0, "text": "b", "words": []},
+                    {"start": 1.0, "end": 2.0, "text": "a", "words": []},
+                ],
+            }
+        )
+    )
+    with pytest.raises(Failure, match="segments are out of order"):
+        validate_result(sp_req, bad_seg_lazy)
+
+    bad_word_lazy = Speech.model_validate_json(
+        json.dumps(
+            {
+                "language": "es",
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 5.0,
+                        "text": "a b",
+                        "words": [
+                            {"start": 3.0, "end": 4.0, "word": "a"},
+                            {"start": 1.0, "end": 2.0, "word": "b"},
+                        ],
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(Failure, match="words are out of order"):
+        validate_result(sp_req, bad_word_lazy)
+
+    past_dur_lazy = Speech.model_validate_json(
+        json.dumps(
+            {
+                "language": "es",
+                "segments": [
+                    {
+                        "start": 0.0,
+                        "end": 81.0,
+                        "text": "late",
+                        "words": [{"start": 80.0, "end": 81.0, "word": "late"}],
+                    }
+                ],
+            }
+        )
+    )
+    with pytest.raises(Failure, match="exceed recording duration"):
+        validate_result(sp_req, past_dur_lazy)
+
+    # Mixed dict + Segment model input falls back to standard Pydantic cleanly
+    mixed = Speech.model_validate(
+        {
+            "language": "es",
+            "segments": [
+                {"start": 0.0, "end": 1.0, "text": "a", "words": []},
+                Segment(start=1.0, end=2.0, text="b", words=[]),
+            ],
+        }
+    )
+    assert len(mixed.segments) == 2 and mixed.segments[1].text == "b"

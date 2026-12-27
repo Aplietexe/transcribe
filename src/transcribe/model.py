@@ -1,8 +1,22 @@
 import hashlib
 import json
-from typing import Annotated, Literal, Self
+import sys
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+import pydantic_core
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Discriminator,
+    Field,
+    PrivateAttr,
+    Tag,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
 APP = "transcribe-v1"
 OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
@@ -16,6 +30,31 @@ Language = Literal["auto", "es", "en"]
 Token = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
 Distro = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+_MAX_FLOAT = sys.float_info.max
+_WORD_FIELDS = frozenset(("start", "end", "word"))
+_SEGMENT_FIELDS = frozenset(("start", "end", "text", "words"))
+
+
+class _FallbackToPydantic(Exception):
+    pass
+
+
+def validation_error(
+    title: str, message: str, *, input_type: Literal["python", "json"] = "json"
+) -> ValidationError:
+    return ValidationError.from_exception_data(
+        title,
+        [
+            pydantic_core.InitErrorDetails(
+                type="value_error",
+                loc=(),
+                input=None,
+                ctx={"error": ValueError(message)},
+            )
+        ],
+        input_type=input_type,
+        hide_input=True,
+    )
 
 
 def exact_int(value: object) -> object:
@@ -125,38 +164,418 @@ class Segment(Interval):
     words: list[Word]
 
 
+def _validate_speech_dict(
+    data: dict[Any, Any], *, copy: bool, allow_models: bool = False
+) -> tuple[Literal["en", "es"] | None, list[dict[str, Any]], list[str]]:
+    _type = type
+    _dict = dict
+    _float = float
+    _int = int
+    _str = str
+    _list = list
+    _len = len
+    max_f = _MAX_FLOAT
+
+    n = _len(data)
+    if n == 2:
+        warnings: list[str] = []
+    elif n == 3 and "warnings" in data:
+        raw_warnings = data["warnings"]
+        if _type(raw_warnings) is not _list:
+            raise ValueError("warnings must be a list of strings")
+        for item in raw_warnings:
+            if _type(item) is not _str:
+                raise ValueError("warnings must contain strings")
+        warnings = _list(raw_warnings) if copy else raw_warnings
+    else:
+        raise ValueError("unexpected or missing speech fields")
+
+    try:
+        raw_lang = data["language"]
+        raw_segments = data["segments"]
+    except KeyError:
+        raise ValueError("missing required speech field") from None
+
+    lang: Literal["en", "es"] | None
+    if raw_lang is None:
+        lang = None
+    elif _type(raw_lang) is _str and raw_lang == "en":
+        lang = "en"
+    elif _type(raw_lang) is _str and raw_lang == "es":
+        lang = "es"
+    else:
+        raise ValueError("invalid speech language")
+
+    if _type(raw_segments) is not _list:
+        raise ValueError("segments must be a list")
+    if raw_segments and lang is None:
+        raise ValueError("recognized speech requires a language")
+
+    segs_out: list[dict[str, Any]] = [] if copy else raw_segments
+    for sd in raw_segments:
+        if _type(sd) is not _dict:
+            if allow_models and isinstance(sd, Segment):
+                raise _FallbackToPydantic
+            raise ValueError("invalid segment object")
+        if _len(sd) != 4:
+            raise ValueError("invalid segment object")
+        try:
+            ss = sd["start"]
+            se = sd["end"]
+            st = sd["text"]
+            sw = sd["words"]
+        except KeyError:
+            raise ValueError("missing segment field") from None
+        ts = _type(ss)
+        te = _type(se)
+        if (
+            (ts is not _float and ts is not _int)
+            or (te is not _float and te is not _int)
+            or not (0 <= ss <= se <= max_f)
+            or _type(st) is not _str
+            or _type(sw) is not _list
+        ):
+            raise ValueError("invalid segment field")
+        if ts is _int:
+            ss = _float(ss)
+            if not copy:
+                sd["start"] = ss
+        if te is _int:
+            se = _float(se)
+            if not copy:
+                sd["end"] = se
+
+        words_out: list[dict[str, Any]] = [] if copy else sw
+        for wd in sw:
+            if _type(wd) is not _dict:
+                if allow_models and isinstance(wd, Word):
+                    raise _FallbackToPydantic
+                raise ValueError("invalid word object")
+            if _len(wd) != 3:
+                raise ValueError("invalid word object")
+            try:
+                ws = wd["start"]
+                we = wd["end"]
+                wt = wd["word"]
+            except KeyError:
+                raise ValueError("missing word field") from None
+            tws = _type(ws)
+            twe = _type(we)
+            if (
+                (tws is not _float and tws is not _int)
+                or (twe is not _float and twe is not _int)
+                or not (0 <= ws <= we <= max_f)
+                or _type(wt) is not _str
+            ):
+                raise ValueError("invalid word field")
+            if tws is _int:
+                ws = _float(ws)
+                if not copy:
+                    wd["start"] = ws
+            if twe is _int:
+                we = _float(we)
+                if not copy:
+                    wd["end"] = we
+            if copy:
+                words_out.append({"start": ws, "end": we, "word": wt})
+        if copy:
+            segs_out.append({"start": ss, "end": se, "text": st, "words": words_out})
+    return lang, segs_out, warnings
+
+
+def _raw_segments_equal(raw: list[dict[str, Any]], segments: list[Segment]) -> bool:
+    if len(raw) != len(segments):
+        return False
+    for sd, seg in zip(raw, segments):
+        if (
+            sd["start"] != seg.start
+            or sd["end"] != seg.end
+            or sd["text"] != seg.text
+            or len(sd["words"]) != len(seg.words)
+        ):
+            return False
+        for wd, word in zip(sd["words"], seg.words):
+            if (
+                wd["start"] != word.start
+                or wd["end"] != word.end
+                or wd["word"] != word.word
+            ):
+                return False
+    return True
+
+
 class Speech(Record):
     language: Literal["en", "es"] | None
     segments: list[Segment]
     warnings: list[str] = Field(default_factory=list)
+    _raw_segments: list[dict[str, Any]] | None = PrivateAttr(default=None)
+
+    @classmethod
+    def _from_validated_dict(
+        cls, data: dict[Any, Any], *, copy: bool, allow_models: bool = False
+    ) -> Self:
+        lang, segs, warnings = _validate_speech_dict(
+            data, copy=copy, allow_models=allow_models
+        )
+        fields_set = {"language", "segments"}
+        if "warnings" in data:
+            fields_set.add("warnings")
+        obj = cls.model_construct(
+            _fields_set=fields_set,
+            language=lang,
+            warnings=warnings,
+        )
+        obj._raw_segments = segs
+        return obj
+
+    @classmethod
+    def model_validate(
+        cls,
+        obj: Any,
+        **kwargs: Any,
+    ) -> Self:
+        if not kwargs:
+            if isinstance(obj, cls):
+                return obj
+            if type(obj) is dict:
+                try:
+                    return cls._from_validated_dict(obj, copy=True, allow_models=True)
+                except _FallbackToPydantic:
+                    pass
+                except ValueError as exc:
+                    raise validation_error(
+                        cls.__name__, str(exc), input_type="python"
+                    ) from exc
+        return super().model_validate(obj, **kwargs)
+
+    @classmethod
+    def model_validate_json(
+        cls,
+        json_data: str | bytes | bytearray,
+        **kwargs: Any,
+    ) -> Self:
+        if not kwargs:
+            try:
+                obj = pydantic_core.from_json(json_data, allow_inf_nan=False)
+            except ValueError:
+                return super().model_validate_json(json_data)
+            if type(obj) is dict:
+                try:
+                    return cls._from_validated_dict(obj, copy=False)
+                except ValueError as exc:
+                    raise validation_error(cls.__name__, str(exc)) from exc
+        return super().model_validate_json(json_data, **kwargs)
 
     @model_validator(mode="after")
     def language_required(self) -> Self:
-        if self.segments and self.language is None:
+        has_segments = (
+            bool(self._raw_segments)
+            if self._raw_segments is not None
+            else bool(self.segments)
+        )
+        if has_segments and self.language is None:
             raise ValueError("recognized speech requires a language")
         return self
 
+    def __getattr__(self, name: str) -> Any:
+        priv: dict[str, Any] | None = object.__getattribute__(
+            self, "__pydantic_private__"
+        )
+        if name == "segments":
+            raw: list[dict[str, Any]] | None = (
+                priv.get("_raw_segments") if priv is not None else None
+            )
+            if raw is not None:
+                word_construct = Word.model_construct
+                seg_construct = Segment.model_construct
+                w_fields = _WORD_FIELDS
+                s_fields = _SEGMENT_FIELDS
+                built = [
+                    seg_construct(
+                        _fields_set=set(s_fields),
+                        start=sd["start"],
+                        end=sd["end"],
+                        text=sd["text"],
+                        words=[
+                            word_construct(
+                                _fields_set=set(w_fields),
+                                start=wd["start"],
+                                end=wd["end"],
+                                word=wd["word"],
+                            )
+                            for wd in sd["words"]
+                        ],
+                    )
+                    for sd in raw
+                ]
+                object.__setattr__(self, "segments", built)
+                assert priv is not None
+                priv["_raw_segments"] = None
+                return built
+        if priv is not None and name in priv:
+            return priv[name]
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
-type Result = Layout | Speech
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        if update is not None and "segments" in update:
+            copied._raw_segments = None
+        return copied
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other) or not isinstance(other, Speech):
+            return super().__eq__(other)
+        if self.language != other.language or self.warnings != other.warnings:
+            return False
+        s_raw = self._raw_segments
+        o_raw = other._raw_segments
+        if s_raw is not None and o_raw is not None:
+            return s_raw == o_raw
+        if s_raw is not None:
+            return _raw_segments_equal(s_raw, other.segments)
+        if o_raw is not None:
+            return _raw_segments_equal(o_raw, self.segments)
+        return self.segments == other.segments
+
+    def __repr_args__(self) -> list[tuple[str | None, Any]]:
+        return [
+            ("language", self.language),
+            ("segments", self.segments),
+            ("warnings", self.warnings),
+        ]
+
+    @model_serializer(mode="plain")
+    def _serialize(self) -> dict[str, Any]:
+        raw = self._raw_segments
+        if raw is not None:
+            return {
+                "language": self.language,
+                "segments": [
+                    {
+                        "start": sd["start"],
+                        "end": sd["end"],
+                        "text": sd["text"],
+                        "words": [dict(wd) for wd in sd["words"]],
+                    }
+                    for sd in raw
+                ],
+                "warnings": list(self.warnings),
+            }
+        return {
+            "language": self.language,
+            "segments": [
+                {
+                    "start": seg.start,
+                    "end": seg.end,
+                    "text": seg.text,
+                    "words": [
+                        {"start": w.start, "end": w.end, "word": w.word}
+                        for w in seg.words
+                    ],
+                }
+                for seg in self.segments
+            ],
+            "warnings": list(self.warnings),
+        }
+
+    def model_dump_json(self, **kwargs: Any) -> str:
+        if not kwargs and self._raw_segments is not None:
+            return pydantic_core.to_json(
+                {
+                    "language": self.language,
+                    "segments": self._raw_segments,
+                    "warnings": self.warnings,
+                }
+            ).decode()
+        return super().model_dump_json(**kwargs)
+
+
+def validate_speech_payload(data: dict[Any, Any], *, copy: bool = True) -> Speech:
+    return Speech._from_validated_dict(data, copy=copy)
+
+
+def speech_to_raw_dict(speech: Speech) -> dict[str, Any] | None:
+    raw = speech._raw_segments
+    if raw is None:
+        return None
+    return {
+        "language": speech.language,
+        "segments": raw,
+        "warnings": speech.warnings,
+    }
+
+
+def _result_tag(value: Any) -> str | None:
+    if isinstance(value, Layout):
+        return "layout"
+    if isinstance(value, Speech):
+        return "speech"
+    if isinstance(value, dict):
+        if "html" in value:
+            return "layout"
+        if "segments" in value:
+            return "speech"
+    return None
+
+
+type Result = Annotated[
+    Annotated[Layout, Tag("layout")] | Annotated[Speech, Tag("speech")],
+    Discriminator(_result_tag),
+]
 
 
 def validate_result(request: Request, result: Result) -> Result:
     if isinstance(result, Speech):
         if request.kind != "speech" or request.lang not in ("auto", result.language):
             raise Failure("unexpected speech result or language")
-        if any(b.start < a.start for a, b in zip(result.segments, result.segments[1:])):
-            raise Failure("speech segments are out of order")
         limit = (
             max(request.duration + 10.0, request.duration * 1.15)
             if request.duration > 0
             else None
         )
+        raw = result._raw_segments
+        if raw is not None:
+            prev_seg = -1.0
+            for sd in raw:
+                ss = sd["start"]
+                if ss < prev_seg:
+                    raise Failure("speech segments are out of order")
+                prev_seg = ss
+            for sd in raw:
+                prev_word = -1.0
+                exceeded = limit is not None and sd["end"] > limit
+                for wd in sd["words"]:
+                    ws = wd["start"]
+                    if ws < prev_word:
+                        raise Failure("speech words are out of order")
+                    prev_word = ws
+                    if limit is not None and wd["end"] > limit:
+                        exceeded = True
+                if exceeded:
+                    raise Failure("speech timestamps exceed recording duration")
+            return result
+        prev_seg = -1.0
         for segment in result.segments:
-            if any(b.start < a.start for a, b in zip(segment.words, segment.words[1:])):
-                raise Failure("speech words are out of order")
-            if limit is not None and (
-                segment.end > limit or any(word.end > limit for word in segment.words)
-            ):
+            if segment.start < prev_seg:
+                raise Failure("speech segments are out of order")
+            prev_seg = segment.start
+        for segment in result.segments:
+            prev_word = -1.0
+            exceeded = limit is not None and segment.end > limit
+            for word in segment.words:
+                if word.start < prev_word:
+                    raise Failure("speech words are out of order")
+                prev_word = word.start
+                if limit is not None and word.end > limit:
+                    exceeded = True
+            if exceeded:
                 raise Failure("speech timestamps exceed recording duration")
     elif request.kind == "speech":
         raise Failure("expected speech result")

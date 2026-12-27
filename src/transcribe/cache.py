@@ -2,15 +2,17 @@ import asyncio
 import fcntl
 import hashlib
 import os
+import re
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import TypeAdapter, ValidationError
+import pydantic_core
+from pydantic import Discriminator, Tag, TypeAdapter, ValidationError
 
 from .billing import Account, NotSubmitted, Router, TerminalFailure
 from .model import (
@@ -25,8 +27,13 @@ from .model import (
     Result,
     Speech,
     Token,
+    speech_to_raw_dict,
     validate_result,
+    validate_speech_payload,
+    validation_error,
 )
+
+_DIGEST_RE = re.compile(r"[a-f0-9]{64}")
 
 
 class Pending(Record):
@@ -40,6 +47,13 @@ class Complete(Record):
     key: Digest
     result: Result
 
+    def model_dump_json(self, **kwargs: Any) -> str:
+        if not kwargs and isinstance(self.result, Speech):
+            raw = speech_to_raw_dict(self.result)
+            if raw is not None:
+                return pydantic_core.to_json({"key": self.key, "result": raw}).decode()
+        return super().model_dump_json(**kwargs)
+
 
 class Failed(Record):
     key: Digest
@@ -48,8 +62,74 @@ class Failed(Record):
     code: ExitCode
 
 
-type Entry = Pending | Complete | Failed
-state = TypeAdapter(Entry)
+def _entry_tag(value: Any) -> str | None:
+    if isinstance(value, Complete):
+        return "complete"
+    if isinstance(value, Pending):
+        return "pending"
+    if isinstance(value, Failed):
+        return "failed"
+    if isinstance(value, dict):
+        if "result" in value:
+            return "complete"
+        if "workspace" in value:
+            return "pending"
+        if "attempt" in value or "message" in value or "code" in value:
+            return "failed"
+    return None
+
+
+type Entry = Annotated[
+    Annotated[Pending, Tag("pending")]
+    | Annotated[Complete, Tag("complete")]
+    | Annotated[Failed, Tag("failed")],
+    Discriminator(_entry_tag),
+]
+
+_state_adapter: TypeAdapter[Entry] = TypeAdapter(Entry)
+
+
+class _EntryAdapter:
+    def validate_json(self, data: str | bytes | bytearray) -> Entry:
+        try:
+            obj = pydantic_core.from_json(data, allow_inf_nan=False)
+        except ValueError:
+            return _state_adapter.validate_json(data)
+        if type(obj) is dict and len(obj) == 2 and "key" in obj and "result" in obj:
+            entry_key = obj["key"]
+            res = obj["result"]
+            if (
+                type(entry_key) is str
+                and _DIGEST_RE.fullmatch(entry_key) is not None
+                and type(res) is dict
+                and "segments" in res
+            ):
+                try:
+                    speech = validate_speech_payload(res, copy=False)
+                except ValueError as exc:
+                    raise validation_error("Complete", str(exc)) from exc
+                return Complete.model_construct(
+                    _fields_set={"key", "result"},
+                    key=entry_key,
+                    result=speech,
+                )
+        return _state_adapter.validate_python(obj)
+
+    def validate_python(self, obj: Any) -> Entry:
+        return _state_adapter.validate_python(obj)
+
+    def dump_json(self, value: Entry) -> bytes:
+        if isinstance(value, Complete) and isinstance(value.result, Speech):
+            raw = speech_to_raw_dict(value.result)
+            if raw is not None:
+                return pydantic_core.to_json({"key": value.key, "result": raw})
+        return _state_adapter.dump_json(value)
+
+    def dump_python(self, value: Entry, **kwargs: Any) -> Any:
+        return _state_adapter.dump_python(value, **kwargs)
+
+
+state = _EntryAdapter()
 
 
 def read(path: Path, key: str) -> Entry | None:

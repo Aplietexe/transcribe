@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import gc
 import hashlib
 import io
 import json
@@ -8,9 +9,12 @@ import stat
 import struct
 import subprocess
 import sys
+import tracemalloc
+from collections.abc import Buffer
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import IO, cast
 
 import pytest
 from PIL import Image
@@ -18,8 +22,16 @@ from PIL import Image
 from tests.fakes.modal_grpc import FakeModalServer
 from transcribe.cli import transcribe
 from transcribe.host import serve
-from transcribe.model import APP, OCR, OCR_SETTINGS, Request
-from transcribe.wire import receive, receive_hello, send
+from transcribe.model import APP, OCR, OCR_SETTINGS, Failure, Request
+from transcribe.wire import (
+    MAX_MEDIA,
+    Hello,
+    read_exact,
+    receive,
+    receive_hello,
+    send,
+    send_hello,
+)
 
 
 @pytest.fixture
@@ -521,3 +533,111 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
     )
     transcribe(args, command=[sys.executable, str(mutator)])
     assert "(255, 0, 0)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("buffering", [0, 65536])
+def test_read_exact_huge_header_dropped_connection_low_memory(buffering: int):
+    r_fd, w_fd = os.pipe()
+    with os.fdopen(w_fd, "wb", buffering=0) as wf:
+        wf.write(struct.pack(">I", 500_000_000) + b"z" * 4096)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        with (
+            os.fdopen(r_fd, "rb", buffering=buffering) as rf,
+            pytest.raises(Failure, match="interrupted transfer") as err,
+        ):
+            receive(rf, limit=MAX_MEDIA)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert err.value.code == 75
+    assert peak < 4 * 1024 * 1024, f"unexpected huge pre-allocation: {peak} bytes"
+
+
+def test_read_exact_chunked_readinto_read_fallback_and_send_coalescing():
+    payload = bytes(range(256)) * 800  # 200 KiB (> initial 64 KiB read chunk)
+
+    class ShortReadintoStream:
+        def __init__(self, data: bytes, step: int = 7) -> None:
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def readinto(self, buf: memoryview) -> int:
+            if self._pos >= len(self._data):
+                return 0
+            n = min(len(buf), self._step, len(self._data) - self._pos)
+            buf[:n] = self._data[self._pos : self._pos + n]
+            self._pos += n
+            return n
+
+    class ReadOnlyStream:
+        def __init__(self, data: bytes, step: int = 1000) -> None:
+            self._data = data
+            self._pos = 0
+            self._step = step
+
+        def read(self, size: int = -1) -> bytes:
+            if self._pos >= len(self._data):
+                return b""
+            n = len(self._data) - self._pos if size < 0 else min(size, self._step)
+            chunk = self._data[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+    assert read_exact(cast(IO[bytes], ShortReadintoStream(b"")), 0) == b""
+    assert (
+        read_exact(
+            cast(IO[bytes], ShortReadintoStream(payload, step=113)),
+            len(payload),
+        )
+        == payload
+    )
+    assert (
+        read_exact(
+            cast(IO[bytes], ReadOnlyStream(payload, step=1024)),
+            len(payload),
+        )
+        == payload
+    )
+    assert read_exact(cast(IO[bytes], ReadOnlyStream(b"abc")), 10) == b"abc"
+
+    class CountingPartialWriter(io.BytesIO):
+        def __init__(self, max_write: int | None = None) -> None:
+            super().__init__()
+            self.writes = 0
+            self._max_write = max_write
+
+        def write(self, b: Buffer) -> int:
+            self.writes += 1
+            view = memoryview(b)
+            if self._max_write is not None and len(view) > self._max_write:
+                view = view[: self._max_write]
+            return super().write(view)
+
+    # Small frames coalesce header+payload into 1 write(); send_hello uses 1 write()
+    small = CountingPartialWriter()
+    send(small, b'{"kind":"need","page":1}')
+    assert small.writes == 1
+    small.seek(0)
+    assert receive(small) == b'{"kind":"need","page":1}'
+
+    hello_buf = CountingPartialWriter()
+    send_hello(hello_buf, Hello(version="0.1.4", cache_root="/c", config_path="/cfg"))
+    assert hello_buf.writes == 1
+    hello_buf.seek(0)
+    assert receive_hello(hello_buf).version == "0.1.4"
+
+    # Large frames (> 64 KiB) keep header and payload separate without copying payload
+    large = CountingPartialWriter()
+    send(large, payload)
+    assert large.writes == 2
+    large.seek(0)
+    assert receive(large) == payload
+
+    # Partial writes on unbuffered streams loop until full frame is delivered
+    partial = CountingPartialWriter(max_write=13)
+    send(partial, b"partial-write-check")
+    partial.seek(0)
+    assert receive(partial) == b"partial-write-check"
