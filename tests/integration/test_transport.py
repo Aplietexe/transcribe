@@ -17,12 +17,13 @@ from PIL import Image
 
 from tests.fakes.modal_grpc import FakeModalServer
 from tests.wire_helpers import (
+    hello_frame,
     host_wire_session,
     seed_raw_cache,
     write_workspace_config,
 )
 from transcribe.billing import Account
-from transcribe.cli import transcribe
+from transcribe.cli import main, transcribe
 from transcribe.config import Workspace
 from transcribe.host import serve
 from transcribe.model import APP, OCR, OCR_SETTINGS, Failure, Request
@@ -403,6 +404,32 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
         transcribe(args)
         out = capsysbinary.readouterr().out.decode()
         assert "page " in out and len(srv.service.accepted) == 1
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+def test_cli_rejects_banner_while_host_waits_for_request(
+    private, monkeypatch, capsysbinary, encoding
+):
+    photo = private / "p.png"
+    Image.new("RGB", (8, 8), "red").save(photo)
+    banner = "No distribución"
+    packet = (banner + "\r\n").encode(encoding) + hello_frame()
+    observed = private / "request"
+    helper = (
+        "import os, select, sys\n"
+        "from pathlib import Path\n"
+        f"os.write(1, {packet!r})\n"
+        "ready, _, _ = select.select([0], [], [], 3)\n"
+        "Path(sys.argv[1]).write_bytes(os.read(0, 1) if ready else b'timed out')\n"
+    )
+    command = [sys.executable, "-c", helper, str(observed)]
+    monkeypatch.setattr("transcribe.cli.helper_command", lambda cfg: command)
+    monkeypatch.setattr(sys, "argv", ["transcribe", str(photo)])
+    assert main() == 75
+    assert observed.read_bytes() == b""
+    captured = capsysbinary.readouterr()
+    assert captured.out == b""
+    assert captured.err.decode().strip().endswith(banner)
 
 
 def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys):

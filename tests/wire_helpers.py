@@ -12,6 +12,19 @@ from typing import IO, Any
 from transcribe.model import Request
 
 
+def hello_frame(protocol: int = 1) -> bytes:
+    body = json.dumps(
+        {
+            "kind": "hello",
+            "protocol": protocol,
+            "version": "0.1.4",
+            "cache_root": "/c",
+            "config_path": "/cfg",
+        }
+    ).encode()
+    return b"TR01" + len(body).to_bytes(4, "big") + body
+
+
 def write_workspace_config(
     config_root: Path,
     *,
