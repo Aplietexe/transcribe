@@ -15,7 +15,7 @@ from transcribe.cache import Cache
 from transcribe.model import Request, Speech
 
 
-@pytest.mark.timeout(1000)
+@pytest.mark.timeout(1000, func_only=True)
 def test_switch_languages_with_silence(tmp_path, live_settings):
     from transcribe.provider import ModalAccount
 
