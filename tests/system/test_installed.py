@@ -1,5 +1,6 @@
 """Offline installed-wheel system tests (client-only + full host with loopback Modal gRPC)."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import time
 import wave
 import zipfile
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -35,6 +37,29 @@ def _built_wheel() -> Path:
     )
     assert wheel.is_file(), "Run uv build --wheel first"
     return wheel.resolve()
+
+
+def _verify_installed_envs(client_prefix: Path, host_prefix: Path) -> None:
+    client_py = client_prefix / "bin/python"
+    mod = subprocess.check_output(
+        [client_py, "-I", "-c", "import transcribe; print(transcribe.__file__)"],
+        text=True,
+        cwd=client_prefix,
+    )
+    assert Path(mod.strip()).is_relative_to(client_prefix)
+    # Prove modal is genuinely absent from the client-only venv
+    has_modal = subprocess.run(
+        [client_py, "-I", "-c", "import modal"], capture_output=True, check=False
+    )
+    assert has_modal.returncode != 0
+
+    host_py = host_prefix / "bin/python"
+    host_mod = subprocess.check_output(
+        [host_py, "-I", "-c", "import transcribe, modal; print(transcribe.__file__)"],
+        text=True,
+        cwd=host_prefix,
+    )
+    assert Path(host_mod.strip()).is_relative_to(host_prefix)
 
 
 @pytest.fixture(scope="session")
@@ -67,66 +92,93 @@ def installed_envs(tmp_path_factory):
         check=True,
     )
 
-    # 1. Client-only venv (matches macOS/Windows installation without modal)
-    client_prefix = tmp_path_factory.mktemp("client-install")
-    subprocess.run(
-        ["uv", "venv", "--no-project", "--python", sys.executable, str(client_prefix)],
-        check=True,
-    )
-    client_py = client_prefix / "bin/python"
-    subprocess.run(
-        [
-            "uv",
-            "pip",
-            "install",
-            "--offline",
-            "-c",
-            str(constraints),
-            "--python",
-            str(client_py),
-            str(wheel),
-        ],
-        check=True,
-    )
-    mod = subprocess.check_output(
-        [client_py, "-I", "-c", "import transcribe; print(transcribe.__file__)"],
-        text=True,
-        cwd=client_prefix,
-    )
-    assert Path(mod.strip()).is_relative_to(client_prefix)
-    # Prove modal is genuinely absent from the client-only venv
-    has_modal = subprocess.run(
-        [client_py, "-I", "-c", "import modal"], capture_output=True, check=False
-    )
-    assert has_modal.returncode != 0
+    base_python = str(Path(sys.executable).resolve())
 
-    # 2. Host venv (matches WSL installation with modal==1.7.1)
-    host_prefix = tmp_path_factory.mktemp("host-install")
-    subprocess.run(
-        ["uv", "venv", "--no-project", "--python", sys.executable, str(host_prefix)],
-        check=True,
-    )
-    host_py = host_prefix / "bin/python"
-    subprocess.run(
-        [
-            "uv",
-            "pip",
-            "install",
-            "--offline",
-            "-c",
-            str(constraints),
-            "--python",
-            str(host_py),
-            f"{wheel}[host]",
-        ],
-        check=True,
-    )
-    host_mod = subprocess.check_output(
-        [host_py, "-I", "-c", "import transcribe, modal; print(transcribe.__file__)"],
-        text=True,
-        cwd=host_prefix,
-    )
-    assert Path(host_mod.strip()).is_relative_to(host_prefix)
+    def _build_env(prefix: Path, spec: str) -> None:
+        if prefix.exists():
+            shutil.rmtree(prefix)
+        subprocess.run(
+            [
+                "uv",
+                "venv",
+                "--no-project",
+                "--python",
+                base_python,
+                str(prefix),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--offline",
+                "-c",
+                str(constraints),
+                "--python",
+                str(prefix / "bin/python"),
+                spec,
+            ],
+            check=True,
+        )
+
+    def _build_both(client_dir: Path, host_dir: Path) -> None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            client_fut = pool.submit(_build_env, client_dir, str(wheel))
+            host_fut = pool.submit(_build_env, host_dir, f"{wheel}[host]")
+            client_fut.result()
+            host_fut.result()
+
+    cache_env = os.environ.get("TRANSCRIBE_TEST_VENV_CACHE", "").strip()
+    if cache_env:
+        wheel_sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        constraints_body = "\n".join(
+            line
+            for line in constraints.read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#")
+        )
+        constraints_sha = hashlib.sha256(constraints_body.encode("utf-8")).hexdigest()
+        fingerprint = json.dumps(
+            {
+                "wheel": wheel_sha,
+                "constraints": constraints_sha,
+                "python": base_python,
+                "version": sys.version,
+            },
+            sort_keys=True,
+        )
+        fp_digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:16]
+        cache_dir = Path(cache_env).expanduser().resolve() / wheel_sha / fp_digest
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        client_prefix = cache_dir / "client-install"
+        host_prefix = cache_dir / "host-install"
+        ready_marker = cache_dir / ".ready"
+        with (cache_dir / ".build.lock").open("ab") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            cached = (
+                ready_marker.is_file()
+                and ready_marker.read_text(encoding="utf-8") == fingerprint
+                and (client_prefix / "bin/transcribe").is_file()
+                and (host_prefix / "bin/transcribe").is_file()
+                and (host_prefix / "bin/transcribe-host").is_file()
+            )
+            if not cached:
+                ready_marker.unlink(missing_ok=True)
+                _build_both(client_prefix, host_prefix)
+                _verify_installed_envs(client_prefix, host_prefix)
+                tmp_marker = cache_dir / f".ready.{os.getpid()}.tmp"
+                tmp_marker.write_text(fingerprint, encoding="utf-8")
+                os.replace(tmp_marker, ready_marker)
+        if cached:
+            _verify_installed_envs(client_prefix, host_prefix)
+    else:
+        # Keep venvs under tmp_path_factory (/tmp on /, never /dev/shm) so uv hardlinks from ~/.cache/uv.
+        root = tmp_path_factory.mktemp("installed-envs")
+        client_prefix = root / "client-install"
+        host_prefix = root / "host-install"
+        _build_both(client_prefix, host_prefix)
+        _verify_installed_envs(client_prefix, host_prefix)
 
     return {
         "client": client_prefix / "bin/transcribe",
@@ -400,6 +452,7 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
     with FakeModalServer(tmp_path) as srv:
         srv.write_modal_toml(tmp_path)
         gate_hit = threading.Event()
+        p2_submitted = threading.Event()
         release = threading.Event()
 
         def on_submit(rec):
@@ -407,6 +460,8 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
             if rec.call_id == "fc-2":
                 srv.service.fetch_gate_events[rec.call_id] = release
                 gate_hit.set()
+            elif rec.call_id == "fc-3":
+                p2_submitted.set()
 
         srv.service.on_submit = on_submit
         env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
@@ -417,17 +472,33 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
             stderr=subprocess.PIPE,
             env=env,
         )
-        assert gate_hit.wait(timeout=20), "page 2 was never submitted"
-        p2 = subprocess.Popen(
-            [host_cli, "--jsonl", "--pages", "2-3", str(pdf)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        time.sleep(0.5)
-        release.set()
-        out1, err1 = p1.communicate(timeout=45)
-        out2, err2 = p2.communicate(timeout=45)
+        p2: subprocess.Popen[bytes] | None = None
+        try:
+            assert gate_hit.wait(timeout=20), "page 2 was never submitted"
+            p2 = subprocess.Popen(
+                [host_cli, "--jsonl", "--pages", "2-3", str(pdf)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            deadline = time.monotonic() + 20.0
+            while not p2_submitted.wait(timeout=0.05):
+                assert p1.poll() is None, "first client exited while gated"
+                assert p2.poll() is None, (
+                    "second client exited before submitting page 3"
+                )
+                assert time.monotonic() < deadline, (
+                    "second client never submitted page 3"
+                )
+            release.set()
+            out1, err1 = p1.communicate(timeout=45)
+            out2, err2 = p2.communicate(timeout=45)
+        finally:
+            release.set()
+            for proc in (p1, p2):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
         assert p1.returncode == 0, err1
         assert p2.returncode == 0, err2
         assert len(srv.service.accepted) == 3

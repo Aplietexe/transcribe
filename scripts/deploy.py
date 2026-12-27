@@ -52,7 +52,14 @@ def main(argv: list[str] | None = None) -> None:
     root = Path(__file__).resolve().parents[1]
     for folder in ("ocr", "speech"):
         subprocess.run(
-            ["uv", "lock", "--check", "--project", root / "workers" / folder],
+            [
+                "uv",
+                "lock",
+                "--check",
+                "--offline",
+                "--project",
+                root / "workers" / folder,
+            ],
             check=True,
         )
     subprocess.run(
