@@ -12,7 +12,7 @@ from transcribe.billing import Router, TerminalFailure
 from transcribe.cache import Cache, Failed, Pending, read
 from transcribe.config import Workspace
 from transcribe.host import run
-from transcribe.model import Failure, Layout, Request
+from transcribe.model import ExitCode, Failure, Layout, Request
 
 TODAY = datetime.now(UTC).date()
 PRIMARY = Workspace(
@@ -37,8 +37,9 @@ def contended(monkeypatch):
     return blocked
 
 
+@pytest.mark.parametrize("second_code, third_code", [(1, 75), (75, 1)])
 def test_second_wave_waiters_after_failed_entry_share_second_failure(
-    tmp_path, contended
+    tmp_path, contended, second_code, third_code
 ):
 
     async def scenario():
@@ -57,40 +58,51 @@ def test_second_wave_waiters_after_failed_entry_share_second_failure(
                 return f"fc-{len(uploads)}"
 
             async def fetch(self, call_id):
-                raise TerminalFailure("worker timeout")
+                codes: dict[str, ExitCode] = {
+                    "fc-1": 1,
+                    "fc-2": second_code,
+                    "fc-3": third_code,
+                }
+                raise TerminalFailure("worker timeout", codes[call_id])
 
         async def connect(_w):
             return Peer()
 
-        async def invoke(*, pause=False):
+        async def invoke(*, pause=False, transfer=None, code=1):
             async def media(page):
                 if pause:
                     preparing.set()
                     await release.wait()
                 return f"page-{page}".encode()
 
-            cache = Cache(tmp_path, Router([PRIMARY], connect))
+            cache = Cache(tmp_path, Router([PRIMARY], connect), transfer)
             with pytest.raises(Failure, match="worker timeout") as err:
                 await cache.recognize(BOOK, 1, media)
-            assert err.value.code == 1
+            assert err.value.code == code
 
         await invoke()
         first = read(path, key)
         assert isinstance(first, Failed)
 
-        async with asyncio.TaskGroup() as group:
-            group.create_task(invoke(pause=True))
+        transfer = asyncio.Lock()
+        async with asyncio.TaskGroup() as group, transfer:
+            group.create_task(invoke(transfer=transfer, code=second_code))
+            owner = group.create_task(invoke(pause=True, code=second_code))
             await asyncio.wait_for(preparing.wait(), 5)
-            group.create_task(invoke())
+            waiter = group.create_task(invoke(code=second_code))
             await asyncio.wait_for(contended.wait(), 5)
             assert read(path, key) == first
             release.set()
+            await owner
+            await waiter
+            second = read(path, key)
+            assert isinstance(second, Failed)
+            assert second.attempt != first.attempt
+            assert first.message == second.message == "worker timeout"
+            assert uploads == [b"page-1", b"page-1"]
+            await invoke(code=third_code)
 
-        second = read(path, key)
-        assert isinstance(second, Failed)
-        assert second.attempt != first.attempt
-        assert first.message == second.message == "worker timeout"
-        assert uploads == [b"page-1", b"page-1"]
+        assert uploads == [b"page-1"] * 3
 
     asyncio.run(scenario())
 

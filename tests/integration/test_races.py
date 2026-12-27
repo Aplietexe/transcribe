@@ -32,6 +32,8 @@ def actor(root, pages, stop, pipe, fail_mode=None):
             flock(fd, flags)
         except BlockingIOError:
             pipe.send(("blocked", 2))
+            if stop == "blocked":
+                pipe.recv()
             fcntl.flock = flock
             raise
 
@@ -164,25 +166,27 @@ def test_waiter_inherits_lock_and_recovers_after_owner_sigkill_at_fetch(tmp_path
     assert ("fetch", 2) in events and ("output", 2) in events
 
 
-def test_three_processes_share_terminal_failure_then_fresh_retries(tmp_path):
+def test_waiters_share_terminal_failure_even_when_fresh_retry_finishes_first(tmp_path):
     with client(tmp_path, (2,), "fetch", fail_mode="terminal") as (owner, release, _):
         owner(("paused", "fetch"))
         with (
             client(tmp_path, (2,)) as (waiter1, _, _),
-            client(tmp_path, (2,)) as (waiter2, _, _),
+            client(tmp_path, (2,), "blocked") as (waiter2, resume, _),
         ):
             waiter1(("blocked", 2))
             waiter2(("blocked", 2))
             release.send("release")
-            e_owner, e1, e2 = owner(), waiter1(), waiter2()
+            e_owner, e1 = owner(), waiter1()
+            with client(tmp_path, (2,)) as (fresh, _, _):
+                retry = fresh()
+            assert ("accepted", 2) in retry and ("output", 2) in retry
+            resume.send("release")
+            e2 = waiter2()
     all_accepted = [n for ev, n in e_owner + e1 + e2 if ev == "accepted"]
     assert all_accepted == [2]
     for evs in (e_owner, e1, e2):
-        assert any(ev == "failure" and "worker died" in str(val) for ev, val in evs)
-    # Fresh 4th process is allowed to retry and succeed
-    with client(tmp_path, (2,)) as (fresh, _, _):
-        evs = fresh()
-    assert ("accepted", 2) in evs and ("output", 2) in evs
+        assert ("failure", "unit 2: worker died") in evs
+        assert ("output", 2) not in evs
 
 
 def test_graceful_sigterm_during_submit_still_saves_call_id(tmp_path):
@@ -196,7 +200,6 @@ def test_graceful_sigterm_during_submit_still_saves_call_id(tmp_path):
     key = book.key(2)
     entry = read(tmp_path / key[:2] / f"{key}.json", key)
     assert isinstance(entry, Pending) and entry.call == "fc-2"
-    # Restart recovers fc-2 without re-uploading
     with client(tmp_path, (2,)) as (restart, _, _):
         evs = restart()
     assert ("accepted", 2) not in evs and ("output", 2) in evs
