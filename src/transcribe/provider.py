@@ -105,6 +105,12 @@ class ModalAccount:
         self.workspace = workspace
         self.app_name = app_name
         self.environment = environment
+        self._workers: dict[tuple[str, str], modal.Cls] = {}
+        self._worker_lock = asyncio.Lock()
+
+    async def close(self) -> None:
+        self._workers.clear()
+        await self.client.close.aio()
 
     @classmethod
     async def connect(
@@ -124,23 +130,32 @@ class ModalAccount:
             token_secret = auth["token_secret"]
         except Exception as e:
             raise Failure(f"could not read profile {route.profile}", 77) from e
-        try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
-                client = await modal.Client.from_credentials.aio(token_id, token_secret)
-                lifetime.push_async_callback(client.close.aio)
-                workspace = modal.Workspace.from_context(client=client)
-                await workspace.hydrate.aio()
-        except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as e:
-            raise Failure(f"could not verify profile {route.profile}", 77) from e
-        except Exception as e:
-            if _is_transient(e):
-                raise Failure(
-                    f"Modal unreachable while verifying {route.profile}", 75
-                ) from e
-            raise Failure(f"could not verify profile {route.profile}", 77) from e
-        if workspace.name != route.name:
-            raise Failure("authenticated workspace differs from enrollment", 77)
-        return cls(client, workspace, app_name=app_name, environment=environment)
+        async with AsyncExitStack() as init:
+            try:
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    client = await modal.Client.from_credentials.aio(
+                        token_id, token_secret
+                    )
+                    init.push_async_callback(client.close.aio)
+                    workspace = modal.Workspace.from_context(client=client)
+                    await workspace.hydrate.aio()
+            except (
+                modal.exception.AuthError,
+                modal.exception.PermissionDeniedError,
+            ) as e:
+                raise Failure(f"could not verify profile {route.profile}", 77) from e
+            except Exception as e:
+                if _is_transient(e):
+                    raise Failure(
+                        f"Modal unreachable while verifying {route.profile}", 75
+                    ) from e
+                raise Failure(f"could not verify profile {route.profile}", 77) from e
+            if workspace.name != route.name:
+                raise Failure("authenticated workspace differs from enrollment", 77)
+            account = cls(client, workspace, app_name=app_name, environment=environment)
+            init.pop_all()
+            lifetime.push_async_callback(account.close)
+            return account
 
     async def remaining(self) -> Decimal:
         try:
@@ -154,9 +169,15 @@ class ModalAccount:
             raise Failure("unable to verify billing", 77) from e
         return balance(summary.billed_cost, summary.adjustments)
 
-    async def submit(self, request: Request, data: bytes) -> str:
-        name = "Speech" if request.kind == "speech" else "OCR"
-        try:
+    async def _worker(self, name: str) -> modal.Cls:
+        key = (self.app_name, name)
+        worker = self._workers.get(key)
+        if worker is not None:
+            return worker
+        async with self._worker_lock:
+            worker = self._workers.get(key)
+            if worker is not None:
+                return worker
             worker = modal.Cls.from_name(
                 self.app_name,
                 name,
@@ -164,6 +185,14 @@ class ModalAccount:
                 client=self.client,
             )
             await worker.hydrate.aio()
+            self._workers[key] = worker
+            return worker
+
+    async def submit(self, request: Request, data: bytes) -> str:
+        name = "Speech" if request.kind == "speech" else "OCR"
+        key = (self.app_name, name)
+        try:
+            worker = await self._worker(name)
         except Exception as e:
             raise NotSubmitted(
                 f"{self.app_name}/{name} unavailable in {self.workspace.name}", 75
@@ -171,6 +200,11 @@ class ModalAccount:
         try:
             call = await worker().recognize.spawn.aio(unit(request, data))
         except Exception as e:
+            if (
+                isinstance(e, modal.exception.NotFoundError)
+                and self._workers.get(key) is worker
+            ):
+                self._workers.pop(key, None)
             classified = classify_submit(e)
             if classified is not None:
                 raise classified from e

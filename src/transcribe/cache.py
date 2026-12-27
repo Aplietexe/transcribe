@@ -99,11 +99,17 @@ def record_failure(path: Path, key: str, exc: Failure) -> None:
     )
 
 
+CLAIM_POLL_INITIAL = 0.05
+CLAIM_POLL_FACTOR = 1.5
+CLAIM_POLL_MAX = 1.0
+
+
 @asynccontextmanager
 async def claim(
     path: Path, transfer: asyncio.Lock | None
 ) -> AsyncGenerator[AsyncExitStack]:
     reported = False
+    delay = CLAIM_POLL_INITIAL
     with path.with_suffix(".lock").open("ab") as f:
         while True:
             async with AsyncExitStack() as turn:
@@ -121,7 +127,8 @@ async def claim(
                 else:
                     yield turn
                     return
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(delay)
+            delay = min(delay * CLAIM_POLL_FACTOR, CLAIM_POLL_MAX)
 
 
 async def submit(
@@ -201,11 +208,11 @@ class Cache:
     ) -> Result:
         key = request.key(page)
         folder = self.root / key[:2]
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        folder.mkdir(exist_ok=True, mode=0o700)
         path = folder / (key + ".json")
         if isinstance(hit := read(path, key), Complete):
             return validate(request, hit.result)
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder.mkdir(exist_ok=True, mode=0o700)
         async with claim(path, self.transfer) as turn:
             entry = read(path, key)
             if isinstance(entry, Complete):

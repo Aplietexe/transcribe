@@ -1,4 +1,5 @@
 import asyncio
+import fcntl
 import hashlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -8,7 +9,16 @@ import pytest
 
 from transcribe import cache as cache_mod
 from transcribe.billing import NotSubmitted, Router, TerminalFailure
-from transcribe.cache import Cache, Failed, Pending, read
+from transcribe.cache import (
+    CLAIM_POLL_FACTOR,
+    CLAIM_POLL_INITIAL,
+    CLAIM_POLL_MAX,
+    Cache,
+    Failed,
+    Pending,
+    claim,
+    read,
+)
 from transcribe.config import Workspace
 from transcribe.host import run
 from transcribe.model import (
@@ -554,3 +564,49 @@ def test_waiting_caller_shares_terminal_failure_and_fresh_invocation_can_retry(
         assert fresh.uploads == [b"marker-1"]
 
     asyncio.run(scenario())
+
+
+def test_claim_exponential_backoff_and_cache_hit_skips_mkdir(tmp_path, monkeypatch):
+    peer = Peer()
+    assert request(tmp_path, peer) == Layout(html="marker-1", width=4, height=6)
+
+    mkdir_calls: list[Path] = []
+    real_mkdir = Path.mkdir
+
+    def spy_mkdir(self: Path, *args, **kwargs):
+        mkdir_calls.append(self)
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", spy_mkdir)
+    assert request(tmp_path, peer, accounts=[]) == Layout(
+        html="marker-1", width=4, height=6
+    )
+    assert mkdir_calls == []
+    monkeypatch.setattr(Path, "mkdir", real_mkdir)
+
+    # Hold flock on a lockfile and observe exponential backoff up to the 1.0s cap
+    lock_target = tmp_path / "backoff.json"
+    delays: list[float] = []
+
+    async def scenario():
+        with lock_target.with_suffix(".lock").open("ab") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            async def fake_sleep(seconds: float) -> None:
+                delays.append(seconds)
+                if len(delays) == 10:
+                    fcntl.flock(holder, fcntl.LOCK_UN)
+
+            monkeypatch.setattr(cache_mod.asyncio, "sleep", fake_sleep)
+            async with claim(lock_target, None):
+                pass
+
+    asyncio.run(scenario())
+    expected = []
+    delay = CLAIM_POLL_INITIAL
+    for _ in range(10):
+        expected.append(delay)
+        delay = min(delay * CLAIM_POLL_FACTOR, CLAIM_POLL_MAX)
+    assert delays == pytest.approx(expected)
+    assert delays[0] == CLAIM_POLL_INITIAL
+    assert delays[-1] == CLAIM_POLL_MAX

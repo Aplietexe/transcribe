@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import signal
 import sys
@@ -159,7 +160,16 @@ async def session() -> None:
     assert task is not None
     for signum in (signal.SIGTERM, signal.SIGHUP):
         asyncio.get_running_loop().add_signal_handler(signum, task.cancel)
-    await serve(sys.stdin.buffer, sys.stdout.buffer)
+    reader = sys.stdin.buffer
+    buffered = io.BufferedReader(reader) if isinstance(reader, io.RawIOBase) else None
+    try:
+        await serve(
+            buffered if buffered is not None else reader,
+            sys.stdout.buffer,
+        )
+    finally:
+        if buffered is not None:
+            buffered.detach()
 
 
 def main() -> int:

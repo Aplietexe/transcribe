@@ -325,3 +325,57 @@ def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):
                 assert srv.service.calls[cid].app_name == "transcribe-rc1"
 
         asyncio.run(scenario())
+
+
+def test_submit_caches_hydrated_cls_evicts_on_not_found_and_clears_on_close(
+    tmp_path, monkeypatch
+):
+    with FakeModalServer(tmp_path) as srv:
+        toml = srv.configure_in_process(monkeypatch, tmp_path)
+        ocr_req = Request(
+            protocol=1, digest="5" * 64, kind="pdf", pages=(1, 2, 3, 4, 5)
+        )
+        sp_req = Request(protocol=1, digest="6" * 64, kind="speech", pages=(1,))
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                acct = await ModalAccount.connect(
+                    _route("primary", "owner"), stack, config_path=toml
+                )
+                # Concurrent + sequential OCR submits trigger only 1 ClassGet RPC
+                cids = await asyncio.gather(
+                    *(acct.submit(ocr_req, f"page-{i}".encode()) for i in range(4))
+                )
+                c5 = await acct.submit(ocr_req, b"page-4")
+                assert len({*cids, c5}) == 5
+                assert len(srv.service.class_lookups) == 1
+
+                # Speech caches independently (1 additional ClassGet)
+                await acct.submit(sp_req, b"audio-1")
+                await acct.submit(sp_req, b"audio-2")
+                assert len(srv.service.class_lookups) == 2
+
+                # Removing OCR mid-session fails with NotSubmitted(75) and evicts OCR only
+                srv.service.workspaces["owner"].apps[("transcribe-v1", "main")].discard(
+                    "OCR"
+                )
+                with pytest.raises(NotSubmitted) as err:
+                    await acct.submit(ocr_req, b"gone")
+                assert err.value.code == 75
+                assert len(srv.service.class_lookups) == 2
+                # Speech handle remains cached and usable
+                await acct.submit(sp_req, b"audio-3")
+                assert len(srv.service.class_lookups) == 2
+
+                # Restoring OCR re-hydrates once and caches the new handle
+                srv.service.workspaces["owner"].apps[("transcribe-v1", "main")].add(
+                    "OCR"
+                )
+                await acct.submit(ocr_req, b"restored-1")
+                await acct.submit(ocr_req, b"restored-2")
+                assert len(srv.service.class_lookups) == 3
+
+            # Closing the account via lifetime teardown clears cached handles
+            assert acct._workers == {}
+
+        asyncio.run(scenario())

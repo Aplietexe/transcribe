@@ -1,13 +1,15 @@
 import html as html_lib
 import json
 import re
+import subprocess
+import sys
 
 from bs4 import BeautifulSoup
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from transcribe.model import ASR, OCR, Layout, Request, Segment, Speech, Word
-from transcribe.render import markdown, render
+from transcribe.render import _converter, markdown, render
 
 DIGEST = "d" * 64
 BOOK = Request(protocol=1, digest=DIGEST, kind="pdf", pages=(1, 2, 3))
@@ -309,3 +311,45 @@ def test_silent_auto_recording_has_no_invented_language_or_segment():
     silence = Speech(language=None, segments=[], warnings=["no speech detected"])
     for structured in (True, False):
         assert render(LECTURE, 1, silence, structured) == ""
+
+
+def test_render_import_and_speech_skip_html_dependencies():
+    code = (
+        "import sys; "
+        "from transcribe.model import Request, Segment, Speech; "
+        "from transcribe.render import render; "
+        "req = Request(protocol=1, digest='d' * 64, kind='speech', pages=(1,)); "
+        "res = Speech(language='en', segments=[Segment(start=0.0, end=1.0, text='hi', words=[])]); "
+        "assert render(req, 1, res, False) == '[00:00:00] hi\\n'; "
+        "assert 'bs4' not in sys.modules and 'markdownify' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_table_short_circuit_skips_cell_recursion_and_preserves_nested_tables(
+    monkeypatch,
+):
+    converter = _converter()
+    visited: list[str] = []
+    real_process_tag = converter.process_tag
+
+    def spy_process_tag(node, parent_tags=None):
+        visited.append(node.name)
+        return real_process_tag(node, parent_tags=parent_tags)
+
+    monkeypatch.setattr(converter, "process_tag", spy_process_tag)
+    nested = (
+        '<div data-label="Table"><table border="1">'
+        '<tr><th colspan="2" class="hdr">Outer</th></tr>'
+        "<tr><td><math>x \\leq 5</math></td>"
+        '<td><table class="inner"><tr><td rowspan="2" style="color:red">'
+        "<math>a \\pm b</math></td></tr></table></td></tr>"
+        "</table></div>"
+    )
+    out = markdown(nested)
+    assert out == (
+        '<table><tr><th colspan="2">Outer</th></tr>'
+        '<tr><td>x ≤ 5</td><td><table><tr><td rowspan="2">a ± b</td></tr></table></td></tr>'
+        "</table>"
+    )
+    assert visited == ["div", "table"]
