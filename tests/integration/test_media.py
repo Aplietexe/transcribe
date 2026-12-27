@@ -15,6 +15,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
+from transcribe import media
 from transcribe.media import PIXELS, payload, prepare
 from transcribe.model import Failure, Request
 
@@ -332,6 +333,18 @@ def test_default_audio_track_is_extracted_with_its_offset(lecture):
     assert len(pcm) == 3 * 16000 * 2
     assert len(flac_audio) < len(pcm)
     assert onsets(flac_audio) == [pytest.approx(1.0, abs=0.005)]
+
+
+def test_speech_limit_applies_to_decoded_samples(tmp_path, monkeypatch):
+    path = tone(tmp_path / "clip.wav", 1.0, rate=16000, channels=1)
+    request = prepare(path, DIGEST, None, None, None)
+    size = 3 * 16000 * 2
+    monkeypatch.setattr(media, "MAX_MEDIA", size, raising=False)
+    assert len(payload(path, request, 1)) < size
+    monkeypatch.setattr(media, "MAX_MEDIA", size - 2)
+    with pytest.raises(Failure, match="exceeds") as err:
+        payload(path, request, 1)
+    assert err.value.code == 2
 
 
 def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):

@@ -385,6 +385,7 @@ def test_fetch_verifies_sha256(tmp_path):
     "unit",
     [
         {"data": b"\x00\x00\x00", "lang": "auto"},
+        {"data": b"\x00\x00", "lang": "auto"},
         {"data": b"\x00\x00", "lang": "de"},
         {"data": bytearray(2), "lang": "en"},
         {"data": b"\x00\x00"},

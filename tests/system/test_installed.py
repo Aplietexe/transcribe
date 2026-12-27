@@ -20,7 +20,7 @@ import pytest
 from PIL import Image
 
 from tests.fakes.modal_grpc import FakeModalServer
-from transcribe.model import APP, OCR, Request
+from transcribe.model import APP, ASR, OCR, SPEECH_SETTINGS, Request
 from transcribe.wire import receive, receive_hello, send
 
 pytestmark = pytest.mark.timeout(240)
@@ -373,6 +373,8 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
             out.setframerate(16000)
             out.writeframes(bytes(16000 * 2))
 
+        settings = "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
+
         def silent_handler(call):
             return {
                 "language": None,
@@ -380,14 +382,20 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
                 "warnings": ["no speech detected"],
                 "provenance": {
                     "app": APP,
-                    "settings": "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1",
-                    "revision": "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478",
+                    "settings": settings,
+                    "revision": ASR,
                     "sha256": call.sha256,
                 },
             }
 
         srv.service.handler = silent_handler
+        stale = invoke(silent_wav, binary=host_cli)
+        assert stale.returncode == 75 and stale.stdout == b""
+        assert b"redeploy" in stale.stderr
+
+        settings = SPEECH_SETTINGS
         sil = invoke(silent_wav, binary=host_cli)
+        assert len(srv.service.accepted) == 7
         assert sil.returncode == 0 and sil.stdout == b""
         assert b"no speech detected" in sil.stderr
 
