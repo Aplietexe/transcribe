@@ -32,7 +32,6 @@ STRAY_CONFIG_NAMES = {
     "pyrightconfig.json",
 }
 SOURCE_DIRS = ("src", "scripts", "tests", "workers")
-ALLOWED_RUFF_EXTEND_EXCLUDE = {"probes"}
 DISALLOWED_OTHER_TOOL_TABLES = ("mypy", "pyright", "flake8", "isort")
 
 PYTHON_SUPPRESSION = re.compile(
@@ -95,13 +94,7 @@ def check_python(path: Path) -> list[str]:
 def check_pyproject(path: Path) -> list[str]:
     rel = path.relative_to(ROOT)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
-    tool = data.get("tool")
-    if tool is None:
-        return (
-            [f"{rel}: missing [tool.ty.src] coverage declaration"]
-            if rel == Path("pyproject.toml")
-            else []
-        )
+    tool = data.get("tool", {})
     if not isinstance(tool, dict):
         return [f"{rel}: [tool] must be a table"]
     hits: list[str] = []
@@ -118,26 +111,16 @@ def check_pyproject(path: Path) -> list[str]:
                 )
         return hits
 
+    if tool.get("ruff") != {}:
+        hits.append(
+            f"{rel}: [tool.ruff] must exist and be empty to block inherited settings"
+        )
+
     def check_keys(section: str, table: dict[str, object], allowed: str) -> None:
         hits.extend(
             f"{rel}: [{section}] key `{key}` is disallowed (allowlist: {allowed})"
             for key in sorted(set(table) - {allowed})
         )
-
-    if "ruff" in tool:
-        ruff = tool["ruff"]
-        if not isinstance(ruff, dict):
-            hits.append(f"{rel}: [tool.ruff] must be a table")
-        else:
-            check_keys("tool.ruff", ruff, "extend-exclude")
-            if "extend-exclude" in ruff:
-                ext_exclude = ruff["extend-exclude"]
-                if not isinstance(ext_exclude, list) or not set(ext_exclude).issubset(
-                    ALLOWED_RUFF_EXTEND_EXCLUDE
-                ):
-                    hits.append(
-                        f"{rel}: [tool.ruff] `extend-exclude` may only contain {sorted(ALLOWED_RUFF_EXTEND_EXCLUDE)}"
-                    )
 
     ty = tool.get("ty")
     if not isinstance(ty, dict):

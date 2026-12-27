@@ -35,7 +35,6 @@ patch = ["subprocess"]
 source = ["transcribe"]
 
 [tool.ruff]
-extend-exclude = ["probes"]
 
 [tool.ty.src]
 include = ["src", "tests", "workers", "scripts"]

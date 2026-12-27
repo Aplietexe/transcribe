@@ -14,7 +14,6 @@ printf '%s\n' "$$" > "$running_marker"
 
 cancelled=""
 child_pid=""
-step_tmp=""
 
 on_signal() {
     cancelled="$1"
@@ -29,10 +28,6 @@ on_signal() {
 on_exit() {
     local status=$?
     trap - EXIT INT TERM HUP
-    if [[ -n "$step_tmp" && -f "$step_tmp" ]]; then
-        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
-        rm -f "$step_tmp"
-    fi
     if [[ $status -eq 0 && -z "$cancelled" ]]; then
         : > "$done_marker"
     else
@@ -55,20 +50,6 @@ trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 trap 'on_signal HUP' HUP
 
-run_step() {
-    step_tmp=$(mktemp)
-    "$@" >"$step_tmp" 2>&1 &
-    child_pid=$!
-    local rc=0
-    wait "$child_pid" || rc=$?
-    child_pid=""
-    cat "$step_tmp"
-    cat "$step_tmp" >> "$log_file"
-    rm -f "$step_tmp"
-    step_tmp=""
-    return "$rc"
-}
-
 for cmd in uv python3 git; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Required tool missing: $cmd" | tee -a "$log_file" >&2
@@ -76,7 +57,15 @@ for cmd in uv python3 git; do
     fi
 done
 
-run_step uv sync --directory "$worktree" --locked --extra host
+uv sync --directory "$worktree" --locked --extra host >"$log_file" 2>&1 &
+child_pid=$!
+sync_status=0
+wait "$child_pid" || sync_status=$?
+child_pid=""
+cat "$log_file"
+if ((sync_status != 0)); then
+    exit "$sync_status"
+fi
 
 for opt in ffmpeg ffprobe jq rg; do
     if ! command -v "$opt" >/dev/null 2>&1; then
