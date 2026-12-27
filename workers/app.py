@@ -863,8 +863,8 @@ def _align_speech_torch(
 
     def emit_batches(batch_ranges: list[tuple[int, int]]) -> list[tuple[Any, int]]:
         batch_size = len(batch_ranges)
-        seg_lengths = [f2 - f1 for f1, f2 in batch_ranges]
-        pad_len = max(ALIGN_MIN_SAMPLES, max(seg_lengths))
+        padded_lengths = [max(f2 - f1, ALIGN_MIN_SAMPLES) for f1, f2 in batch_ranges]
+        pad_len = max(padded_lengths)
         batch = torch.zeros((batch_size, pad_len), dtype=torch.float32)
         for i, (f1, f2) in enumerate(batch_ranges):
             seg = (
@@ -878,7 +878,7 @@ def _align_speech_torch(
             if unwrap_norm:
                 seg = F.layer_norm(seg, seg.shape)
             batch[i, : seg.shape[0]] = seg
-        lengths_t = torch.tensor(seg_lengths, dtype=torch.int64, device=device)
+        lengths_t = torch.tensor(padded_lengths, dtype=torch.int64, device=device)
         batch_gpu = batch.to(device)
         with torch.inference_mode():
             if model_type == "torchaudio":
@@ -895,7 +895,9 @@ def _align_speech_torch(
             ).cpu()
         max_frames = int(emissions_cpu.shape[1])
         if out_lengths is not None:
-            frame_counts = [min(int(x), max_frames) for x in out_lengths.tolist()]
+            frame_counts = [
+                max(0, min(int(x), max_frames)) for x in out_lengths.tolist()
+            ]
         else:
             frame_counts = [max_frames] * batch_size
         return [

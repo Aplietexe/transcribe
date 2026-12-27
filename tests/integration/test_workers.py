@@ -904,14 +904,19 @@ def test_align_speech_torch_adapter_unwraps_norm_and_calls_forced_align(monkeypa
     class FakeInnerWav2Vec2:
         def __call__(self, batch: FakeTensor, lengths: FakeTensor):
             assert batch.device == "cuda" and lengths.device == "cuda"
-            # Verify each row was normalized individually (mean ~ 0 over real length, exact 0 in padding!)
+            # lengths must reflect padded >= ALIGN_MIN_SAMPLES so wav2vec2 never sees < 1 frame
+            assert all(length >= workers.ALIGN_MIN_SAMPLES for length in lengths.data)
+            # Verify each row was normalized individually (mean ~ 0 over active length, exact 0 in padding!)
             for row, length in zip(batch.data, lengths.data, strict=True):
-                active_len = max(length, workers.ALIGN_MIN_SAMPLES)
-                active = row[:active_len]
+                active = row[:length]
                 assert abs(sum(active) / len(active)) < 1e-5
-                assert all(v == 0.0 for v in row[active_len:])
-            out_lens = [max(0, length // 320) for length in lengths.data]
-            max_t = max(1, max(out_lens))
+                assert all(v == 0.0 for v in row[length:])
+            # Exact wav2vec2 7-conv output length formula: 400 samples -> 1 frame
+            out_lens = [
+                max(1, (length - workers.ALIGN_MIN_SAMPLES) // 320 + 1)
+                for length in lengths.data
+            ]
+            max_t = max(out_lens)
             forward_calls.append({"batch": len(lengths.data), "out_lens": out_lens})
             logits = [
                 [[0.0] * vocab for _ in range(max_t)] for _ in range(len(lengths.data))
@@ -955,17 +960,23 @@ def test_align_speech_torch_adapter_unwraps_norm_and_calls_forced_align(monkeypa
     assert [w["word"] for w in aligned[0]["words"]] == ["hello", "1."]
     assert [w["word"] for w in aligned[1]["words"]] == ["co-op"]
 
-    # Also verify < ALIGN_MIN_SAMPLES (< 25ms) short segment pads safely without NaN/crash
-    # and falls back to unaligned segment when model reports 0 output frames.
+    # Also verify < ALIGN_MIN_SAMPLES (< 25ms, e.g. 1ms = 16 samples and 10ms = 160 samples)
+    # pads to ALIGN_MIN_SAMPLES and passes padded lengths >= 400 (1 output frame -> 2-char
+    # falls back cleanly to unaligned, 1-char aligns to that 1 frame without NaN/crash).
     short_aligned = workers._align_speech_torch(
-        [{"start": 0.0, "end": 0.01, "text": "hi"}],
+        [
+            {"start": 0.0, "end": 0.001, "text": "hi"},
+            {"start": 0.01, "end": 0.02, "text": "a"},
+        ],
         audio,
         FakeWrappedWav2Vec2(),
         {"language": "en", "dictionary": en_dict, "type": "torchaudio"},
         "cuda",
         _SentenceSplitter(),
     )
-    assert len(short_aligned) == 1 and short_aligned[0]["words"] == []
+    assert len(short_aligned) == 2
+    assert short_aligned[0]["words"] == []
+    assert short_aligned[1]["words"] == [{"word": "a", "start": 0.01, "end": 0.02}]
 
 
 def test_fast_align_ctc_spans_exclude_inter_word_blanks_and_keep_full_tail():
