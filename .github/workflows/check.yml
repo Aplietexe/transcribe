@@ -22,8 +22,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-suffix: host
       - run: uv sync --locked --extra host
-      - run: uv lock --check && uv lock --check --project workers/ocr && uv lock --check --project workers/speech
+      - run: uv lock --check --offline && uv lock --check --offline --project workers/ocr && uv lock --check --offline --project workers/speech
       - run: .venv/bin/ruff format --check .
       - run: .venv/bin/ruff check .
       - run: .venv/bin/ty check --error-on-warning
@@ -37,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
-          enable-cache: true
+          enable-cache: false
       - run: rm -rf dist && uv build --wheel
       - name: Audit wheel RECORD and print digest
         run: |
@@ -92,7 +93,68 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq ripgrep
+          cache-suffix: host
+      - name: Compute Linux apt cache key
+        id: linux-apt-key
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          dpkg_hash=$(sha256sum /var/lib/dpkg/status | cut -c1-12)
+          month=$(date -u +%Y-%m)
+          echo "key=linux-apt-v1-${RUNNER_ARCH:-$(uname -m)}-${ID}-${VERSION_ID}-${dpkg_hash}-${month}" >> "$GITHUB_OUTPUT"
+      - name: Cache Linux ffmpeg and CLI tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/transcribe-apt
+          key: ${{ steps.linux-apt-key.outputs.key }}
+      - name: Ensure ffmpeg, jq, and ripgrep
+        run: |
+          set -euo pipefail
+          cache_dir="$HOME/.cache/transcribe-apt"
+          have_tools() {
+            command -v ffmpeg >/dev/null 2>&1 \
+              && command -v ffprobe >/dev/null 2>&1 \
+              && command -v jq >/dev/null 2>&1 \
+              && command -v rg >/dev/null 2>&1
+          }
+          if ! have_tools && compgen -G "$cache_dir/*.deb" >/dev/null; then
+            if ! sudo DEBIAN_FRONTEND=noninteractive dpkg -i --skip-same-version "$cache_dir"/*.deb; then
+              sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+              sudo apt-get update
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -f -y --no-install-recommends
+              rm -f "$cache_dir"/*.deb
+            fi
+          fi
+          if ! have_tools; then
+            pkgs=()
+            if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+              pkgs+=(ffmpeg)
+            fi
+            if ! command -v jq >/dev/null 2>&1; then
+              pkgs+=(jq)
+            fi
+            if ! command -v rg >/dev/null 2>&1; then
+              pkgs+=(ripgrep)
+            fi
+            if (( ${#pkgs[@]} > 0 )); then
+              sudo apt-get update
+              sudo rm -f /var/cache/apt/archives/*.deb
+              sudo DEBIAN_FRONTEND=noninteractive apt-get \
+                -o APT::Keep-Downloaded-Packages=true \
+                install -y --no-install-recommends --download-only "${pkgs[@]}"
+              mkdir -p "$cache_dir"
+              rm -f "$cache_dir"/*.deb
+              if compgen -G "/var/cache/apt/archives/*.deb" >/dev/null; then
+                cp /var/cache/apt/archives/*.deb "$cache_dir/"
+              fi
+              sudo DEBIAN_FRONTEND=noninteractive apt-get \
+                -o APT::Keep-Downloaded-Packages=true \
+                install -y --no-install-recommends "${pkgs[@]}"
+            fi
+          fi
+          command -v jq rg ffmpeg ffprobe
+          ffmpeg -version >/dev/null
+          ffprobe -version >/dev/null
       - run: uv sync --locked --extra host
       - uses: actions/download-artifact@v4
         with:
@@ -102,35 +164,69 @@ jobs:
         run: scripts/warm-wheel
       - name: Run full offline suite and 14-mutant gate inside unshare --net
         run: |
+          set -euo pipefail
+          script=$(mktemp)
+          trap 'rm -f "$script"' EXIT
+          cat <<'INNER' > "$script"
+          set -euo pipefail
+          .venv/bin/python - <<'PY'
+          import socket
+          s = socket.socket()
+          s.settimeout(1.0)
+          rc = s.connect_ex(("1.1.1.1", 443))
+          s.close()
+          assert rc != 0, "expected outbound network to be blocked in unshare --net"
+          PY
+          if [[ -d /dev/shm && -w /dev/shm ]]; then
+            cov_dir=$(mktemp -d /dev/shm/transcribe-cov-XXXXXX)
+          else
+            cov_dir=$(mktemp -d)
+          fi
+          sys_tmp=$(mktemp -d)
+          trap 'rm -rf "$cov_dir" "$sys_tmp"' EXIT
+          .venv/bin/pytest -p no:cov \
+            -o "cache_dir=$cov_dir/pytest-cache-sys" \
+            --basetemp="$sys_tmp/basetemp" \
+            --junitxml=junit-linux-system.xml \
+            tests/system >"$cov_dir/system.log" 2>&1 &
+          sys_pid=$!
+          cov_rc=0
+          COVERAGE_FILE="$cov_dir/.coverage" .venv/bin/pytest \
+            --cov=transcribe --cov-report=term-missing \
+            --junitxml=junit-linux-cov.xml \
+            tests/unit tests/integration tests/eval || cov_rc=$?
+          sys_rc=0
+          wait "$sys_pid" || sys_rc=$?
+          echo "=== tests/system (no:cov) ==="
+          cat "$cov_dir/system.log"
+          if (( cov_rc != 0 || sys_rc != 0 )); then
+            exit 1
+          fi
+          .venv/bin/python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          total_tests = 0
+          for name in ("junit-linux-cov.xml", "junit-linux-system.xml"):
+              root = ET.parse(name).getroot()
+              suite = root if root.tag == "testsuite" else root.find("testsuite")
+              assert suite is not None, f"missing testsuite in {name}"
+              tests = int(suite.attrib["tests"])
+              skipped = int(suite.attrib["skipped"])
+              failures = int(suite.attrib["failures"])
+              errors = int(suite.attrib["errors"])
+              print(f"offline-linux junit ({name}): tests={tests} skipped={skipped} failures={failures} errors={errors}")
+              assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
+              total_tests += tests
+          print(f"offline-linux junit total: tests={total_tests} skipped=0 failures=0 errors=0")
+          PY
+          .venv/bin/python scripts/check_mutants.py
+          INNER
           sudo unshare --net -- bash -euo pipefail -c '
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --init-groups \
               env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" USER="$6" LOGNAME="$6" UV_OFFLINE=1 \
-              bash -euo pipefail -c "
-                .venv/bin/python - <<\"PY\"
-          import socket
-          s = socket.socket()
-          s.settimeout(1.0)
-          rc = s.connect_ex((\"1.1.1.1\", 443))
-          s.close()
-          assert rc != 0, \"expected outbound network to be blocked in unshare --net\"
-          PY
-                .venv/bin/pytest --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml
-                .venv/bin/python - <<\"PY\"
-          import xml.etree.ElementTree as ET
-          root = ET.parse(\"junit-linux.xml\").getroot()
-          suite = root if root.tag == \"testsuite\" else root.find(\"testsuite\")
-          assert suite is not None, \"missing testsuite\"
-          tests = int(suite.attrib[\"tests\"])
-          skipped = int(suite.attrib[\"skipped\"])
-          failures = int(suite.attrib[\"failures\"])
-          errors = int(suite.attrib[\"errors\"])
-          print(f\"offline-linux junit: tests={tests} skipped={skipped} failures={failures} errors={errors}\")
-          assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
-          PY
-                .venv/bin/python scripts/check_mutants.py
-              "
-          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)"
+              bash -euo pipefail "$7"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)" "$script"
 
   offline-client-matrix:
     name: Client-only (${{ matrix.os }})
@@ -146,16 +242,171 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      - name: Install ffmpeg on macOS
+      - name: Compute macOS ffmpeg cache key
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        id: macos-ffmpeg-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=$(brew --prefix)
+          os_ver=$(sw_vers -productVersion)
+          cellar_hash=$( (find "$prefix/Cellar" -mindepth 2 -maxdepth 2 -type d 2>/dev/null || true) | LC_ALL=C sort | shasum -a 256 | cut -c1-12 )
+          month=$(date -u +%Y-%m)
+          echo "key=macos-ffmpeg-v1-${RUNNER_ARCH:-$(uname -m)}-${os_ver}-${cellar_hash}-${month}" >> "$GITHUB_OUTPUT"
+      - name: Cache macOS Homebrew ffmpeg Cellar
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/homebrew-ffmpeg
+          key: ${{ steps.macos-ffmpeg-key.outputs.key }}
+      - name: Ensure ffmpeg on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          set -euo pipefail
+          prefix=$(brew --prefix)
+          cache_dir="$HOME/.cache/homebrew-ffmpeg"
+          verify_ffmpeg() {
+            command -v ffmpeg >/dev/null 2>&1 \
+              && command -v ffprobe >/dev/null 2>&1 \
+              && ffmpeg -version >/dev/null 2>&1 \
+              && ffprobe -version >/dev/null 2>&1
+          }
+          if ! verify_ffmpeg && [[ -d "$cache_dir/Cellar/ffmpeg" ]]; then
+            restored_kegs=()
+            restored_opts=()
+            saved_opts=()
+            restored_libs=()
+            shopt -s nullglob
+            for keg in "$cache_dir/Cellar"/*/*; do
+              [[ -d "$keg" ]] || continue
+              formula=$(basename "$(dirname "$keg")")
+              version=$(basename "$keg")
+              dest="$prefix/Cellar/$formula/$version"
+              if [[ ! -e "$dest" ]]; then
+                mkdir -p "$prefix/Cellar/$formula" "$prefix/opt" "$prefix/lib"
+                cp -ac "$keg" "$dest" 2>/dev/null || cp -a "$keg" "$dest"
+                restored_kegs+=("$dest")
+              fi
+              if [[ -L "$prefix/opt/$formula" ]]; then
+                saved_opts+=("$prefix/opt/$formula|$(readlink "$prefix/opt/$formula")")
+              elif [[ ! -e "$prefix/opt/$formula" ]]; then
+                restored_opts+=("$prefix/opt/$formula")
+              fi
+              ln -sfn "../Cellar/$formula/$version" "$prefix/opt/$formula"
+              if [[ -d "$dest/lib" ]]; then
+                for dylib in "$dest/lib"/*.dylib; do
+                  base=$(basename "$dylib")
+                  if [[ ! -e "$prefix/lib/$base" ]]; then
+                    ln -sfn "../Cellar/$formula/$version/lib/$base" "$prefix/lib/$base"
+                    restored_libs+=("$prefix/lib/$base")
+                  fi
+                done
+              fi
+            done
+            shopt -u nullglob
+            mkdir -p "$prefix/bin"
+            if [[ -f "$prefix/opt/ffmpeg/bin/ffmpeg" && -f "$prefix/opt/ffmpeg/bin/ffprobe" ]]; then
+              ln -sfn "../opt/ffmpeg/bin/ffmpeg" "$prefix/bin/ffmpeg"
+              ln -sfn "../opt/ffmpeg/bin/ffprobe" "$prefix/bin/ffprobe"
+            fi
+            hash -r
+            if ! verify_ffmpeg; then
+              rm -f "$prefix/bin/ffmpeg" "$prefix/bin/ffprobe"
+              if (( ${#restored_libs[@]} > 0 )); then rm -f "${restored_libs[@]}"; fi
+              if (( ${#restored_opts[@]} > 0 )); then rm -f "${restored_opts[@]}"; fi
+              if (( ${#saved_opts[@]} > 0 )); then
+                for entry in "${saved_opts[@]}"; do
+                  ln -sfn "${entry#*|}" "${entry%%|*}"
+                done
+              fi
+              if (( ${#restored_kegs[@]} > 0 )); then rm -rf "${restored_kegs[@]}"; fi
+              rm -rf "$cache_dir"
+            fi
+          fi
+          if ! verify_ffmpeg; then
+            before=$(mktemp)
+            after=$(mktemp)
+            added=$(mktemp)
+            trap 'rm -f "$before" "$after" "$added"' EXIT
+            mkdir -p "$prefix/Cellar"
+            (cd "$prefix/Cellar" && find . -mindepth 2 -maxdepth 2 -type d) | LC_ALL=C sort > "$before"
+            brew install ffmpeg
+            hash -r
+            (cd "$prefix/Cellar" && find . -mindepth 2 -maxdepth 2 -type d) | LC_ALL=C sort > "$after"
+            comm -13 "$before" "$after" > "$added"
+            rm -rf "$cache_dir"
+            if [[ -s "$added" ]]; then
+              mkdir -p "$cache_dir/Cellar"
+              while IFS= read -r rel; do
+                rel=${rel#./}
+                formula=${rel%%/*}
+                version=${rel#*/}
+                mkdir -p "$cache_dir/Cellar/$formula"
+                cp -ac "$prefix/Cellar/$formula/$version" "$cache_dir/Cellar/$formula/$version" 2>/dev/null \
+                  || cp -a "$prefix/Cellar/$formula/$version" "$cache_dir/Cellar/$formula/$version"
+              done < "$added"
+            fi
+          fi
+          command -v ffmpeg ffprobe
+          ffmpeg -version >/dev/null
+          ffprobe -version >/dev/null
+      - name: Compute Windows ffmpeg cache key
+        if: runner.os == 'Windows'
+        id: windows-ffmpeg-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          month=$(date -u +%Y-%m)
+          echo "key=windows-ffmpeg-v1-${RUNNER_ARCH:-X64}-${month}" >> "$GITHUB_OUTPUT"
+      - name: Cache Windows ffmpeg binaries
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-bin
+          key: ${{ steps.windows-ffmpeg-key.outputs.key }}
       - name: Ensure ffmpeg on Windows
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            choco install -y ffmpeg
+          set -euo pipefail
+          cache_dir="$(cygpath -u "$RUNNER_TEMP")/ffmpeg-bin"
+          if [[ -f "$cache_dir/ffmpeg.exe" && -f "$cache_dir/ffprobe.exe" ]] \
+            && "$cache_dir/ffmpeg.exe" -version >/dev/null 2>&1 \
+            && "$cache_dir/ffprobe.exe" -version >/dev/null 2>&1; then
+            cygpath -w "$cache_dir" >> "$GITHUB_PATH"
+            export PATH="$cache_dir:$PATH"
+          else
+            rm -rf "$cache_dir"
+            if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+              choco install -y --no-progress ffmpeg
+            fi
+            choco_win="${ChocolateyInstall:-${CHOCOLATEYINSTALL:-C:/ProgramData/chocolatey}}"
+            choco_root=$(cygpath -u "$choco_win")
+            real_ffmpeg=$(find "$choco_root/lib/ffmpeg" -type f -name 'ffmpeg.exe' -print -quit 2>/dev/null || true)
+            if [[ -n "$real_ffmpeg" ]]; then
+              src_dir=$(dirname "$real_ffmpeg")
+              if [[ -f "$src_dir/ffprobe.exe" ]]; then
+                mkdir -p "$cache_dir"
+                cp "$src_dir/ffmpeg.exe" "$src_dir/ffprobe.exe" "$cache_dir/"
+                shopt -s nullglob
+                for dll in "$src_dir"/*.dll; do
+                  cp "$dll" "$cache_dir/"
+                done
+                shopt -u nullglob
+                if ! ("$cache_dir/ffmpeg.exe" -version >/dev/null 2>&1 && "$cache_dir/ffprobe.exe" -version >/dev/null 2>&1); then
+                  rm -rf "$cache_dir"
+                fi
+              fi
+            fi
           fi
+          command -v ffmpeg ffprobe
+          ffmpeg -version >/dev/null
+          ffprobe -version >/dev/null
       - uses: actions/download-artifact@v4
         with:
           name: transcribe-wheel
