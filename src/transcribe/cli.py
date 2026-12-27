@@ -1,255 +1,102 @@
-from __future__ import annotations
+"""The command. It checks the project rules and hands the file to the helper on WSL."""
 
 import argparse
+import hashlib
+import io
 import os
+import re
+import shutil
+import subprocess
 import sys
-from contextlib import ExitStack, suppress
-from functools import partial
-from typing import IO, TYPE_CHECKING
+import tempfile
+from pathlib import Path
+from typing import IO
 
-from . import LANGUAGES, package_version
+from . import Failure, config, exit_code
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-    from .config import Settings
-    from .media import Media
-    from .wire import Frame
-
-WAIT_EXIT_SECONDS = 20.0
-WAIT_CLOSE_SECONDS = 5.0
-WAIT_TERM_SECONDS = 60.0
+HELPER = {
+    "win32": ["wsl.exe", "--cd", "~", "--exec", ".local/bin/transcribe-host"],
+    "darwin": ["ssh", "wsl", ".local/bin/transcribe-host"],
+}.get(sys.platform, [sys.executable, "-I", "-m", "transcribe.host"])
+# The first thing that the helper writes. When WSL fails, wsl.exe writes why to stdout.
+GREETING = b"transcribe\n"
 
 
-class _VersionAction(argparse.Action):
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: object,
-        option_string: str | None = None,
-    ) -> None:
-        print(f"{parser.prog} {package_version()}")
-        parser.exit(0)
+def pages(text: str) -> str:
+    if not re.fullmatch(r"\d+(-\d+)?(,\d+(-\d+)?)*", text, re.ASCII):
+        raise argparse.ArgumentTypeError("use page numbers such as 2,5-8")
+    return text
 
 
-def helper_command(cfg: Settings, platform: str = sys.platform) -> list[str]:
-    if cfg.host == "local":
-        return [sys.executable, "-I", "-m", "transcribe.host"]
-    if platform == "win32":
-        return [
-            "wsl.exe",
-            "--distribution",
-            cfg.wsl_distribution,
-            "--cd",
-            "~",
-            "--exec",
-            ".local/bin/transcribe-host",
-        ]
-    return [
-        "ssh",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "wsl",
-        "~/.local/bin/transcribe-host",
-    ]
+def run() -> int:
+    parser = argparse.ArgumentParser(
+        prog="transcribe",
+        description="Write the text of a PDF, image or recording to stdout.",
+    )
+    parser.add_argument("--pages", type=pages, help="pages of a PDF, for example 2,5-8")
+    parser.add_argument("--lang", choices=["en", "es"], help="language of a recording")
+    parser.add_argument(
+        "--jsonl", action="store_true", help="one JSON record for each page or sentence"
+    )
+    parser.add_argument("file", metavar="FILE", help="the file, or - for stdin")
+    args = parser.parse_args()
+
+    options = []
+    if args.pages:
+        options += ["--pages", args.pages]
+    if args.lang:
+        options += ["--lang", args.lang]
+    if args.jsonl:
+        options += ["--jsonl"]
+
+    rules, _ = config.read()
+    if args.file == "-":
+        options += allow(config.allowed(rules, None))
+        with tempfile.TemporaryFile() as copy:
+            shutil.copyfileobj(sys.stdin.buffer, copy)
+            return ask(copy, options)
+    path = Path(args.file)
+    if not path.is_file():
+        raise Failure(f"there is no file {path}", 2)
+    options += allow(config.allowed(rules, path))
+    with path.open("rb") as file:
+        return ask(file, options)
 
 
-def snapshot(source: IO[bytes], path: Path) -> str:
-    import hashlib
+def allow(names: set[str] | None) -> list[str]:
+    return [] if names is None else ["--allow", ",".join(sorted(names))]
 
+
+def ask(file: IO[bytes], options: list[str]) -> int:
     digest = hashlib.sha256()
-    with path.open("xb") as out:
-        while chunk := source.read(1024 * 1024):
-            digest.update(chunk)
-            out.write(chunk)
-    if path.stat().st_size == 0:
-        from .model import Failure
-
-        raise Failure("empty input", 2)
-    return digest.hexdigest()
-
-
-def send_to_host(writer: IO[bytes], data: bytes | Frame, reader: IO[bytes]) -> None:
-    from .wire import send
-
-    try:
-        send(writer, data)
-    except OSError as exc:
-        from pydantic import ValidationError
-
-        from .model import Failure
-        from .wire import Error, message, receive
-
-        pending = None
-        with suppress(Failure, ValidationError, OSError):
-            pending = message.validate_json(receive(reader))
-        if isinstance(pending, Error):
-            raise Failure(pending.message, pending.code) from exc
-        raise Failure("helper closed its input", 75) from exc
-
-
-def exchange(source: Media, jsonl: bool, reader: IO[bytes], writer: IO[bytes]) -> None:
-    from . import render
-    from .model import Failure, Speech, validate_result
-    from .wire import Error, Need, message, receive, receive_hello
-
-    request = source.request
-    receive_hello(reader)
-    send_to_host(writer, request.model_dump_json(exclude_none=True).encode(), reader)
-    pages = set(request.pages)
-    for page in request.pages:
-        while True:
-            event = message.validate_json(receive(reader))
-            if isinstance(event, Error):
-                raise Failure(event.message, event.code)
-            if isinstance(event, Need):
-                if event.page not in pages:
-                    raise Failure("unexpected request for media")
-                pages.remove(event.page)
-                unit = f"page {event.page}" if request.kind == "pdf" else request.kind
-                print(
-                    f"transcribe: preparing {unit} for recognition",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                with source.payload(event.page) as data:
-                    send_to_host(writer, data, reader)
-                del data
-                continue
-            if event.page != page:
-                raise Failure("helper returned units out of order")
-            validate_result(request, event.result)
-            if isinstance(event.result, Speech):
-                for warning in event.result.warnings:
-                    print(f"transcribe: {warning}", file=sys.stderr)
-            output = render.render(
-                request,
-                page,
-                event.result,
-                jsonl,
-                is_white=partial(source.is_white, page),
-            ).encode("utf-8")
-            sys.stdout.buffer.write(output)
-            sys.stdout.buffer.flush()
-            send_to_host(writer, b"", reader)
-            break
-
-
-def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) -> None:
-    import subprocess
-    import tempfile
-    from pathlib import Path
-
-    from .config import settings
-    from .model import Failure
-
-    cfg = settings()
-    source = None if args.file == "-" else Path(args.file)
-    scope = cfg.scope(source)
-    with (
-        tempfile.TemporaryDirectory(
-            prefix="transcribe-", ignore_cleanup_errors=sys.platform == "win32"
-        ) as folder,
-        ExitStack() as resources,
-    ):
-        path = Path(folder) / "input"
-        if source is None:
-            digest = snapshot(sys.stdin.buffer, path)
-        else:
-            if not source.is_file():
-                raise Failure("expected an existing local file or '-' for stdin", 2)
-            with source.open("rb") as f:
-                digest = snapshot(f, path)
-        from . import media
-
-        prepared = resources.enter_context(
-            media.prepare(path, digest, args.pages, args.lang, scope)
-        )
-        launch = command if command is not None else helper_command(cfg)
+    file.seek(0)
+    while part := file.read(2**20):
+        digest.update(part)
+    file.seek(0)  # The helper reads the file from here, if it needs it.
+    command = [*HELPER, digest.hexdigest(), *options]
+    with subprocess.Popen(command, stdin=file, stdout=subprocess.PIPE) as helper:
+        assert isinstance(helper.stdout, io.BufferedReader)
         try:
-            p = subprocess.Popen(
-                launch,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                start_new_session=os.name == "posix",
-            )
-        except OSError as e:
-            raise Failure("cannot start the WSL helper", 75) from e
-        with p:
-            assert p.stdin is not None and p.stdout is not None
-            try:
-                exchange(prepared, args.jsonl, p.stdout, p.stdin)
-                try:
-                    code = p.wait(timeout=WAIT_EXIT_SECONDS)
-                except subprocess.TimeoutExpired:
-                    print(
-                        "transcribe: warning: WSL helper slow to close after output",
-                        file=sys.stderr,
-                    )
-                else:
-                    if code:
-                        print(
-                            f"transcribe: warning: WSL helper exited {code} after output",
-                            file=sys.stderr,
-                        )
-            finally:
-                p.stdout.close()
-                with suppress(OSError):
-                    p.stdin.close()
-                if p.poll() is None:
-                    try:
-                        p.wait(timeout=WAIT_CLOSE_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        p.terminate()
-                        try:
-                            p.wait(timeout=WAIT_TERM_SECONDS)
-                        except subprocess.TimeoutExpired:
-                            p.kill()
-                            p.wait(timeout=5)
+            first = helper.stdout.readline()
+            if first != GREETING:
+                said = (first + helper.stdout.read()).decode(errors="replace")
+                said = " ".join(said.replace("\0", "").split())
+                raise Failure(f"WSL does not answer. {said}", 75)
+            while text := helper.stdout.read1():
+                sys.stdout.buffer.write(text)
+                sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            # The reader, for example head, has enough.
+            helper.kill()
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return 1
+        except BaseException:
+            helper.kill()
+            raise
+    if helper.returncode not in (0, 1, 2, 75, 77):
+        raise Failure("the connection to WSL was lost", 75)
+    return helper.returncode
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Write a searchable transcript to stdout.", allow_abbrev=False
-    )
-    parser.add_argument(
-        "--version",
-        action=_VersionAction,
-        nargs=0,
-        help="show program's version number and exit",
-    )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--pages", metavar="RANGE", help="PDF pages, for example 2,5-8")
-    group.add_argument("--lang", choices=tuple(LANGUAGES), help="speech language")
-    parser.add_argument(
-        "--jsonl",
-        action="store_true",
-        help="emit versioned records with layout or word times",
-    )
-    parser.add_argument(
-        "file", metavar="FILE", help="one PDF, image, recording, or - for stdin"
-    )
-    args = parser.parse_args()
-    import subprocess
-
-    from pydantic import ValidationError
-
-    from .model import Failure
-
-    try:
-        transcribe(args)
-    except Failure as e:
-        print(f"transcribe: {e}", file=sys.stderr)
-        return e.code
-    except BrokenPipeError:
-        with open(os.devnull, "wb") as devnull:
-            os.dup2(devnull.fileno(), sys.stdout.fileno())
-        return 1
-    except KeyboardInterrupt:
-        return 130
-    except (OSError, ValidationError, subprocess.SubprocessError) as e:
-        print(f"transcribe: {e}", file=sys.stderr)
-        return 1
-    return 0
+    return exit_code(run)

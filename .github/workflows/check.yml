@@ -19,84 +19,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg jq ripgrep
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: ./check
 
-  windows:
-    name: Client-only (windows-latest)
-    runs-on: windows-latest
-    env:
-      FFMPEG_ARCHIVE: win64-clang-gpl.zip
-      FFMPEG_SHA256: b65dd5011a80b5abec08bd559489cf188217238c8e38b5bf553504c974f5694d
-    steps: &client-steps
+  # The command without the helper, and without the packages that only the helper needs.
+  client:
+    name: Client (${{ matrix.system }})
+    strategy:
+      matrix:
+        system: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.system }}
+    steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-      - name: Cache FFmpeg archive
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/ffmpeg-archive
-          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_SHA256 }}
-      - name: Install FFmpeg and FFprobe
-        shell: pwsh
-        working-directory: ${{ runner.temp }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $version = '8.1.3-2'
-          $asset = "jellyfin-ffmpeg_${version}_portable_$env:FFMPEG_ARCHIVE"
-          if (!(Test-Path ffmpeg-archive)) {
-            curl -fsSL --retry 3 "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v$version/$asset" -o ffmpeg-archive
-          }
-          if ((Get-FileHash ffmpeg-archive).Hash -ne $env:FFMPEG_SHA256) {
-            throw "SHA-256 mismatch for $asset"
-          }
-          New-Item -ItemType Directory ffmpeg-bin
-          tar -xf ffmpeg-archive -C ffmpeg-bin
-          ./ffmpeg-bin/ffmpeg -version
-          ./ffmpeg-bin/ffprobe -version
-          (Resolve-Path ffmpeg-bin).Path >> $env:GITHUB_PATH
-      - run: uv build --wheel
-      - name: Check the wheel with only its runtime dependencies
-        shell: bash
-        run: |
-          uv venv --python 3.12
-          uv export --locked --no-dev --no-emit-project --no-hashes -o dist/constraints.txt
-          uv pip install -c dist/constraints.txt dist/transcribe_filter-*.whl
-          uv run --no-sync python -I -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('modal') is not None)"
-          uv run --no-sync transcribe --version
-      - name: Install locked test dependencies and the wheel
-        shell: bash
-        run: |
-          uv sync --locked --no-install-project
-          uv pip install --no-deps dist/transcribe_filter-*.whl
-          uv run --no-sync python -I -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('modal') is not None)"
-      - name: Run client-only unit, eval, and media tests
-        shell: bash
-        run: uv run --no-sync pytest tests/unit tests/eval tests/integration/test_media.py -q
+      - run: uv run --locked pytest --noconftest tests/test_command.py tests/test_rules.py
 
-  macos:
-    name: Client-only (macos-latest)
-    runs-on: macos-latest
-    env:
-      FFMPEG_ARCHIVE: macarm64-gpl.tar.xz
-      FFMPEG_SHA256: d898cc819e7c4e9219d6410ddbdaada0838f14bec6ff89e283639915394cb43f
-    steps: *client-steps
-
-  # Branch rulesets require this single aggregator job by name (`Check`).
-  # `always()` ensures a cancelled or skipped upstream job still fails `Check`.
+  # The branch rules on GitHub require this job by its name.
   check:
     name: Check
     if: ${{ always() }}
-    needs: [linux, windows, macos]
+    needs: [linux, client]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every job to pass
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
-          jq -e 'keys == ["linux", "macos", "windows"]
-            and all(.[]; .result == "success")' <<< "$RESULTS"
+      - run: test "${{ join(needs.*.result, ' ') }}" = "success success"

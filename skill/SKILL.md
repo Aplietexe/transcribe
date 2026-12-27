@@ -1,68 +1,33 @@
 ---
 name: transcribe
-description: Transcribe PDFs, scanned images, audio, and video to searchable Markdown or JSONL with the `transcribe` CLI. Use whenever an agent needs text from PDFs, scans, screenshots, recordings, or lectures on wsl, pc, or mac, or needs help with transcribe flags, project rules, shared cache reuse, or exit codes.
+description: Transcribe PDFs, scanned images, audio, and video to searchable Markdown or JSONL with the `transcribe` CLI. Use whenever an agent needs text from PDFs, scans, screenshots, recordings, or lectures on wsl, pc, or mac, or needs help with transcribe flags, project rules, saved results, or exit codes.
 ---
 
 # Transcribe
 
-`transcribe` is installed on `PATH` on `wsl`, `pc`, and `mac`. It reads one PDF, image (JPEG, PNG, TIFF, or WebP), audio file, or video file and writes Markdown or JSONL to stdout. Progress lines and errors go to stderr.
-
-Use `transcribe` directly whenever you need searchable text from a document or recording. You do not need to write custom OCR or Whisper scripts, pick a GPU backend, or check whether another agent already processed the same file.
-
-## Common commands
+`transcribe` is installed on `wsl`, `pc` and `mac`. It reads one PDF, image, recording or video and writes its text to stdout. It picks the GPU, stays free, and reuses what any agent on any of the computers has transcribed before.
 
 ```sh
 transcribe book.pdf > book.md
 transcribe --pages 1-5,12 book.pdf | rg 'theorem'
-transcribe --jsonl --pages 2,4-6 book.pdf | jq .
+transcribe --jsonl book.pdf | jq .
 transcribe --lang es lecture.mp4 > lecture.txt
-transcribe --jsonl - < scan.png
-transcribe --version
+transcribe - < scan.png
 ```
 
-Page numbers start at 1 and ranges include both ends. Pages print once in ascending source order, including headings for blank pages. Audio and video transcription handles English and Spanish, keeps the recording timestamps, and reads the default audio track. Pass `--lang es` or `--lang en` when a short clip or an accent throws off automatic language detection. Changing `--lang` runs a separate pass and stores a separate cache entry.
+- **Pages** start at 1. They come out once, in order, each under a `## Page N` heading.
+- **Speech** can be English or Spanish. Add `--lang es` or `--lang en` if a short clip or an accent is taken for the other language.
+- **The first run after a pause can take several minutes** while the model starts. Do not stop it after one minute. If it was stopped, run the same command again: it picks up the work that is already running.
+- **Check the exit code before you use the file.** After an error, the output holds only the pages before it.
 
-A run can write a valid prefix to stdout before failing on a later page. When updating an existing output file, write to a temporary file in the same directory and rename it after exit 0.
+| Exit | Meaning | What to do |
+|---|---|---|
+| 0 | Complete | Use the output |
+| 1 | Failed | Read stderr and run it again once |
+| 2 | Wrong input or options | Correct the command or the file |
+| 75 | WSL, Modal or free credit not available now | Try again later |
+| 77 | Not allowed | Read stderr. A project rule forbids it, or the owner has to look at the Modal account |
 
-```sh
-tmp=$(mktemp ./notes.md.XXXXXX) || exit 1
-if transcribe notes.pdf > "$tmp"; then
-    mv "$tmp" notes.md
-else
-    rc=$?
-    rm -f "$tmp"
-    exit "$rc"
-fi
-```
+Some projects forbid `transcribe` or limit it. It finds their rules by the path of the file and the current folder. With `-` it does not know the path, so run it from inside the project.
 
-## Shared cache and timing
-
-The client needs temporary disk space for a copy of the input. On an audio or video cache miss, it also stores about 120 MB of FLAC audio per hour of recording until the transfer finishes.
-
-`transcribe` dispatches work through `~/.local/bin/transcribe-host` on WSL (`wsl.exe` from `pc`, `ssh -T` from `mac`) and stores raw results in `~/.cache/transcribe` on WSL.
-
-Speech requires a FLAC-capable client, WSL helper, and worker. The client sends lossless 16 kHz mono 16-bit FLAC. Recordings can have any length. Speech cache entries from the raw PCM version no longer match, so the next run needs credit.
-
-The cache is keyed by file bytes, page number, language, model revision, inference settings, and the workspaces allowed for that folder. Renaming or copying a file reuses the cached result. Requesting `--jsonl` after Markdown, or requesting a subset or superset of pages, skips GPU work for pages already stored. If two agents request overlapping pages at the same time, the second waits on the file lock and receives the first agent's result once the first run finishes.
-
-A full cache hit needs WSL access and makes zero calls to Modal. If Modal cannot be reached, the helper returns exit 75 before submitting that work.
-
-On a cache miss, Modal can restore the loaded model from a GPU memory snapshot. A full startup can still take several minutes for OCR or about a minute for speech, especially after a deploy. Allow time for a full startup and do not kill and retry a command after a minute. A long recording or book takes as long as it needs, and the command waits for it.
-
-## Safety, project rules, and billing
-
-Two Modal workspaces are configured on WSL, each with a `$0` monthly out-of-pocket spend limit and a `$30` monthly Starter credit grant. Before submitting new work, `transcribe-host` checks workspace identity and remaining credit. It refuses if any billed amount appears, and passes over a workspace without free credit.
-
-For everyday work, only run `transcribe` on files or stdin. Do not edit `~/.config/transcribe/config.toml` or `~/.modal.toml`, and do not deploy Modal workers unless the user asks.
-
-`[[rule]]` entries in `~/.config/transcribe/config.toml` can restrict which workspaces a folder is allowed to use (or set `allow = []` to block automatic runs in that folder). `transcribe` intersects the rules for the input path, its resolved symlink path, and the current working directory. Stdin (`-`) has no input path, so when piping a file from a restricted project, run `transcribe` from inside that project directory.
-
-Never delete `.lock` files under `~/.cache/transcribe`. If a submission fails with an uncertain outcome, `transcribe-host` leaves a pending marker in `~/.cache/transcribe` without a Modal call ID and will not resubmit that cache key automatically, to prevent duplicate GPU runs. Do not delete that pending file. Report the cache key and workspace printed on stderr to the user.
-
-## Exit codes
-
-- `0` means that the full output was written to stdout.
-- `1` means that processing failed or a submission outcome was uncertain. Read stderr. If stderr shows a saved Modal call ID, rerunning the exact command fetches the finished result without submitting a second job.
-- `2` means invalid flags, a missing file, unsupported media, or empty input. Fix the command or input.
-- `75` means that WSL, Modal capacity, network access, or Starter credit is temporarily unavailable. Check WSL reachability or retry later.
-- `77` means that authorization, project rules, workspace identity, or a billed amount blocked the run. Check the `[[rule]]` entries in `~/.config/transcribe/config.toml` or ask the user to look at the Modal billing page.
+Do not change `~/.config/transcribe`, `~/.modal.toml` or `~/.cache/transcribe`, and do not deploy workers, unless the owner asks.

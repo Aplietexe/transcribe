@@ -1,96 +1,57 @@
+"""The configuration, and what its project rules say about a file."""
+
 import os
-import re
-import sys
 import tomllib
-import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field
-
-from .model import Distro, Failure, Record, Token, exact_int
-
-_WSL_DRIVE = re.compile(r"^/mnt/[a-zA-Z](?:/|$)")
+from . import Failure
 
 
-def canonical(path: Path) -> Path:
-    text = unicodedata.normalize("NFC", str(path))
-    if sys.platform in ("darwin", "win32") or _WSL_DRIVE.match(text):
-        text = text.casefold()
-    return Path(text)
-
-
-def config_path() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base) / "transcribe/config.toml"
-
-
-def cache_root() -> Path:
-    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "transcribe"
-
-
-class Rule(Record):
+@dataclass(frozen=True)
+class Rule:
     path: str
-    allow: list[Token]
+    allow: list[str]
 
 
-class Workspace(Record):
-    profile: Token
-    name: Token
-    spend_limit: Annotated[Literal[0], BeforeValidator(exact_int)]
-    grant: Annotated[Literal[30], BeforeValidator(exact_int)]
+@dataclass(frozen=True)
+class Workspace:
+    profile: str
+    name: str
 
 
-class Settings(Record):
-    host: Literal["local", "wsl"] = (
-        "wsl" if sys.platform in ("win32", "darwin") else "local"
-    )
-    wsl_distribution: Distro = "Ubuntu"
-    rule: list[Rule] = Field(default_factory=list)
-    workspace: list[Workspace] = Field(default_factory=list)
-
-    def scope(self, source: Path | None) -> tuple[str, ...] | None:
-        paths = [Path.cwd()]
-        if source is not None:
-            paths.extend((Path(os.path.abspath(source)), source.resolve()))
-        candidates = [canonical(path) for path in paths]
-        allowed = None
-        for rule in self.rule:
-            try:
-                root = Path(rule.path).expanduser()
-                if not root.is_absolute() or "\0" in rule.path:
-                    raise Failure("policy paths must be absolute and NUL-free", 77)
-                resolved = root.resolve()
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise Failure("cannot resolve project policy path", 77) from exc
-            roots = canonical(root), canonical(resolved)
-            if any(path.is_relative_to(base) for path in candidates for base in roots):
-                allowed = (
-                    set(rule.allow)
-                    if allowed is None
-                    else allowed.intersection(rule.allow)
-                )
-        if allowed is None:
-            return None
-        if not allowed:
-            raise Failure("project policy forbids automatic transcription", 77)
-        return tuple(sorted(allowed))
-
-
-def settings() -> Settings:
-    path = config_path()
+def read() -> tuple[list[Rule], list[Workspace]]:
+    path = Path.home() / ".config/transcribe/config.toml"
     try:
-        with path.open("rb") as f:
-            config = Settings.model_validate(tomllib.load(f))
-        if len({w.name for w in config.workspace}) != len(config.workspace):
-            raise Failure("duplicate workspace name", 77)
-        if len({w.profile for w in config.workspace}) != len(config.workspace):
-            raise Failure("duplicate workspace profile", 77)
-        return config
-    except FileNotFoundError as exc:
-        if sys.platform in ("win32", "darwin"):
-            raise Failure(f"missing remote client policy at {path}", 77) from exc
-        return Settings()
-    except (OSError, ValueError) as exc:
-        raise Failure(f"invalid configuration at {path}", 77) from exc
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        rules = [Rule(**rule) for rule in config.pop("rule", [])]
+        workspaces = [
+            Workspace(**workspace) for workspace in config.pop("workspace", [])
+        ]
+    except FileNotFoundError:
+        return [], []
+    except (TypeError, ValueError) as error:
+        raise Failure(f"{path}: {error}") from error
+    if config:
+        raise Failure(f"{path}: unknown setting {next(iter(config))!r}")
+    for rule in rules:
+        if not Path(rule.path).expanduser().is_absolute():
+            raise Failure(f"{path}: {rule.path!r} is not a whole path")
+    return rules, workspaces
+
+
+def allowed(rules: list[Rule], file: Path | None) -> set[str] | None:
+    """The workspaces that the rules leave for a file, or None when no rule applies."""
+    places = [Path.cwd()]
+    if file is not None:
+        places += [Path(os.path.abspath(file)), file.resolve()]
+    folders = {folder for place in places for folder in (place, *place.parents)}
+    names = None
+    for rule in rules:
+        root = Path(rule.path).expanduser()
+        # The system says which folder a path means, however it is spelled.
+        if root.exists() and any(root.samefile(folder) for folder in folders):
+            names = set(rule.allow) if names is None else names & set(rule.allow)
+    if names is not None and not names:
+        raise Failure("a project rule forbids transcribing this", 77)
+    return names

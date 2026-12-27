@@ -1,193 +1,174 @@
-import asyncio
+"""The helper on WSL. It keeps the saved text and gets the rest recognized."""
+
+import argparse
+import fcntl
+import hashlib
+import json
 import os
-import signal
+import shutil
 import sys
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout, suppress
-from typing import IO, Protocol
+import tempfile
+import uuid
+from collections import deque
+from collections.abc import Iterator
+from functools import cached_property
+from itertools import islice
+from pathlib import Path
+from typing import IO, NamedTuple
 
-from . import package_version
-from .billing import Account, Router
-from .cache import Cache
-from .config import Workspace, cache_root, config_path, settings
-from .model import APP, Failure, Request
-from .wire import Done, Error, Hello, Need, receive, send, send_hello
+from . import RECOGNIZER, Failure, config, exit_code, media, text
+from .cli import GREETING
+from .remote import Lost, Remote
 
-
-class Endpoint(Protocol):
-    async def media(self, page: int) -> bytes: ...
-    async def emit(self, done: Done) -> None: ...
-
-
-class Channel:
-    def __init__(self, reader: IO[bytes], writer: IO[bytes]):
-        self.reader = reader
-        self.writer = writer
-        self.lock = asyncio.Lock()
-
-    async def media(self, page: int) -> bytes:
-        send(self.writer, Need(page=page).model_dump_json().encode())
-        data = await asyncio.to_thread(receive, self.reader)
-        if not data:
-            raise Failure("missing input media", 2)
-        return data
-
-    async def emit(self, done: Done) -> None:
-        async with self.lock:
-            send(self.writer, done.model_dump_json().encode())
-            await asyncio.to_thread(receive, self.reader)
+# One batch at work and the next one waiting, so that the model never waits for pages.
+AT_ONCE = 8
 
 
-async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
-    pages = iter(request.pages)
-    tasks = {}
+class Unit(NamedTuple):
+    """What the model reads in one go: a page, an image or a recording."""
 
-    def start():
-        page = next(pages, None)
-        if page is not None:
-            tasks[page] = asyncio.create_task(
-                cache.recognize(request, page, channel.media)
-            )
-
-    for _ in range(4):
-        start()
-    try:
-        for page in request.pages:
-            try:
-                result = await tasks.pop(page)
-            except Failure as e:
-                raise Failure(f"unit {page}: {e}", e.code) from e
-            await channel.emit(Done(page=page, result=result))
-            if not any(
-                t.done() and not t.cancelled() and t.exception() for t in tasks.values()
-            ):
-                start()
-    finally:
-        for task in tasks.values():
-            task.cancel()
-        await asyncio.gather(*tasks.values(), return_exceptions=True)
+    name: str
+    page: int | None = None
+    lang: str | None = None
 
 
-async def connect_modal(
-    route: Workspace, lifetime: AsyncExitStack, *, app_name: str = APP
-) -> Account:
-    from grpclib.exceptions import GRPCError
+class Call(NamedTuple):
+    number: str
+    ours: bool
 
-    # Modal 1.7.1 reads profiles and configures logging at import. Its InvalidError
-    # inherits from GRPCError, and JSON logging loads an optional dependency.
-    with redirect_stdout(sys.stderr):
+
+class Document:
+    """One file, known by its digest, with everything that is saved about it."""
+
+    def __init__(self, digest: str, source: IO[bytes], temporary: Path, remote: Remote):
+        self.digest = digest
+        self.source = source
+        self.temporary = temporary
+        self.remote = remote
+        self.folder = Path.home() / ".cache/transcribe" / RECOGNIZER / digest
+        self.folder.mkdir(parents=True, exist_ok=True)
+
+    @cached_property
+    def file(self) -> Path:
+        """The file itself. It is only sent here when something is not saved yet."""
+        path = self.temporary / "input"
+        with path.open("w+b") as copy:
+            shutil.copyfileobj(self.source, copy)
+            copy.seek(0)
+            if hashlib.file_digest(copy, "sha256").hexdigest() != self.digest:
+                raise Failure("the file did not arrive whole, or changed on the way")
+        return path
+
+    def save(self, name: str, value: dict) -> dict:
+        new = self.folder / f"{name}.{uuid.uuid4()}"
+        new.write_text(json.dumps(value))
+        os.replace(new, self.folder / f"{name}.json")
+        return value
+
+    def saved(self, name: str) -> dict | None:
         try:
-            from .provider import ModalAccount
-        except (GRPCError, TypeError, ValueError, ModuleNotFoundError) as exc:
-            if isinstance(exc, ModuleNotFoundError) and exc.name != "pythonjsonlogger":
-                raise
-            raise Failure(
-                f"could not initialize Modal ({type(exc).__name__})", 77
-            ) from exc
-    return await ModalAccount.connect(route, lifetime, app_name=app_name)
+            return json.loads((self.folder / f"{name}.json").read_text())
+        except FileNotFoundError:
+            return None
 
+    @cached_property
+    def about(self) -> dict:
+        return self.saved("about") or self.save("about", media.identify(self.file))
 
-@asynccontextmanager
-async def account_lifetime(
-    *, require_clean_close: bool
-) -> AsyncGenerator[AsyncExitStack]:
-    lifetime = AsyncExitStack()
-    try:
-        yield lifetime
-    except BaseException:
-        require_clean_close = False
-        raise
-    finally:
+    def start(self, unit: Unit, failed: str = "") -> Call | None:
+        """Get a unit on its way, unless it is saved or already at Modal."""
+        if (self.folder / f"{unit.name}.json").exists():
+            return None
+        with (self.folder / f"{unit.name}.call").open("a+") as record:
+            # Whoever asks at the same time waits here, and then finds the call.
+            fcntl.flock(record, fcntl.LOCK_EX)
+            record.seek(0)
+            known = record.read()
+            if known and known != failed:
+                return Call(known, ours=False)
+            data = media.prepare(self.file, self.about["kind"], unit.page)
+            if data is None:
+                self.save(unit.name, {"html": ""})
+                return None
+            number = self.remote.submit(self.about["kind"], data, unit.lang)
+            record.truncate(0)
+            record.write(number)
+            return Call(number, ours=True)
+
+    def finish(self, unit: Unit, call: Call | None) -> dict:
+        if call is None:
+            reply = self.saved(unit.name)
+            assert reply is not None
+            return reply
         try:
-            await lifetime.aclose()
-        except Exception as exc:
-            if require_clean_close:
-                raise
-            print(
-                f"transcribe: account teardown warning ({type(exc).__name__})",
-                file=sys.stderr,
-            )
+            reply = self.remote.fetch(call.number)
+        except Lost as lost:
+            if call.ours:
+                raise Failure(f"{unit.name}: {lost}") from lost
+            # Another command sent it, perhaps long ago.
+            return self.finish(unit, self.start(unit, failed=call.number))
+        return self.save(unit.name, reply)
+
+    def read(self, units: list[Unit]) -> Iterator[tuple[Unit, dict]]:
+        left = iter(units)
+        ahead: deque[tuple[Unit, Call | None]] = deque()
+        for unit in units:
+            for following in islice(left, AT_ONCE - len(ahead)):
+                ahead.append((following, self.start(following)))
+            _, call = ahead.popleft()
+            yield unit, self.finish(unit, call)
 
 
-async def serve(
-    reader: IO[bytes],
-    writer: IO[bytes],
-    *,
-    connect_factory: Callable[[Workspace, AsyncExitStack], Awaitable[Account]]
-    | None = None,
-    signals: tuple[signal.Signals, ...] = (),
-) -> None:
-    session = asyncio.current_task()
-    assert session is not None
-    # The initial request read blocks the event loop. There is no work to drain yet.
-    for signum in signals:
-        signal.signal(signum, signal.default_int_handler)
-    root = cache_root()
-    hello = Hello(
-        version=package_version(),
-        cache_root=str(root),
-        config_path=str(config_path()),
-    )
-    send_hello(writer, hello)
-    channel = Channel(reader, writer)
+def select(pages: str | None, count: int) -> list[Unit]:
+    chosen: set[int] = set()
+    for part in (pages or f"1-{count}").split(","):
+        first, _, last = part.partition("-")
+        span = range(int(first), int(last or first) + 1)
+        if not 1 <= span.start < span.stop <= count + 1:
+            raise Failure(f"no pages {part}: the PDF has pages 1 to {count}", 2)
+        chosen.update(span)
+    return [Unit(f"page {page}", page) for page in sorted(chosen)]
 
-    async def handle() -> None:
-        request = Request.model_validate_json(receive(reader))
-        for signum in signals:
-            asyncio.get_running_loop().add_signal_handler(signum, session.cancel)
-        if request.scope == ():
-            raise Failure("project forbids automatic transcription", 77)
-        async with account_lifetime(require_clean_close=False) as lifetime:
 
-            async def connect(route: Workspace) -> Account:
-                return await (connect_factory or connect_modal)(route, lifetime)
-
-            router = Router(settings().workspace, connect)
-            await run(request, Cache(root, router, channel.lock), channel)
-
-    inner = asyncio.create_task(handle())
-    drain = asyncio.gather(inner, return_exceptions=True)
-    try:
-        (outcome,) = await asyncio.shield(drain)
-    except asyncio.CancelledError:
-        inner.cancel()
-        # asyncio.run cancels even shielded receipt writes when the session exits.
-        while not drain.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(drain)
-        raise
-    if outcome is None:
-        return
-    if isinstance(outcome, Failure):
-        error = Error(message=str(outcome), code=outcome.code)
-    elif isinstance(outcome, BrokenPipeError):
-        raise outcome
-    elif isinstance(outcome, Exception):
-        error = Error(message=f"helper failure ({type(outcome).__name__})", code=1)
-    else:
-        raise outcome
-    send(writer, error.model_dump_json().encode())
+def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("digest")
+    parser.add_argument("--allow", type=lambda names: names.split(","))
+    parser.add_argument("--pages")
+    parser.add_argument("--lang")
+    parser.add_argument("--jsonl", action="store_true")
+    args = parser.parse_args(arguments)
+    _, workspaces = config.read()
+    if args.allow is not None:
+        workspaces = [w for w in workspaces if w.name in args.allow]
+    with tempfile.TemporaryDirectory() as temporary:
+        remote = Remote(workspaces)
+        document = Document(args.digest, source, Path(temporary), remote)
+        kind = document.about["kind"]
+        if args.pages and kind != "pdf":
+            raise Failure("--pages is only for PDFs", 2)
+        if args.lang and kind != "recording":
+            raise Failure("--lang is only for recordings", 2)
+        if kind == "pdf":
+            units = select(args.pages, document.about["pages"])
+        elif kind == "image":
+            units = [Unit("image")]
+        else:
+            units = [Unit(f"speech {args.lang or 'auto'}", lang=args.lang)]
+        for unit, reply in document.read(units):
+            if kind == "recording":
+                written = text.speech(reply, args.jsonl)
+            else:
+                written = text.document(reply, unit.page, args.jsonl)
+            output.write(written.encode())
+            output.flush()
+    return 0
 
 
 def main() -> int:
-    os.umask(0o077)
-    for variable in tuple(os.environ):
-        if variable.startswith("MODAL_"):
-            del os.environ[variable]
-    try:
-        asyncio.run(
-            serve(
-                sys.stdin.buffer,
-                sys.stdout.buffer,
-                signals=(signal.SIGTERM, signal.SIGHUP, signal.SIGINT),
-            )
-        )
-    except (BrokenPipeError, KeyboardInterrupt, asyncio.CancelledError):
-        # A signal can interrupt cleanup after a failed write but before it surfaces.
-        with open(os.devnull, "wb") as devnull:
-            os.dup2(devnull.fileno(), sys.stdout.fileno())
-        return 1
-    return 0
+    sys.stdout.buffer.write(GREETING)
+    sys.stdout.buffer.flush()
+    return exit_code(lambda: serve(sys.argv[1:], sys.stdin.buffer, sys.stdout.buffer))
 
 
 if __name__ == "__main__":

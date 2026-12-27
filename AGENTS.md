@@ -43,14 +43,16 @@ Whoever asks for code or a test says why the answers before it do not fit. Whoev
 
 | When | Command | Time |
 |---|---|---|
-| After an edit | `./check tests/unit`, or the tests that fit | A few seconds |
+| After an edit | `./check tests/test_text.py`, or the tests that fit | A few seconds |
 | Before a review, and in CI | `./check` | Under half a minute |
+| After a change to the text | `TRANSCRIBE_PAGES=~/code/books/.ocr_benchmark/ocr-2026-11-28-b ./check tests/test_text.py`, and `-d` | Under a minute |
+| After a change to the sharing | `HISTORIES=200 ./check tests/test_sharing.py` | A minute or two |
 | To try it yourself | `scripts/try.py 'transcribe FILE; …'` | |
-| After a deployment | `tests/live`, with real workers and credit | Minutes |
+| After a deployment | `uv run --locked --extra host pytest -n 4 tests/live.py`, with real workers and credit | Minutes |
 
 The times are goals. If a new check makes a command slower than this, make the check faster before you move it to a later row.
 
-In `scripts/try.py`, `transcribe` is your version, with its own home folder and a stand-in for Modal. The checks run on this computer. If something heavier is needed, use the `heaven` skill, and leave logins, recordings, personal documents and saved results here.
+In `scripts/try.py`, `transcribe` is your version, with its own home folder and a stand-in for Modal. The checks run on this computer, and CI tries the command on Windows and a Mac too. If something heavier is needed, use the `heaven` skill, and leave logins, recordings, personal documents and saved results here.
 
 ## Order of work
 
@@ -64,4 +66,4 @@ In `scripts/try.py`, `transcribe` is your version, with its own home folder and 
 - Deploy workers, use Modal credit, or change `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe` or the installed `transcribe`.
 - Push to `main`, or merge past a failing `Check`.
 
-Stop only processes that you started, by their number, because other agents run `transcribe` on the same computer. Use `uv`, never `pip`. Keep `modal` in the `host` extra, because the Windows and Mac clients run without it. Fix what Ruff and ty report instead of silencing it.
+Stop only processes that you started, by their number, because other agents run `transcribe` on the same computer. Use `uv`, never `pip`. The clients on Windows and the Mac have no other packages, so whatever the helper needs goes in the `host` extra. Fix what Ruff and ty report instead of silencing it.
