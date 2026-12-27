@@ -37,7 +37,6 @@ def main():
         save_all=True,
         append_images=pages[1:],
     )
-    pages[3].save(args.directory / "image.png")
     samples = {
         "es": (
             "Mónica",
