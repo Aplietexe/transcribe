@@ -294,9 +294,8 @@ const buildVerifyCommand = (
 ): string => {
   if (tier === "tier3") return "scripts/vm --extended";
   if (tier !== "tier2") return "scripts/vm --fast";
-  return !needsFullFallback && features.length > 0
-    ? features.map((f) => `scripts/vm --feature ${f}`).join(" && ")
-    : "scripts/vm --full";
+  if (!needsFullFallback && features.length === 1) return `scripts/vm --feature ${features[0]}`;
+  return features.includes("eval-and-mutants") ? "scripts/vm --extended" : "scripts/vm --full";
 };
 
 const GOVERNANCE_BASENAME_GLOBS = Array.from(GOVERNANCE_BASENAMES, (name) => `**/${name}`);
