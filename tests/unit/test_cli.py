@@ -132,6 +132,44 @@ def test_duplicate_need_for_same_page_is_rejected(tmp_path):
         exchange(req, path, False, incoming, io.BytesIO())
 
 
+def test_exchange_with_source_memoizes_is_white_on_picture_only_pdf(
+    tmp_path, capsysbinary, monkeypatch
+):
+    import pypdfium2 as pdfium
+
+    from transcribe import media
+
+    pdf_path = tmp_path / "two.pdf"
+    pages = [Image.new("RGB", (32, 32), "red"), Image.new("RGB", (32, 32), "white")]
+    pages[0].save(pdf_path, "PDF", save_all=True, append_images=pages[1:])
+
+    render_calls = 0
+    orig_render = pdfium.PdfPage.render
+
+    def counting_render(self, *args, **kwargs):
+        nonlocal render_calls
+        render_calls += 1
+        return orig_render(self, *args, **kwargs)
+
+    monkeypatch.setattr(pdfium.PdfPage, "render", counting_render)
+
+    pic = '<div data-label="Image"><img alt="Blank"/>A blank white page</div>'
+    incoming = replies(
+        {"kind": "need", "page": 1},
+        {"page": 1, "result": {"width": 32, "height": 32, "html": pic}},
+        {"kind": "need", "page": 2},
+        {"page": 2, "result": {"width": 32, "height": 32, "html": pic}},
+    )
+    output = io.BytesIO()
+    with media.open_source(pdf_path) as src:
+        req = src.prepare("4" * 64, None, None, None)
+        exchange(req, pdf_path, False, incoming, output, source=src)
+    assert render_calls == 2  # rendered once per page in payload(), zero re-renders!
+    text = capsysbinary.readouterr().out.decode()
+    left, right = text.split("## Page 2")
+    assert "blank white page" in left and not right.strip()
+
+
 def test_send_to_host_surfaces_queued_error_over_broken_pipe():
     class BrokenWriter(io.BytesIO):
         def write(self, b):

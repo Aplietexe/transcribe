@@ -556,3 +556,385 @@ def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monke
     with pytest.raises(Failure, match="not installed") as err:
         prepare(webm, DIGEST, None, None, None)
     assert err.value.code == 1
+
+
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(data, zlib.crc32(kind)) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+
+def test_pdf_is_white_fast_path_memoization_and_fallbacks(tmp_path, monkeypatch):
+    import pypdfium2.raw as pdfium_c
+
+    from transcribe import media
+
+    # 1. Truly empty PDF page -> CountObjects==0 & AnnotCount==0 skips render completely
+    empty_pdf = tmp_path / "empty.pdf"
+    doc = pdfium.PdfDocument.new()
+    doc.new_page(612, 792).close()
+    doc.save(empty_pdf)
+    doc.close()
+
+    render_calls = 0
+    orig_render = pdfium.PdfPage.render
+
+    def counting_render(self, *args, **kwargs):
+        nonlocal render_calls
+        render_calls += 1
+        return orig_render(self, *args, **kwargs)
+
+    monkeypatch.setattr(pdfium.PdfPage, "render", counting_render)
+
+    req_empty = prepare(empty_pdf, DIGEST, None, None, None)
+    assert media.is_white(empty_pdf, req_empty, 1) is True
+    assert render_calls == 0
+
+    # 2. Empty page with a colored annotation MUST fall back to render and return False
+    annot_pdf = tmp_path / "annot.pdf"
+    doc = pdfium.PdfDocument.new()
+    pg = doc.new_page(612, 792)
+    annot = pdfium_c.FPDFPage_CreateAnnot(pg.raw, pdfium_c.FPDF_ANNOT_SQUARE)
+    pdfium_c.FPDFAnnot_SetRect(annot, pdfium_c.FS_RECTF(100, 100, 200, 200))
+    pdfium_c.FPDFAnnot_SetColor(
+        annot, pdfium_c.FPDFANNOT_COLORTYPE_InteriorColor, 255, 0, 0, 255
+    )
+    pdfium_c.FPDFPage_CloseAnnot(annot)
+    pg.close()
+    doc.save(annot_pdf)
+    doc.close()
+
+    req_annot = prepare(annot_pdf, DIGEST, None, None, None)
+    assert media.is_white(annot_pdf, req_annot, 1) is False
+    assert render_calls == 1
+
+    # 3. Single dark mark at bottom-right corner on white page -> False
+    dot_img = Image.new("RGB", (60, 60), "white")
+    dot_img.putpixel((59, 59), (0, 0, 0))
+    dot_pdf = tmp_path / "dot.pdf"
+    dot_img.save(dot_pdf, "PDF", resolution=72)
+    req_dot = prepare(dot_pdf, DIGEST, None, None, None)
+    assert media.is_white(dot_pdf, req_dot, 1) is False
+
+    # Single off-by-1 pixel (254, 255, 255) on lossless PNG -> False
+    dot_png_img = Image.new("RGB", (60, 60), "white")
+    dot_png_img.putpixel((59, 59), (254, 255, 255))
+    dot_png = tmp_path / "dot.png"
+    dot_png_img.save(dot_png, "PNG")
+    req_dot_png = prepare(dot_png, DIGEST, None, None, None)
+    assert media.is_white(dot_png, req_dot_png, 1) is False
+
+    # 4. Source keeps one PdfDocument open and memoizes is_white from payload()
+    mixed_pdf = tmp_path / "mixed.pdf"
+    pages = [
+        Image.new("RGB", (40, 40), RED),
+        Image.new("RGB", (40, 40), "white"),
+    ]
+    pages[0].save(
+        mixed_pdf, "PDF", save_all=True, append_images=pages[1:], resolution=72
+    )
+    open_calls = 0
+    orig_open = media.open_pdf
+
+    def counting_open(path: Path):
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(path)
+
+    monkeypatch.setattr(media, "open_pdf", counting_open)
+    render_calls = 0
+    with media.open_source(mixed_pdf) as src:
+        req = src.prepare(DIGEST, None, None, None)
+        assert len(src.payload(req, 1)) > 0
+        assert len(src.payload(req, 2)) > 0
+        assert render_calls == 2
+        assert src.is_white(req, 1) is False
+        assert src.is_white(req, 2) is True
+        assert render_calls == 2  # zero re-renders after payload()!
+        assert open_calls == 1  # single open_pdf for entire session!
+    assert src._pdf is None
+
+
+def test_rgb_png_passthrough_and_adversarial_fallbacks(tmp_path, monkeypatch):
+    from transcribe import media
+
+    # 1. Compliant RGB PNG (plain, with icc_profile, and with EXIF orientation 1) passes through verbatim
+    plain = tmp_path / "plain.png"
+    Image.new("RGB", (32, 24), RED).save(plain, "PNG", compress_level=1)
+    req_plain = prepare(plain, DIGEST, None, None, None)
+    assert payload(plain, req_plain, 1) == plain.read_bytes()
+
+    icc = tmp_path / "icc.png"
+    Image.new("RGB", (32, 24), BLUE).save(
+        icc, "PNG", icc_profile=b"fake-icc-profile-bytes"
+    )
+    req_icc = prepare(icc, DIGEST, None, None, None)
+    assert payload(icc, req_icc, 1) == icc.read_bytes()
+
+    exif_id = Image.Exif()
+    exif_id[0x0112] = 1
+    orient1 = tmp_path / "orient1.png"
+    Image.new("RGB", (32, 24), LIME).save(orient1, "PNG", exif=exif_id)
+    req_o1 = prepare(orient1, DIGEST, None, None, None)
+    assert payload(orient1, req_o1, 1) == orient1.read_bytes()
+
+    # Source.is_white after passthrough payload still evaluates accurately
+    white_png = tmp_path / "white.png"
+    Image.new("RGB", (16, 16), "white").save(white_png, "PNG")
+    with media.open_source(white_png) as src:
+        req_w = src.prepare(DIGEST, None, None, None)
+        assert src.payload(req_w, 1) == white_png.read_bytes()
+        assert src.is_white(req_w, 1) is True
+    with media.open_source(plain) as src:
+        assert src.payload(req_plain, 1) == plain.read_bytes()
+        assert src.is_white(req_plain, 1) is False
+
+    # 2. Corrupt PNGs (truncated, missing IEND, bad IDAT CRC, IDAT-less) fail with exit 2
+    good = tmp_path / "good_noise.png"
+    Image.effect_noise((64, 64), 40).convert("RGB").save(good, "PNG")
+    raw = good.read_bytes()
+    bad_crc = bytearray(raw)
+    bad_crc[len(bad_crc) // 2] ^= 0xFF
+    no_idat = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
+        + _png_chunk(b"IEND", b"")
+    )
+    for name, blob in [
+        ("trunc.png", raw[: len(raw) // 2]),
+        ("no_iend.png", raw[:-12]),
+        ("bad_crc.png", bytes(bad_crc)),
+        ("no_idat.png", no_idat),
+    ]:
+        p = tmp_path / name
+        p.write_bytes(blob)
+        req_b = prepare(p, DIGEST, None, None, None)
+        with pytest.raises(Failure) as err:
+            payload(p, req_b, 1)
+        assert err.value.code == 2
+
+    # 3. RGB PNG with tRNS transparent color key must NOT passthrough; becomes white
+    trns = tmp_path / "trns.png"
+    im_trns = Image.new("RGB", (10, 10), (0, 0, 0))
+    im_trns.paste(RED, (5, 0, 10, 10))
+    im_trns.save(trns, "PNG", transparency=(0, 0, 0))
+    req_trns = prepare(trns, DIGEST, None, None, None)
+    out_trns = payload(trns, req_trns, 1)
+    assert out_trns != trns.read_bytes()
+    flat = decoded(out_trns)
+    assert flat.getpixel((2, 5)) == (255, 255, 255)
+    assert flat.getpixel((7, 5)) == RED
+
+    # 4. RGB PNG with pre-IDAT and post-IDAT EXIF orientation 6 must rotate upright
+    rot = Image.new("RGB", (40, 20), BLUE)
+    rot.paste(RED, (0, 0, 20, 20))
+    exif_rot = Image.Exif()
+    exif_rot[0x0112] = 6
+    pre_exif = tmp_path / "pre_exif.png"
+    rot.save(pre_exif, "PNG", exif=exif_rot)
+    out_pre = payload(pre_exif, prepare(pre_exif, DIGEST, None, None, None), 1)
+    assert out_pre != pre_exif.read_bytes()
+    upright_pre = decoded(out_pre)
+    assert upright_pre.size == (20, 40)
+    assert (
+        upright_pre.getpixel((10, 5)) == RED and upright_pre.getpixel((10, 35)) == BLUE
+    )
+
+    # Move eXIf chunk AFTER IDAT (right before IEND) to verify post-IDAT detection
+    plain_rot = tmp_path / "plain_rot.png"
+    rot.save(plain_rot, "PNG")
+    plain_bytes = plain_rot.read_bytes()
+    exif_bytes = exif_rot.tobytes()
+    # Strip "Exif\x00\x00" header if present (PNG eXIf chunk carries raw TIFF header)
+    tiff_exif = exif_bytes[6:] if exif_bytes.startswith(b"Exif\x00\x00") else exif_bytes
+    post_exif = tmp_path / "post_exif.png"
+    post_exif.write_bytes(
+        plain_bytes[:-12] + _png_chunk(b"eXIf", tiff_exif) + plain_bytes[-12:]
+    )
+    out_post = payload(post_exif, prepare(post_exif, DIGEST, None, None, None), 1)
+    assert out_post != post_exif.read_bytes()
+    upright_post = decoded(out_post)
+    assert upright_post.size == (20, 40)
+    assert (
+        upright_post.getpixel((10, 5)) == RED
+        and upright_post.getpixel((10, 35)) == BLUE
+    )
+
+    # 5. 16-bit RGB PNG must NOT passthrough raw 16-bit bytes; normalizes to 8-bit RGB
+    raw16 = b"\x00" + (b"\x80\x00\x40\x00\x20\x00" * 4)
+    p16 = tmp_path / "rgb16.png"
+    p16.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 1, 16, 2, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(raw16))
+        + _png_chunk(b"IEND", b"")
+    )
+    out16 = payload(p16, prepare(p16, DIGEST, None, None, None), 1)
+    assert out16 != p16.read_bytes()
+    assert out16[24] == 8 and decoded(out16).getpixel((0, 0)) == (128, 64, 32)
+
+    # 6. Animated PNG (APNG) is refused by prepare()
+    apng = tmp_path / "anim.png"
+    Image.new("RGB", (8, 8), RED).save(
+        apng,
+        format="PNG",
+        save_all=True,
+        append_images=[Image.new("RGB", (8, 8), BLUE)],
+    )
+    with pytest.raises(Failure) as err:
+        prepare(apng, DIGEST, None, None, None)
+    assert err.value.code == 2
+
+    # 7. Oversized RGB PNG (> PIXELS) must NOT passthrough and scales down
+    big = tmp_path / "oversized_rgb.png"
+    Image.new("RGB", (40, 20), RED).save(big, "PNG")
+    monkeypatch.setattr(media, "PIXELS", 200)
+    out_big = payload(big, prepare(big, DIGEST, None, None, None), 1)
+    assert out_big != big.read_bytes()
+    w, h = decoded(out_big).size
+    assert w * h <= 210 and w < 40
+
+
+def test_rgba_flatten_is_bit_exact_against_alpha_composite(tmp_path):
+    from transcribe.media import load_image
+
+    rgba = Image.new("RGBA", (256, 256))
+    rgba.putdata(
+        [(c, 255 - c, (c * 7) & 255, a) for a in range(256) for c in range(256)]
+    )
+    path = tmp_path / "gradient_rgba.png"
+    rgba.save(path, "PNG", compress_level=1)
+    expected = Image.alpha_composite(
+        Image.new("RGBA", (256, 256), "white"), rgba
+    ).convert("RGB")
+    actual = load_image(path)
+    assert actual.mode == "RGB"
+    assert actual.tobytes() == expected.tobytes()
+
+
+def test_wav_fast_path_single_probe_cap_and_fallbacks(tmp_path, monkeypatch):
+    from transcribe import media
+
+    # 1. Standard 16kHz mono s16le WAV: single ffprobe, zero ffmpeg, byte-exact match
+    wav16 = tone(tmp_path / "fast.wav", 0.5, rate=16000, channels=1)
+    ref_pcm = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            f"file:{wav16}",
+            "-map",
+            "0:0",
+            "-af",
+            "aresample=async=1",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+    )
+
+    commands: list[str] = []
+    orig_run = media.run
+
+    def tracking_run(command: list[str], failure: str) -> bytes:
+        commands.append(command[0])
+        return orig_run(command, failure)
+
+    monkeypatch.setattr(media, "run", tracking_run)
+
+    with media.open_source(wav16) as src:
+        req = src.prepare(DIGEST, None, None, None)
+        fast_pcm = src.payload(req, 1)
+    assert commands == ["ffprobe"]
+    assert fast_pcm == ref_pcm
+
+    # 2. Non-16kHz and stereo WAVs fall back to FFmpeg with single ffprobe
+    for name, rate, ch in [("48k_mono.wav", 48000, 1), ("16k_stereo.wav", 16000, 2)]:
+        commands.clear()
+        p = tone(tmp_path / name, 0.5, rate=rate, channels=ch)
+        with media.open_source(p) as src:
+            req_s = src.prepare(DIGEST, None, None, None)
+            out_s = src.payload(req_s, 1)
+        assert commands == ["ffprobe", "ffmpeg"]
+        assert onsets(out_s) == [pytest.approx(0.5, abs=0.005)]
+
+    # 3. Empty 0-frame 16kHz mono WAV falls back to FFmpeg -> exit 2 "no samples"
+    empty_wav = tmp_path / "empty.wav"
+    with wave.open(str(empty_wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"")
+    req_ew = prepare(empty_wav, DIGEST, None, None, None)
+    with pytest.raises(Failure, match="no samples") as err:
+        payload(empty_wav, req_ew, 1)
+    assert err.value.code == 2
+
+    # 4. Truncated 16kHz mono WAV falls back cleanly to FFmpeg
+    trunc_wav = tmp_path / "trunc.wav"
+    trunc_wav.write_bytes(wav16.read_bytes()[:200])
+    commands.clear()
+    with media.open_source(trunc_wav) as src:
+        req_tw = src.prepare(DIGEST, None, None, None)
+        pcm_tw = src.payload(req_tw, 1)
+    assert commands == ["ffprobe", "ffmpeg"]
+    assert len(pcm_tw) == 156
+
+    # 5. Corrupt WAV header fails prepare() with exit 2
+    corrupt = tmp_path / "corrupt.wav"
+    corrupt.write_bytes(
+        b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\xff\xff" + b"\x00" * 30
+    )
+    with pytest.raises(Failure) as err:
+        prepare(corrupt, DIGEST, None, None, None)
+    assert err.value.code == 2
+
+    # 6. 1 GiB cap rejects genuinely oversized WAV immediately without invoking ffmpeg
+    commands.clear()
+    monkeypatch.setattr(media, "MAX_MEDIA", 1000)
+    with media.open_source(wav16) as src:
+        req_cap = src.prepare(DIGEST, None, None, None)
+        with pytest.raises(Failure, match="1 GiB") as err:
+            src.payload(req_cap, 1)
+    assert err.value.code == 2
+    assert commands == ["ffprobe"]
+
+
+def test_lossless_pdf_png_encoding_bit_exact_and_stride_padding(tmp_path):
+    from transcribe import media
+
+    # Odd width (101x50) and varied RGB colors to verify lossless PNG + stride handling
+    src_img = Image.effect_noise((101, 50), 40).convert("RGB")
+    odd_pdf = tmp_path / "odd.pdf"
+    src_img.save(odd_pdf, "PDF", resolution=72)
+    req = prepare(odd_pdf, DIGEST, None, None, None)
+    ref = media.render_page(odd_pdf, 1).convert("RGB")
+    enc = payload(odd_pdf, req, 1)
+    dec = decoded(enc)
+    assert dec.size == ref.size
+    assert dec.tobytes() == ref.tobytes()
+
+    # Non-RGB fallback in media.png() still emits valid lossless PNG
+    gray = Image.new("L", (12, 8), 123)
+    dec_gray = Image.open(io.BytesIO(media.png(gray)))
+    assert dec_gray.format == "PNG" and dec_gray.getpixel((6, 4)) == 123
+
+    # Padded-stride _rgb_buffer_is_white ignores non-0xFF padding bytes
+    width, height, stride = 5, 4, 16  # row_bytes = 15, 1 zero pad byte per row
+    padded = bytearray(height * stride)
+    for y in range(height):
+        padded[y * stride : y * stride + width * 3] = b"\xff" * (width * 3)
+        padded[y * stride + width * 3] = 0x00
+    assert media._rgb_buffer_is_white(width, height, stride, memoryview(padded)) is True
+    padded[(height - 1) * stride + width * 3 - 1] = 0xFE
+    assert (
+        media._rgb_buffer_is_white(width, height, stride, memoryview(padded)) is False
+    )

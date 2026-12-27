@@ -83,7 +83,13 @@ def send_to_host(
 
 
 def exchange(
-    request: Request, path: Path, jsonl: bool, reader: IO[bytes], writer: IO[bytes]
+    request: Request,
+    path: Path,
+    jsonl: bool,
+    reader: IO[bytes],
+    writer: IO[bytes],
+    *,
+    source: media.Source | None = None,
 ) -> None:
     receive_hello(reader)
     send_to_host(writer, request.model_dump_json().encode(), reader)
@@ -103,7 +109,11 @@ def exchange(
                     file=sys.stderr,
                     flush=True,
                 )
-                data = media.payload(path, request, event.page)
+                data = (
+                    source.payload(request, event.page)
+                    if source is not None
+                    else media.payload(path, request, event.page)
+                )
                 if not 0 < len(data) <= MAX_MEDIA:
                     raise Failure("media payload is empty or exceeds 1 GiB", 2)
                 send_to_host(writer, data, reader)
@@ -115,12 +125,17 @@ def exchange(
             if isinstance(event.result, Speech):
                 for warning in event.result.warnings:
                     print(f"transcribe: {warning}", file=sys.stderr)
+            check_white = (
+                partial(source.is_white, request, page)
+                if source is not None
+                else partial(media.is_white, path, request, page)
+            )
             output = render.render(
                 request,
                 page,
                 event.result,
                 jsonl,
-                is_white=partial(media.is_white, path, request, page),
+                is_white=check_white,
             ).encode("utf-8")
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
@@ -143,52 +158,60 @@ def transcribe(args: argparse.Namespace, *, command: list[str] | None = None) ->
                 raise Failure("expected an existing local file or '-' for stdin", 2)
             with source.open("rb") as f:
                 digest = snapshot(f, path)
-        request = media.prepare(path, digest, args.pages, args.lang, scope)
-        launch = command if command is not None else helper_command(cfg)
-        try:
-            p = subprocess.Popen(
-                launch,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                start_new_session=os.name == "posix",
-            )
-        except OSError as e:
-            raise Failure("cannot start the WSL helper", 75) from e
-        with p:
-            assert p.stdin is not None and p.stdout is not None
-            completed = False
+        with media.open_source(path) as prepared:
+            request = prepared.prepare(digest, args.pages, args.lang, scope)
+            launch = command if command is not None else helper_command(cfg)
             try:
-                exchange(request, path, args.jsonl, p.stdout, p.stdin)
-                completed = True
+                p = subprocess.Popen(
+                    launch,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    start_new_session=os.name == "posix",
+                )
+            except OSError as e:
+                raise Failure("cannot start the WSL helper", 75) from e
+            with p:
+                assert p.stdin is not None and p.stdout is not None
+                completed = False
                 try:
-                    code = p.wait(timeout=WAIT_EXIT_SECONDS)
-                except subprocess.TimeoutExpired:
-                    print(
-                        "transcribe: warning: WSL helper slow to close after output",
-                        file=sys.stderr,
+                    exchange(
+                        request,
+                        path,
+                        args.jsonl,
+                        p.stdout,
+                        p.stdin,
+                        source=prepared,
                     )
-                else:
-                    if code:
+                    completed = True
+                    try:
+                        code = p.wait(timeout=WAIT_EXIT_SECONDS)
+                    except subprocess.TimeoutExpired:
                         print(
-                            f"transcribe: warning: WSL helper exited {code} after output",
+                            "transcribe: warning: WSL helper slow to close after output",
                             file=sys.stderr,
                         )
-            finally:
-                if p.poll() is None:
-                    p.stdout.close()
-                    with suppress(BrokenPipeError, OSError):
-                        p.stdin.close()
-                    try:
-                        p.wait(timeout=WAIT_CLOSE_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        p.terminate()
+                    else:
+                        if code:
+                            print(
+                                f"transcribe: warning: WSL helper exited {code} after output",
+                                file=sys.stderr,
+                            )
+                finally:
+                    if p.poll() is None:
+                        p.stdout.close()
+                        with suppress(BrokenPipeError, OSError):
+                            p.stdin.close()
                         try:
-                            p.wait(timeout=WAIT_TERM_SECONDS)
+                            p.wait(timeout=WAIT_CLOSE_SECONDS)
                         except subprocess.TimeoutExpired:
-                            p.kill()
-                            p.wait(timeout=5)
-                if completed and p.poll() is None:
-                    p.kill()
+                            p.terminate()
+                            try:
+                                p.wait(timeout=WAIT_TERM_SECONDS)
+                            except subprocess.TimeoutExpired:
+                                p.kill()
+                                p.wait(timeout=5)
+                    if completed and p.poll() is None:
+                        p.kill()
 
 
 def main() -> int:
