@@ -56,16 +56,18 @@ class Settings(Record):
         paths = [Path.cwd()]
         if source is not None:
             paths.extend((Path(os.path.abspath(source)), source.resolve()))
+        candidates = [canonical(path) for path in paths]
         allowed = None
         for rule in self.rule:
-            root = Path(rule.path).expanduser()
-            if not root.is_absolute():
-                raise Failure("policy paths must be absolute", 77)
-            if any(
-                canonical(p).is_relative_to(canonical(base))
-                for p in paths
-                for base in (root, root.resolve())
-            ):
+            try:
+                root = Path(rule.path).expanduser()
+                if not root.is_absolute() or "\0" in rule.path:
+                    raise Failure("policy paths must be absolute and NUL-free", 77)
+                resolved = root.resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise Failure("cannot resolve project policy path", 77) from exc
+            roots = canonical(root), canonical(resolved)
+            if any(path.is_relative_to(base) for path in candidates for base in roots):
                 allowed = (
                     set(rule.allow)
                     if allowed is None
