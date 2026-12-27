@@ -57,40 +57,47 @@ def test_second_wave_waiters_after_failed_entry_share_second_failure(
                 return f"fc-{len(uploads)}"
 
             async def fetch(self, call_id):
+                if call_id == "fc-3":
+                    raise TerminalFailure("worker timeout", 75)
                 raise TerminalFailure("worker timeout")
 
         async def connect(_w):
             return Peer()
 
-        async def invoke(*, pause=False):
+        async def invoke(*, pause=False, transfer=None, code=1):
             async def media(page):
                 if pause:
                     preparing.set()
                     await release.wait()
                 return f"page-{page}".encode()
 
-            cache = Cache(tmp_path, Router([PRIMARY], connect))
+            cache = Cache(tmp_path, Router([PRIMARY], connect), transfer)
             with pytest.raises(Failure, match="worker timeout") as err:
                 await cache.recognize(BOOK, 1, media)
-            assert err.value.code == 1
+            assert err.value.code == code
 
         await invoke()
         first = read(path, key)
         assert isinstance(first, Failed)
 
+        transfer = asyncio.Lock()
         async with asyncio.TaskGroup() as group:
-            group.create_task(invoke(pause=True))
+            owner = group.create_task(invoke(pause=True))
             await asyncio.wait_for(preparing.wait(), 5)
-            group.create_task(invoke())
+            group.create_task(invoke(transfer=transfer))
             await asyncio.wait_for(contended.wait(), 5)
             assert read(path, key) == first
-            release.set()
+            async with transfer:
+                release.set()
+                await owner
+                second = read(path, key)
+                assert isinstance(second, Failed)
+                assert second.attempt != first.attempt
+                assert first.message == second.message == "worker timeout"
+                assert uploads == [b"page-1", b"page-1"]
+                await invoke(code=75)
 
-        second = read(path, key)
-        assert isinstance(second, Failed)
-        assert second.attempt != first.attempt
-        assert first.message == second.message == "worker timeout"
-        assert uploads == [b"page-1", b"page-1"]
+        assert uploads == [b"page-1"] * 3
 
     asyncio.run(scenario())
 

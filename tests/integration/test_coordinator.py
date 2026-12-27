@@ -350,7 +350,6 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
         entry = read(sub / key[:2] / f"{key}.json", key)
         assert isinstance(entry, Failed)
 
-    # Valid speech succeeds
     ok_peer = Peer()
     res = request(tmp_path / "sp-ok", ok_peer, book=sp_req)
     assert isinstance(res, Speech) and res.language == "es"
@@ -520,9 +519,9 @@ def test_waiting_caller_shares_terminal_failure_and_fresh_invocation_can_retry(
         await asyncio.sleep(0)
         release.set()
         results = await asyncio.gather(first, second, return_exceptions=True)
-        assert all(
-            isinstance(exc, Failure) and "worker stopped" in str(exc) for exc in results
-        )
+        for exc in results:
+            assert isinstance(exc, Failure)
+            assert (str(exc), exc.code) == ("worker stopped", 1)
         assert peer.uploads == [b"marker-1"]
         fresh = Peer()
         result = await Cache(tmp_path, Router([PRIMARY], fresh.connect)).recognize(
