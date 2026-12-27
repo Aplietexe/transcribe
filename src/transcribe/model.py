@@ -1,7 +1,7 @@
 import hashlib
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Annotated, Any, Literal, Self
 
 import pydantic_core
@@ -12,6 +12,8 @@ from pydantic import (
     Discriminator,
     Field,
     PrivateAttr,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     Tag,
     ValidationError,
     model_serializer,
@@ -33,6 +35,7 @@ Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _MAX_FLOAT = sys.float_info.max
 _WORD_FIELDS = frozenset(("start", "end", "word"))
 _SEGMENT_FIELDS = frozenset(("start", "end", "text", "words"))
+type _FieldItems = Generator[tuple[str, Any], None, None]
 
 
 class _FallbackToPydantic(Exception):
@@ -444,6 +447,11 @@ class Speech(Record):
             return _raw_segments_equal(o_raw, self.segments)
         return self.segments == other.segments
 
+    def __iter__(self) -> _FieldItems:
+        yield "language", self.language
+        yield "segments", self.segments
+        yield "warnings", self.warnings
+
     def __repr_args__(self) -> list[tuple[str | None, Any]]:
         return [
             ("language", self.language),
@@ -451,8 +459,19 @@ class Speech(Record):
             ("warnings", self.warnings),
         ]
 
-    @model_serializer(mode="plain")
-    def _serialize(self) -> dict[str, Any]:
+    @model_serializer(mode="wrap")
+    def _serialize(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> Any:
+        if (
+            info.exclude is not None
+            or info.include is not None
+            or info.exclude_unset
+            or info.exclude_defaults
+            or info.exclude_none
+        ):
+            _ = self.segments
+            return handler(self)
         raw = self._raw_segments
         if raw is not None:
             return {
@@ -468,22 +487,7 @@ class Speech(Record):
                 ],
                 "warnings": list(self.warnings),
             }
-        return {
-            "language": self.language,
-            "segments": [
-                {
-                    "start": seg.start,
-                    "end": seg.end,
-                    "text": seg.text,
-                    "words": [
-                        {"start": w.start, "end": w.end, "word": w.word}
-                        for w in seg.words
-                    ],
-                }
-                for seg in self.segments
-            ],
-            "warnings": list(self.warnings),
-        }
+        return handler(self)
 
     def model_dump_json(self, **kwargs: Any) -> str:
         if not kwargs and self._raw_segments is not None:

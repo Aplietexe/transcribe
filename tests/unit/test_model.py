@@ -662,3 +662,64 @@ def test_speech_fast_path_preserves_model_semantics_and_standalone_intervals():
         }
     )
     assert len(mixed.segments) == 2 and mixed.segments[1].text == "b"
+
+
+def test_unmaterialized_speech_iter_dict_and_model_dump_filtering():
+    raw_without_warnings = json.dumps(
+        {
+            "language": "es",
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": 1.0,
+                    "text": "hola",
+                    "words": [{"start": 0.0, "end": 1.0, "word": "hola"}],
+                }
+            ],
+        }
+    ).encode()
+
+    # dict(speech) / iter(speech) must include segments in field order before .segments access
+    unmat_iter = Speech.model_validate_json(raw_without_warnings)
+    as_items = list(unmat_iter)
+    assert [k for k, _ in as_items] == ["language", "segments", "warnings"]
+    as_dict = dict(as_items)
+    assert as_dict["language"] == "es"
+    assert len(as_dict["segments"]) == 1
+    assert isinstance(as_dict["segments"][0], Segment)
+    assert as_dict["segments"][0].text == "hola"
+
+    # model_dump / model_dump_json filtering options on unmaterialized Speech
+    expected_seg = [
+        {
+            "start": 0.0,
+            "end": 1.0,
+            "text": "hola",
+            "words": [{"start": 0.0, "end": 1.0, "word": "hola"}],
+        }
+    ]
+    unmat_excl = Speech.model_validate_json(raw_without_warnings)
+    assert unmat_excl.model_dump(exclude={"warnings"}) == {
+        "language": "es",
+        "segments": expected_seg,
+    }
+    unmat_incl = Speech.model_validate_json(raw_without_warnings)
+    assert unmat_incl.model_dump(include={"language"}) == {"language": "es"}
+    unmat_unset = Speech.model_validate_json(raw_without_warnings)
+    assert unmat_unset.model_dump(exclude_unset=True) == {
+        "language": "es",
+        "segments": expected_seg,
+    }
+    unmat_defaults = Speech.model_validate_json(raw_without_warnings)
+    assert unmat_defaults.model_dump(exclude_defaults=True) == {
+        "language": "es",
+        "segments": expected_seg,
+    }
+    unmat_json_excl = Speech.model_validate_json(raw_without_warnings)
+    assert json.loads(unmat_json_excl.model_dump_json(exclude={"warnings"})) == {
+        "language": "es",
+        "segments": expected_seg,
+    }
+
+    silent_none = Speech.model_validate_json(b'{"language":null,"segments":[]}')
+    assert silent_none.model_dump(exclude_none=True) == {"segments": [], "warnings": []}
