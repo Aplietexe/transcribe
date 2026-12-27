@@ -20,7 +20,7 @@ import pytest
 from PIL import Image
 
 from tests.fakes.modal_grpc import FakeModalServer
-from transcribe.model import APP, OCR, Request
+from transcribe.model import APP, OCR, SPEECH_SETTINGS, Request
 from transcribe.wire import receive, receive_hello, send
 
 pytestmark = pytest.mark.timeout(240)
@@ -378,7 +378,7 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
                 "warnings": ["no speech detected"],
                 "provenance": {
                     "app": APP,
-                    "settings": "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1",
+                    "settings": SPEECH_SETTINGS,
                     "revision": "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478",
                     "sha256": call.sha256,
                 },

@@ -8,7 +8,8 @@ APP = "transcribe-v1"
 OCR = "datalab-to/chandra-ocr-2@af93b47dba1b47b6640c86ccf487ed2260ab9a09"
 ASR = "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478"
 SPEECH_SETTINGS = (
-    "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
+    "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/"
+    "align-en-7a889657-es-272a92b1/torchaudio2.8.0-fa"
 )
 OCR_SETTINGS = "pdfium-300dpi/rgb/chandra0.2.0/layout/vllm0.25.1/bf16/12384"
 Kind = Literal["pdf", "image", "speech"]

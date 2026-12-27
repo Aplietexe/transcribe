@@ -46,6 +46,7 @@ def test_settings_strings_match_worker_constants_and_locks():
     chandra_ver = _locked_version(ocr_lock, "chandra-ocr").split("+")[0]
     vllm_ver = _locked_version(ocr_lock, "vllm").split("+")[0]
     whisperx_ver = _locked_version(speech_lock, "whisperx").split("+")[0]
+    torchaudio_ver = _locked_version(speech_lock, "torchaudio").split("+")[0]
 
     expected_ocr = (
         f"pdfium-{media.DPI}dpi/rgb/chandra{chandra_ver}/layout/"
@@ -57,7 +58,8 @@ def test_settings_strings_match_worker_constants_and_locks():
     es_sha = workers.ALIGNERS["es"].sha256[:8]
     expected_speech = (
         f"pcm16/{workers.SAMPLE_RATE // 1000}k/mono/whisperx{whisperx_ver}/"
-        f"large-v3/fp16/{workers.SPEECH_BATCH}/align-en-{en_sha}-es-{es_sha}"
+        f"large-v3/fp16/{workers.SPEECH_BATCH}/align-en-{en_sha}-es-{es_sha}/"
+        f"torchaudio{torchaudio_ver}-fa"
     )
     assert model.SPEECH_SETTINGS == expected_speech
 

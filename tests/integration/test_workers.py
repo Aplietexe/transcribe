@@ -5,9 +5,12 @@ Nothing here imports a GPU library or contacts Modal.
 
 import hashlib
 import importlib.util
+import itertools
 import json
+import math
 import subprocess
 import sys
+import types
 from io import BytesIO
 from pathlib import Path
 
@@ -29,7 +32,17 @@ from transcribe.model import (
 )
 
 APP_FILE = Path(__file__).resolve().parents[2] / "workers" / "app.py"
-GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "chandra", "transformers"}
+GPU_MODULES = {
+    "torch",
+    "torchaudio",
+    "vllm",
+    "whisperx",
+    "numpy",
+    "pandas",
+    "nltk",
+    "chandra",
+    "transformers",
+}
 
 
 def load_workers():
@@ -395,3 +408,601 @@ def test_speech_rejects_malformed_units(unit):
     listener = Listener("es", SPANISH)
     assert set(listener.hear(unit)) == {"error"}
     assert listener.detected == listener.transcribed == []
+
+
+def _make_en_dict() -> dict[str, int]:
+    labels = ("-", "|", *"etaoinsrhdlucmfywgpbvk'xqjz")
+    return {ch: i for i, ch in enumerate(labels)}
+
+
+def _make_es_dict() -> dict[str, int]:
+    labels = ("-", "|", *"eaosnril dctumpbqygvhófíájzñéxúkwü".replace(" ", ""))
+    return {ch: i for i, ch in enumerate(labels)}
+
+
+def _make_peaked_emission(
+    frame_tokens: list[int], vocab_size: int
+) -> list[list[float]]:
+    """Build valid log-probability rows peaked sharply at each frame's target token."""
+    rows: list[list[float]] = []
+    hi = -0.05
+    lo = math.log((1.0 - math.exp(hi)) / (vocab_size - 1))
+    for tok in frame_tokens:
+        row = [lo] * vocab_size
+        row[tok] = hi
+        rows.append(row)
+    return rows
+
+
+class _SentenceSplitter:
+    """Deterministic punctuation-based splitter mimicking NLTK PunktTokenizer."""
+
+    def span_tokenize(self, text: str) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        n = len(text)
+        i = 0
+        while i < n:
+            while i < n and text[i].isspace():
+                i += 1
+            if i >= n:
+                break
+            start = i
+            while i < n:
+                if text[i] in ".!?" and (i + 1 == n or text[i + 1].isspace()):
+                    i += 1
+                    break
+                i += 1
+            spans.append((start, i))
+        return spans
+
+
+def test_fast_align_english_and_spanish_words_wildcards_hyphens_and_repeats():
+    en_dict = _make_en_dict()
+    es_dict = _make_es_dict()
+
+    # English: repeated chars ("hello", "bookkeeper"), hyphen ('-' == blank_id == 0!), digits, punctuation
+    en_text = " Hello twenty-one bookkeeper 17."
+    en_cdx, en_toks, en_wild = workers._prepare_align_text(en_text, en_dict, "en", 0)
+    assert en_wild is True
+    assert 0 not in en_toks
+    assert len(en_cdx) == len(en_toks)
+    # Build frame timeline: 1 blank + 2 frames per token + 1 blank between every token
+    en_vocab = len(en_dict)
+    en_plan: list[int] = [0]
+    for tok in en_toks:
+        chosen = en_dict["z"] if tok < 0 else tok
+        en_plan.extend([chosen, chosen, 0])
+    en_em = _make_peaked_emission(en_plan, en_vocab)
+
+    en_aligned = workers.align_segments(
+        [{"start": 1.0, "end": 4.0, "text": en_text, "avg_logprob": -0.2}],
+        sample_count=10 * workers.SAMPLE_RATE,
+        emit_batches=lambda ranges: [(en_em, len(en_em)) for _ in ranges],
+        metadata={"language": "en", "dictionary": en_dict, "type": "torchaudio"},
+        sentence_splitter=_SentenceSplitter(),
+    )
+    assert len(en_aligned) == 1
+    assert en_aligned[0]["avg_logprob"] == -0.2
+    assert [w["word"] for w in en_aligned[0]["words"]] == [
+        "Hello",
+        "twenty-one",
+        "bookkeeper",
+        "17.",
+    ]
+    speech_en = Speech.model_validate(workers.speech_reply("en", en_aligned))
+    validate_result(
+        Request(
+            protocol=1,
+            digest="a" * 64,
+            kind="speech",
+            pages=(1,),
+            lang="en",
+            duration=10.0,
+        ),
+        speech_en,
+    )
+    assert all(1.0 <= w.start <= w.end <= 4.0 for w in speech_en.segments[0].words)
+
+    # Spanish: accented characters ('ñ', 'é', 'ü'), repeated 'll'/'rr', inverted punctuation
+    es_text = " ¿Qué lluvia, niño pingüino? Perro."
+    es_cdx, es_toks, es_wild = workers._prepare_align_text(es_text, es_dict, "es", 0)
+    assert es_wild is True
+    assert 0 not in es_toks
+    assert len(es_cdx) == len(es_toks)
+    es_plan: list[int] = [0]
+    for tok in es_toks:
+        chosen = es_dict["w"] if tok < 0 else tok
+        es_plan.extend([chosen, 0])
+    es_em = _make_peaked_emission(es_plan, len(es_dict))
+
+    es_aligned = workers.align_segments(
+        [{"start": 0.5, "end": 5.5, "text": es_text}],
+        sample_count=10 * workers.SAMPLE_RATE,
+        emit_batches=lambda ranges: [(es_em, len(es_em)) for _ in ranges],
+        metadata={"language": "es", "dictionary": es_dict, "type": "torchaudio"},
+        sentence_splitter=_SentenceSplitter(),
+    )
+    assert len(es_aligned) == 2
+    assert [s["text"] for s in es_aligned] == ["¿Qué lluvia, niño pingüino?", "Perro."]
+    speech_es = Speech.model_validate(workers.speech_reply("es", es_aligned))
+    validate_result(
+        Request(
+            protocol=1,
+            digest="b" * 64,
+            kind="speech",
+            pages=(1,),
+            lang="es",
+            duration=10.0,
+        ),
+        speech_es,
+    )
+    assert [w.word for w in speech_es.segments[0].words] == [
+        "¿Qué",
+        "lluvia,",
+        "niño",
+        "pingüino?",
+    ]
+    assert [w.word for w in speech_es.segments[1].words] == ["Perro."]
+
+
+def test_fast_align_oov_word_nearest_interpolation_and_same_timestamp_merge():
+    # Dictionary without '|' so standalone '|' words have no aligned chars and trigger OOV interpolation
+    no_bar = {ch: i for i, ch in enumerate(("-", *"ab"))}
+    assert workers._interpolate_nearest([None, 1.0, None, 3.0, None]) == [
+        1.0,
+        1.0,
+        1.0,
+        3.0,
+        3.0,
+    ]
+    assert workers._interpolate_nearest([None, 2.0, None, None, 5.0, None]) == [
+        2.0,
+        2.0,
+        2.0,
+        5.0,
+        5.0,
+        5.0,
+    ]
+    assert workers._interpolate_nearest([None, 4.0, None]) == [4.0, 4.0, 4.0]
+    assert workers._interpolate_nearest([None, None]) == [None, None]
+
+    # Text with OOV words around and between aligned words, plus an all-OOV sentence merged into neighbor
+    text = "| a | | | b | |"
+    em = _make_peaked_emission([0, no_bar["a"], 0, no_bar["b"], 0], len(no_bar))
+
+    # Custom sentence spans: sentence 0 = "| a | | | b |" (0..13), sentence 1 = "|" (14..15, all unaligned)
+    class _TwoSpans:
+        def span_tokenize(self, _t: str) -> list[tuple[int, int]]:
+            return [(0, 13), (14, 15)]
+
+    aligned = workers.align_segments(
+        [{"start": 0.0, "end": 5.0, "text": text}],
+        sample_count=5 * workers.SAMPLE_RATE,
+        emit_batches=lambda ranges: [(em, len(em)) for _ in ranges],
+        metadata={"language": "en", "dictionary": no_bar, "type": "torchaudio"},
+        sentence_splitter=_TwoSpans(),
+    )
+    # Sentence 1 had None bounds -> interpolated to sentence 0's (start, end) -> merged!
+    assert len(aligned) == 1
+    words = aligned[0]["words"]
+    assert [w["word"] for w in words] == ["|", "a", "|", "|", "|", "b", "|", "|"]
+    # Words 0..6 come from sentence 0: leading bfill, midpoint tie -> left (a), right -> b, trailing ffill
+    a_start, a_end = words[1]["start"], words[1]["end"]
+    b_start, b_end = words[5]["start"], words[5]["end"]
+    assert (words[0]["start"], words[0]["end"]) == (a_start, a_end)
+    assert (words[2]["start"], words[2]["end"]) == (a_start, a_end)
+    assert (words[3]["start"], words[3]["end"]) == (a_start, a_end)
+    assert (words[4]["start"], words[4]["end"]) == (b_start, b_end)
+    assert (words[6]["start"], words[6]["end"]) == (b_start, b_end)
+    # Word 7 from all-OOV sentence 1 has no aligned chars -> omitted by speech_reply with warning
+    assert "start" not in words[7]
+    shaped = workers.speech_reply("en", aligned)
+    assert shaped["warnings"] == [
+        "words without aligned times left out of the word list: 1"
+    ]
+
+
+def test_fast_align_tight_repeats_fallback_and_edge_segments():
+    en_dict = _make_en_dict()
+    vocab = len(en_dict)
+    # "hello" has L=5, repeats=1 -> CTC needs >=6 frames; with T=5 frames, falls back to _trellis_spans
+    toks = [en_dict[c] for c in "hello"]
+    tight_em = _make_peaked_emission(toks, vocab)
+    assert workers._ctc_forced_align_spans(tight_em, toks, 0) is None
+    fallback_spans = workers._align_emission_python(tight_em, toks, 0, False)
+    assert fallback_spans == [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]
+
+    # Too short (T=4 < L=5) -> cannot align, falls back to unaligned segment
+    too_short_em = tight_em[:4]
+    assert workers._align_emission_python(too_short_em, toks, 0, False) is None
+
+    # Edge segments: empty text, whitespace-only, zero-length, reversed times, past max_duration, all-OOV
+    no_bar = {ch: i for i, ch in enumerate(("-", *"ab"))}
+    seen_batches: list[list[tuple[int, int]]] = []
+
+    def emit(ranges: list[tuple[int, int]]):
+        seen_batches.append(ranges)
+        return [(_make_peaked_emission([0, no_bar["a"], 0], len(no_bar)), 3)] * len(
+            ranges
+        )
+
+    segments = [
+        {"start": 0.0, "end": 1.0, "text": ""},
+        {"start": 1.0, "end": 2.0, "text": "   "},
+        {"start": 2.0, "end": 2.0, "text": "a"},
+        {"start": 3.0, "end": 2.5, "text": "a"},
+        {"start": 12.0, "end": 13.0, "text": "a"},
+        {"start": 3.0, "end": 4.0, "text": "|||"},
+        {"start": 4.0, "end": 5.0, "text": "a"},
+        {"start": float("nan"), "end": 6.0, "text": "a"},
+    ]
+    aligned = workers.align_segments(
+        segments,
+        sample_count=10 * workers.SAMPLE_RATE,
+        emit_batches=emit,
+        metadata={"language": "en", "dictionary": no_bar, "type": "torchaudio"},
+    )
+    # Only segment index 6 ("a" at 4.0..5.0) was alignable!
+    assert seen_batches == [[(4 * workers.SAMPLE_RATE, 5 * workers.SAMPLE_RATE)]]
+    assert len(aligned) == len(segments)
+    assert [w["word"] for w in aligned[6]["words"]] == ["a"]
+    assert all(aligned[i]["words"] == [] for i in (0, 1, 2, 3, 4, 5))
+    shaped = workers.speech_reply("en", aligned)
+    speech = Speech.model_validate(shaped)
+    assert any("omitted: 1" in w for w in speech.warnings)
+
+
+def test_fast_align_length_sorted_batching_restores_original_order():
+    en_dict = _make_en_dict()
+    vocab = len(en_dict)
+    sr = workers.SAMPLE_RATE
+    # Lengths: 10s, 1s, 1.1s, 10.5s, 2.5s (unalignable blank inserted in middle)
+    segments = [
+        {"start": 0.0, "end": 10.0, "text": "ten"},
+        {"start": 10.0, "end": 11.0, "text": "one"},
+        {"start": 11.0, "end": 12.0, "text": "   "},
+        {"start": 12.0, "end": 13.1, "text": "two"},
+        {"start": 13.1, "end": 23.6, "text": "big"},
+        {"start": 23.6, "end": 26.1, "text": "mid"},
+    ]
+    recorded_batches: list[list[tuple[int, int]]] = []
+
+    def emit(ranges: list[tuple[int, int]]):
+        recorded_batches.append(ranges)
+        # Verify each batch is sorted non-decreasing by length and obeys max_pad_ratio
+        lens = [f2 - f1 for f1, f2 in ranges]
+        assert lens == sorted(lens)
+        assert lens[-1] <= lens[0] * 1.25
+        out = []
+        for f1, f2 in ranges:
+            frames = max(20, (f2 - f1) // 320)
+            # Uniform log-probs still allow valid CTC path with monotonic spans
+            em = [[math.log(1.0 / vocab)] * vocab for _ in range(frames)]
+            out.append((em, frames))
+        return out
+
+    aligned = workers.align_segments(
+        segments,
+        sample_count=30 * sr,
+        emit_batches=emit,
+        metadata={"language": "en", "dictionary": en_dict, "type": "torchaudio"},
+        max_batch=4,
+        max_samples=128 * sr,
+        max_pad_ratio=1.25,
+    )
+    # 5 alignable lengths: [1.0s, 1.1s] -> batch 1; [2.5s] -> batch 2; [10.0s, 10.5s] -> batch 3
+    assert [len(b) for b in recorded_batches] == [2, 1, 2]
+    # Original chronological order restored, including empty unaligned segment at index 2
+    assert [s["text"].strip() for s in aligned] == [
+        "ten",
+        "one",
+        "",
+        "two",
+        "big",
+        "mid",
+    ]
+    speech = Speech.model_validate(workers.speech_reply("en", aligned))
+    validate_result(
+        Request(
+            protocol=1,
+            digest="c" * 64,
+            kind="speech",
+            pages=(1,),
+            lang="en",
+            duration=30.0,
+        ),
+        speech,
+    )
+    assert [s.text for s in speech.segments] == ["ten", "one", "two", "big", "mid"]
+
+
+def test_align_speech_torch_adapter_unwraps_norm_and_calls_forced_align(monkeypatch):
+    """Exercise _align_speech_torch with fake torch/torchaudio enforcing C++ preconditions."""
+    en_dict = _make_en_dict()
+    vocab = len(en_dict)
+    forced_calls: list[dict] = []
+    forward_calls: list[dict] = []
+
+    class FakeTensor:
+        def __init__(self, data, dtype="float32", device="cpu", contiguous=True):
+            self.data = data
+            self.dtype = dtype
+            self.device = device
+            self._contiguous = contiguous
+
+        @property
+        def ndim(self) -> int:
+            d = self.data
+            n = 0
+            while isinstance(d, list):
+                n += 1
+                d = d[0] if d else None
+            return n
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            dims: list[int] = []
+            d = self.data
+            while isinstance(d, list):
+                dims.append(len(d))
+                d = d[0] if d else None
+            return tuple(dims)
+
+        def to(self, device=None, dtype=None):
+            return FakeTensor(
+                self.data,
+                dtype=dtype or self.dtype,
+                device=device or self.device,
+                contiguous=self._contiguous,
+            )
+
+        def cpu(self):
+            return self.to(device="cpu")
+
+        def contiguous(self):
+            return FakeTensor(self.data, self.dtype, self.device, contiguous=True)
+
+        def unsqueeze(self, dim: int):
+            assert dim == 0
+            return FakeTensor([self.data], self.dtype, self.device, self._contiguous)
+
+        def tolist(self):
+            return self.data
+
+        def max(self, dim: int, keepdim: bool = False):
+            assert dim == 1
+            vals = [[max(row)] if keepdim else max(row) for row in self.data]
+            return types.SimpleNamespace(
+                values=FakeTensor(vals, self.dtype, self.device)
+            )
+
+        def __getitem__(self, key):
+            if isinstance(key, tuple):
+                r, c = key
+                if isinstance(r, int) and isinstance(c, slice):
+                    return FakeTensor(
+                        self.data[r][c], self.dtype, self.device, contiguous=False
+                    )
+                if isinstance(r, slice) and isinstance(c, FakeTensor):
+                    mask = c.data
+                    sub = [
+                        [v for v, keep in zip(row, mask, strict=True) if keep]
+                        for row in self.data[r]
+                    ]
+                    return FakeTensor(sub, self.dtype, self.device)
+            if isinstance(key, slice):
+                return FakeTensor(self.data[key], self.dtype, self.device)
+            return FakeTensor(self.data[key], self.dtype, self.device)
+
+        def __setitem__(self, key, val):
+            if isinstance(key, tuple):
+                r, c = key
+                if isinstance(r, int) and isinstance(c, slice):
+                    self.data[r][c] = val.data
+                    return
+            self.data[key] = val
+
+    class FakeInferenceMode:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_log_softmax(t: FakeTensor, dim: int, dtype="float32") -> FakeTensor:
+        assert dim == -1
+        out = []
+        for batch_item in t.data:
+            rows = []
+            for row in batch_item:
+                m = max(row)
+                lse = m + math.log(sum(math.exp(x - m) for x in row))
+                rows.append([x - lse for x in row])
+            out.append(rows)
+        return FakeTensor(out, dtype=dtype, device=t.device)
+
+    def fake_cat(tensors: tuple[FakeTensor, ...], dim: int) -> FakeTensor:
+        assert dim == 1
+        a, b = tensors
+        return FakeTensor(
+            [ra + rb for ra, rb in zip(a.data, b.data, strict=True)],
+            dtype=a.dtype,
+            device=a.device,
+        )
+
+    def fake_pad(t: FakeTensor, pad: tuple[int, int]) -> FakeTensor:
+        return FakeTensor(
+            [0.0] * pad[0] + list(t.data) + [0.0] * pad[1], t.dtype, t.device
+        )
+
+    def fake_layer_norm(t: FakeTensor, shape: tuple[int, ...]) -> FakeTensor:
+        assert shape == t.shape and len(shape) == 1
+        vals = t.data
+        mean = sum(vals) / len(vals)
+        var = sum((x - mean) ** 2 for x in vals) / len(vals)
+        inv = 1.0 / math.sqrt(var + 1e-5)
+        return FakeTensor([(x - mean) * inv for x in vals], t.dtype, t.device)
+
+    def fake_forced_align(log_probs: FakeTensor, targets: FakeTensor, blank: int = 0):
+        # Enforce every libtorchaudio.so precondition!
+        assert log_probs.ndim == 3 and log_probs.shape[0] == 1
+        assert log_probs.dtype == "float32" and log_probs._contiguous
+        assert targets.ndim == 2 and targets.shape[0] == 1
+        assert targets.dtype == "int32"
+        assert log_probs.device == targets.device == "cpu"
+        toks = targets.data[0]
+        assert blank not in toks
+        assert max(toks) < log_probs.shape[2]
+        repeats = sum(1 for a, b in itertools.pairwise(toks) if a == b)
+        assert log_probs.shape[1] >= len(toks) + repeats
+        forced_calls.append(
+            {"T": log_probs.shape[1], "L": len(toks), "C": log_probs.shape[2]}
+        )
+        spans = workers._ctc_forced_align_spans(log_probs.data[0], toks, blank)
+        assert spans is not None
+        path = [blank] * log_probs.shape[1]
+        for tok, (s, e) in zip(toks, spans, strict=True):
+            for f in range(s, e):
+                path[f] = tok
+        return FakeTensor([path], "int64"), FakeTensor([[0.0] * len(path)], "float32")
+
+    def _fake_mod(name: str, **attrs: object) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        return mod
+
+    fake_F = _fake_mod("torch.nn.functional", pad=fake_pad, layer_norm=fake_layer_norm)
+    fake_nn = _fake_mod("torch.nn", functional=fake_F)
+    fake_torch = _fake_mod(
+        "torch",
+        float32="float32",
+        int32="int32",
+        int64="int64",
+        bool="bool",
+        is_tensor=lambda x: isinstance(x, FakeTensor),
+        zeros=lambda shape, dtype="float32": FakeTensor(
+            [[0.0] * shape[1] for _ in range(shape[0])], dtype=dtype
+        ),
+        ones=lambda n, dtype="bool": FakeTensor([True] * n, dtype=dtype),
+        tensor=lambda data, dtype="float32", device="cpu": FakeTensor(
+            data, dtype=dtype, device=device
+        ),
+        inference_mode=FakeInferenceMode,
+        log_softmax=fake_log_softmax,
+        cat=fake_cat,
+        nn=fake_nn,
+    )
+    fake_ta_F = _fake_mod("torchaudio.functional", forced_align=fake_forced_align)
+    fake_ta = _fake_mod("torchaudio", functional=fake_ta_F)
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_F)
+    monkeypatch.setitem(sys.modules, "torchaudio", fake_ta)
+    monkeypatch.setitem(sys.modules, "torchaudio.functional", fake_ta_F)
+
+    class FakeInnerWav2Vec2:
+        def __call__(self, batch: FakeTensor, lengths: FakeTensor):
+            assert batch.device == "cuda" and lengths.device == "cuda"
+            # Verify each row was normalized individually (mean ~ 0 over real length, exact 0 in padding!)
+            for row, length in zip(batch.data, lengths.data, strict=True):
+                active_len = max(length, workers.ALIGN_MIN_SAMPLES)
+                active = row[:active_len]
+                assert abs(sum(active) / len(active)) < 1e-5
+                assert all(v == 0.0 for v in row[active_len:])
+            out_lens = [max(0, length // 320) for length in lengths.data]
+            max_t = max(1, max(out_lens))
+            forward_calls.append({"batch": len(lengths.data), "out_lens": out_lens})
+            logits = [
+                [[0.0] * vocab for _ in range(max_t)] for _ in range(len(lengths.data))
+            ]
+            return (
+                FakeTensor(logits, "float32", "cuda"),
+                FakeTensor(out_lens, "int64", "cuda"),
+            )
+
+    class FakeWrappedWav2Vec2:
+        normalize_waveform = True
+        append_star = False
+
+        def __init__(self):
+            self.model = FakeInnerWav2Vec2()
+
+        def __call__(self, *_args, **_kwargs):
+            raise AssertionError(
+                "must unwrap _Wav2Vec2Model instead of batch-normalizing"
+            )
+
+    # 3 seconds of non-constant audio so layer_norm is non-trivial
+    sr = workers.SAMPLE_RATE
+    audio = FakeTensor([math.sin(i * 0.01) + 0.5 for i in range(3 * sr)])
+    segs = [
+        {"start": 0.0, "end": 1.0, "text": "hello 1."},
+        {"start": 1.0, "end": 2.1, "text": "co-op"},
+    ]
+    aligned = workers._align_speech_torch(
+        segs,
+        audio,
+        FakeWrappedWav2Vec2(),
+        {"language": "en", "dictionary": en_dict, "type": "torchaudio"},
+        "cuda",
+        _SentenceSplitter(),
+    )
+    # Both segments (~1.0s and ~1.1s, ratio 1.1 <= 1.25) ran in ONE single batched forward pass!
+    assert len(forward_calls) == 1 and forward_calls[0]["batch"] == 2
+    # Both had wildcards ('1', '.', '-') -> vocab expanded from 29 to 30 and forced_align succeeded!
+    assert len(forced_calls) == 2 and all(c["C"] == vocab + 1 for c in forced_calls)
+    assert [w["word"] for w in aligned[0]["words"]] == ["hello", "1."]
+    assert [w["word"] for w in aligned[1]["words"]] == ["co-op"]
+
+    # Also verify < ALIGN_MIN_SAMPLES (< 25ms) short segment pads safely without NaN/crash
+    # and falls back to unaligned segment when model reports 0 output frames.
+    short_aligned = workers._align_speech_torch(
+        [{"start": 0.0, "end": 0.01, "text": "hi"}],
+        audio,
+        FakeWrappedWav2Vec2(),
+        {"language": "en", "dictionary": en_dict, "type": "torchaudio"},
+        "cuda",
+        _SentenceSplitter(),
+    )
+    assert len(short_aligned) == 1 and short_aligned[0]["words"] == []
+
+
+def test_fast_align_ctc_spans_exclude_inter_word_blanks_and_keep_full_tail():
+    """Document & guard the intentional CTC span delta vs WhisperX's stay-on-blank trellis."""
+    en_dict = _make_en_dict()
+    vocab = len(en_dict)
+    # 10 frames (0.0s .. 1.0s): "hi" -> h=[0,1), blanks=[1,3), i=[3,5), blanks=[5,6), |=[6,7), b=[7,10)
+    plan = [
+        en_dict["h"],
+        0,
+        0,
+        en_dict["i"],
+        en_dict["i"],
+        0,
+        en_dict["|"],
+        en_dict["b"],
+        en_dict["b"],
+        en_dict["b"],
+    ]
+    em = _make_peaked_emission(plan, vocab)
+    toks = [en_dict["h"], en_dict["i"], en_dict["|"], en_dict["b"]]
+
+    ctc_spans = workers._ctc_forced_align_spans(em, toks, 0)
+    trellis_spans = workers._trellis_spans(em, toks, 0)
+    # CTC excludes inter-char blanks and preserves full multi-frame tail ('b': 7..10).
+    assert ctc_spans == [(0, 1), (3, 5), (6, 7), (7, 10)]
+    # WhisperX stay-on-blank trellis absorbs blanks into preceding char and clips tail to 1 frame.
+    assert trellis_spans == [(0, 3), (3, 6), (6, 7), (7, 8)]
+
+    aligned = workers.align_segments(
+        [{"start": 0.0, "end": 1.0, "text": "hi b"}],
+        sample_count=workers.SAMPLE_RATE,
+        emit_batches=lambda ranges: [(em, len(em)) for _ in ranges],
+        metadata={"language": "en", "dictionary": en_dict, "type": "torchaudio"},
+        sentence_splitter=_SentenceSplitter(),
+    )
+    assert aligned[0]["words"] == [
+        {"word": "hi", "start": 0.0, "end": 0.5},
+        {"word": "b", "start": 0.7, "end": 1.0},
+    ]
