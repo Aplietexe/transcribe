@@ -12,6 +12,7 @@ from io import BytesIO
 from unittest.mock import Mock
 
 import modal
+import numpy as np
 import pytest
 from modal._partial_function import _find_callables_for_obj, _PartialFunctionFlags
 from PIL import Image
@@ -33,10 +34,6 @@ from workers import app as workers
 
 APP_FILE = workers.__file__
 GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "nltk", "chandra", "transformers"}
-
-
-class Scalar(float):
-    """Stands in for the numpy scalars WhisperX returns."""
 
 
 def png(width: int, height: int) -> bytes:
@@ -443,6 +440,7 @@ def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language(
                 "words": [{"word": "hello", "start": 0.625, "end": 1.25}],
             }
         ]
+        asr.transcribe.assert_called_with(samples(pcm), batch_size=16, language=lang)
         load_splitter.assert_called_with(lang)
         align.assert_called_with(
             samples(speech), "hello", workers.ALIGNERS[lang].bundle, {"h": 1}
@@ -479,12 +477,17 @@ class Listener:
 
 SPANISH = [
     {
-        "start": Scalar(0.5),
-        "end": Scalar(1.8),
+        "start": np.float64(0.5),
+        "end": np.float64(1.8),
         "text": " Hola mundo.",
         "words": [
-            {"word": "Hola", "start": Scalar(0.5), "end": Scalar(0.9), "score": 0.9},
-            {"word": "mundo.", "start": Scalar(1.0), "end": Scalar(1.8)},
+            {
+                "word": "Hola",
+                "start": np.float64(0.5),
+                "end": np.float64(0.9),
+                "score": 0.9,
+            },
+            {"word": "mundo.", "start": np.float64(1.0), "end": np.float64(1.8)},
         ],
     },
     {
@@ -544,6 +547,7 @@ def test_speech_with_explicit_language_skips_detection(recording):
     reply.pop("provenance")
     assert Speech.model_validate(reply).language == "en"
     assert listener.detected == []
+    assert listener.transcribed == [(recording[0], "en")]
 
 
 def test_speech_refuses_an_unsupported_requested_language(recording):
@@ -599,6 +603,45 @@ def test_ocr_prepare_error_is_isolated_to_single_unit():
     assert replies[1] == {"error": "extreme aspect ratio"}
     assert replies[2]["html"] == "<p>30x40</p>"
     assert engine.calls == [(2, 0)]
+
+
+def test_alignment_uses_original_word_offsets_when_lowercase_expands():
+    dictionary = {"i": 1, "|": 2, "a": 3, "z": 4}
+    # Columns are blank, i, |, a, z. The i at frame 2 competes with the space.
+    # A must take the weaker a at frame 4. Only ! can use the later z peaks.
+    scores = np.array(
+        [
+            (-5, -9, -9, -9, 0),
+            (-3, -1, -9, -9, -9),
+            (-1, 0, -9, -9, -9),
+            (0, -9, 0, -9, -9),
+            (0, -9, -9, -2, -9),
+            (0, -9, -9, -9, -9),
+            (-3, -9, -9, -9, -1),
+            (-9, -9, -9, -9, 0),
+        ],
+        dtype=np.float32,
+    )
+    frames = workers.token_frame_boundaries(scores, "İ A!", dictionary)
+    assert frames == [1, 3, 4, 6, 7]
+    [sentence] = workers.timed_sentences("İ A!", [(0, 4)], [f / 8 for f in frames])
+    assert sentence["words"] == [
+        {"word": "İ", "start": 0.125, "end": 0.375},
+        {"word": "A!", "start": 0.5, "end": 0.875},
+    ]
+
+
+def test_alignment_needs_one_frame_per_original_character():
+    scores = np.array([(-7, 0, -7), (-7, -7, 0), (-7, 0, -7)], dtype=np.float32)
+    dictionary = {"i": 1, "|": 2}
+    assert workers.token_frame_boundaries(scores, "İ İ", dictionary) == [0, 1, 2, 3]
+    assert workers.token_frame_boundaries(scores, "İ İ!", dictionary) == []
+
+
+def test_alignment_counts_blank_cost_when_backtracking():
+    # The two i scores tie, but only the first frame is free to skip.
+    scores = np.array([(0, -2, 0), (-2, -2, -5), (-1, 0, 0)], dtype=np.float32)
+    assert workers.token_frame_boundaries(scores, "İ!", {"i": 1, "|": 2}) == [1, 2, 3]
 
 
 def test_backtrack_keeps_the_earlier_token_on_a_tie_and_excludes_trailing_blank():
