@@ -11,7 +11,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from transcribe.model import Layout, Segment, Speech, Word
+from transcribe.model import Layout, Segment, Word
 from transcribe.render import COMMANDS, SYMBOLS, markdown
 
 PROBES_RESULTS = Path(__file__).resolve().parent / "fixtures"
@@ -148,7 +148,6 @@ def test_scorer_catches_deleted_paragraph_and_math_sign_corruption():
 
 
 def test_scorer_catches_internal_speech_omission_with_intact_final_timestamp():
-    # Reproduce COMPUTE.md:43 pattern: final timestamp reaches 101.6s, but 30s in the middle vanished
     healthy = [
         Segment(
             start=i * 10.0,
@@ -174,6 +173,14 @@ def test_scorer_catches_internal_speech_omission_with_intact_final_timestamp():
     assert any("internal speech gap" in f for f in findings)
     assert any("word recall 210/300" in f for f in findings)
 
+    clip = [{"start": 0.0, "end": 8.0, "words": [], "text": "the blue notebook"}]
+    assert (
+        detect_internal_speech_omissions(10, clip, max_gap_s=3, expected_words=3) == []
+    )
+    assert detect_internal_speech_omissions(
+        12, clip, max_gap_s=3, expected_words=3
+    ) == ["trailing omission of 4.00s"]
+
 
 def test_scorer_catches_dropped_table_cell():
     src = "<table><tr><th>Metric</th><th>Value</th></tr><tr><td>Flux</td><td>42</td></tr></table>"
@@ -191,36 +198,29 @@ def test_scorer_catches_dropped_table_cell():
 
 
 def test_replay_saved_probe_chandra_html_and_whisperx_runs():
-    ocr_probe = PROBES_RESULTS / "l4-ocr-baked.jsonl"
-    assert ocr_probe.is_file()
-    ocr_rows = [
-        json.loads(line)
-        for line in ocr_probe.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    rendered_pages = 0
-    for row in ocr_rows:
-        res = row.get("result")
-        if isinstance(res, dict) and "text" in res:
-            out = markdown(Layout(html=res["text"], width=800, height=1000).html)
-            assert "Motion on a line" in out
-            assert "blue notebook" in out
-            assert "v(t) = 3t^2 + 2t" in out
-            assert r"0 \leq t \leq 4" in out
-            rendered_pages += 1
-    assert rendered_pages >= 3
+    def results(name: str):
+        rows = (PROBES_RESULTS / name).read_text(encoding="utf-8").splitlines()
+        return {
+            row["stage"]: row["result"]
+            for row in map(json.loads, rows)
+            if "result" in row
+        }
 
-    # Replay COMPUTE.md:43 repeated-batch probe -> verify our detector flags 210/300!
-    speech_probe = PROBES_RESULTS / "l4-speech-baked.jsonl"
-    assert speech_probe.is_file()
-    speech_rows = [
-        json.loads(line)
-        for line in speech_probe.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    batch = next(r["result"] for r in speech_rows if r.get("stage") == "batch")
+    ocr = results("l4-ocr-baked.jsonl")
+    assert {"cold", "warm", "batch"} <= ocr.keys()
+    expected = (
+        "# Motion on a line\n\n"
+        "A blue notebook is open on page 17. The velocity of a moving object is given by\n\n"
+        "$$v(t) = 3t^2 + 2t, \\quad 0 \\leq t \\leq 4.$$\n\n"
+        "The distance traveled is"
+    )
+    # Older Python 3.12 html.parser versions emit the truncated final tag as text.
+    for html in {row["text"] for row in ocr.values()}:
+        assert markdown(html) in {expected, f"{expected}\n\n<mat"}
+
+    batch = results("l4-speech-baked.jsonl")["batch"]
     assert batch["words"] == 210 and batch["audio_s"] > 100.0
-    # Even without segment boundaries, expected_words=300 catches the 210/300 drop!
+    # The probe only saved a text excerpt, but it recorded the full word count.
     findings = detect_internal_speech_omissions(
         batch["audio_s"],
         [
@@ -235,15 +235,7 @@ def test_replay_saved_probe_chandra_html_and_whisperx_runs():
     )
     assert any("word recall 210/300" in f for f in findings)
 
-    # Replay varied 466s WhisperX probe -> passes word recall cleanly (1414/1414)!
-    long_probe = PROBES_RESULTS / "long-l4-baked.jsonl"
-    assert long_probe.is_file()
-    long_rows = [
-        json.loads(line)
-        for line in long_probe.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    long_batch = next(r["result"] for r in long_rows if r.get("stage") == "batch")
+    long_batch = results("long-l4-baked.jsonl")["batch"]
     assert long_batch["words"] == long_batch["reference_words"] == 1414
     assert (
         detect_internal_speech_omissions(
@@ -332,8 +324,3 @@ def test_chandra_layout_torture_corpus_preserves_content_math_and_tables():
         assert check_table_preservation(raw_html, md) == []
         missing = check_math_tokens(required_tokens, md)
         assert missing == [], f"missing {missing!r} in:\n{md}"
-        # Speech model sanity on empty transcript
-        assert (
-            Speech(language=None, segments=[], warnings=["no speech detected"]).segments
-            == []
-        )

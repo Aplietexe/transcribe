@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import io
-import os
 from contextlib import AsyncExitStack
 
 import pytest
@@ -11,17 +10,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 from transcribe.billing import Router
 from transcribe.cache import Cache
-from transcribe.config import settings
 from transcribe.model import Layout, Request
 
 
 @pytest.mark.timeout(1600)
-def test_batched_receipt_survives_cancellation(tmp_path):
-    if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
-        pytest.fail("live suite requires TRANSCRIBE_LIVE=synthetic-l4")
+def test_batched_receipt_survives_cancellation(tmp_path, live_settings):
     from transcribe.provider import ModalAccount
 
-    (workspace,) = settings().workspace
+    (workspace,) = live_settings.workspace
     image = Image.new("RGB", (850, 450), "white")
     ImageDraw.Draw(image).text(
         (50, 80), "ORANGE NOTEBOOK", font=ImageFont.load_default(54), fill="black"

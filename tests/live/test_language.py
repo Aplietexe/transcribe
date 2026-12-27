@@ -11,17 +11,14 @@ import pytest
 
 from transcribe.billing import Router
 from transcribe.cache import Cache
-from transcribe.config import settings
 from transcribe.model import Request, Speech
 
 
 @pytest.mark.timeout(1000)
-def test_switch_languages_with_silence(tmp_path):
-    if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
-        pytest.fail("explicit live opt-in required")
+def test_switch_languages_with_silence(tmp_path, live_settings):
     from transcribe.provider import ModalAccount
 
-    (workspace,) = settings().workspace
+    (workspace,) = live_settings.workspace
     inputs = []
     for lang, marker in [("es", "libro"), ("en", "page")]:
         file = Path(os.environ["TRANSCRIBE_FIXTURES"]) / (lang + ".wav")
