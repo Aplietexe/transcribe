@@ -42,7 +42,7 @@ scripts/vm --feature cache-and-dedup
 # Full offline suite inside unshare -Urn (outbound blocked) + installed-wheel system tests
 scripts/vm --full
 
-# Full CI parity: static + wheel audit + full offline suite (coverage + skipped == 0) + 14-mutant gate
+# Static checks, wheel audit and the full offline suite with branch and subprocess coverage
 scripts/vm --extended
 ```
 
@@ -54,7 +54,7 @@ Store proof artifacts in `.audit/heaven-*/proof-<slug>/` (gitignored, preserved 
 
 1. **Commit SHA, clean tree, & wheel digest:** `git rev-parse HEAD`, `tree: clean` from `verify.sh` (never attribute dirty-tree proof to a commit SHA), plus `sha256sum dist/transcribe_filter-*.whl`.
 2. **Feature IDs & exact commands run:** literal commands and exit codes.
-3. **Observed product + external outputs:** CLI stdout/stderr/exit codes alongside independent verification (accepted call counts on `FakeModalServer`, on-disk cache entries, outbound-blocked canary, JUnit `tests > 0` with `skipped == 0`, and 14/14 mutants killed on `--extended`).
+3. **Observed product + external outputs:** CLI stdout/stderr/exit codes alongside independent verification (accepted call counts on `FakeModalServer`, on-disk cache entries, outbound-blocked canary, JUnit `tests > 0` with `skipped == 0`, and the coverage report on `--extended`).
 4. **Limits & unverified paths:** explicitly report any unmet host precondition (e.g., missing `unshare -Urn`, `ffmpeg`, `jq`, or `rg`) and note that live Modal GPU tests (`tests/live/`) were not run during offline verification. Never report a skipped test as verified.
 
 ## Cleanup
