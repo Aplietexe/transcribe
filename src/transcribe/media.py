@@ -205,7 +205,7 @@ def open_image(path: Path) -> Generator[Image.Image]:
             raise
         except Image.DecompressionBombError:
             raise Failure("the image is too large to decode safely", 2) from None
-        except (OSError, SyntaxError, TypeError, ValueError) as error:
+        except (KeyError, OSError, SyntaxError, TypeError, ValueError) as error:
             # A malformed TIFF can direct the decoder to seek to an invalid offset.
             if isinstance(error, OSError) and error.errno not in (None, errno.EINVAL):
                 raise
@@ -242,8 +242,9 @@ def load_image(path: Path) -> Image.Image:
             width = min(width, PIXELS // height)
         else:
             height = min(height, PIXELS // width)
-        if picture.mode == "I":
-            # Bicubic overshoot and block sums can overflow signed 32-bit samples.
+        if picture.mode in ("I", "F"):
+            # Bicubic overshoot breaks float calibration and can overflow int32.
+            # Pillow's block reduction can also overflow on wide integers.
             picture.thumbnail(
                 (width, height), Image.Resampling.BILINEAR, reducing_gap=None
             )
