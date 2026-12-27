@@ -6,7 +6,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -111,22 +111,32 @@ def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
         run.assert_not_called()
 
 
-def test_deploy_keeps_identity_failure_on_close(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("verified", [False, True])
+def test_deploy_close_failure(tmp_path, monkeypatch, capsys, verified):
     write_workspace_config(tmp_path)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
     def bad_close():
         raise RuntimeError("close failed")
 
-    async def refuse(route, lifetime, *, app_name):
+    async def connect(route, lifetime, *, app_name):
         lifetime.callback(bad_close)
-        raise Failure("identity mismatch", 77)
+        if not verified:
+            raise Failure("identity mismatch", 77)
+        return Mock(remaining=AsyncMock(return_value=Decimal("2.00")))
 
-    monkeypatch.setattr("transcribe.provider.ModalAccount.connect", refuse)
-    with pytest.raises(Failure, match="identity mismatch") as err:
-        deploy.main(["primary", "--check"])
-    assert err.value.code == 77
-    assert "teardown warning" in capsys.readouterr().err
+    monkeypatch.setattr("transcribe.provider.ModalAccount.connect", connect)
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    if verified:
+        with pytest.raises(RuntimeError, match="close failed"):
+            deploy.main(["primary"])
+    else:
+        with pytest.raises(Failure, match="identity mismatch") as err:
+            deploy.main(["primary", "--check"])
+        assert err.value.code == 77
+        assert "teardown warning" in capsys.readouterr().err
+    run.assert_not_called()
 
 
 def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):

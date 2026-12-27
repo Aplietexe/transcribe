@@ -472,7 +472,9 @@ def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
         assert "page " in out and len(srv.service.accepted) == 1
 
 
-@pytest.mark.parametrize("bad_config", ["[broken", 'loglevel = "bad"'])
+@pytest.mark.parametrize(
+    "bad_config", ["[broken", 'loglevel = "bad"', "log_pattern = 5"]
+)
 def test_malformed_modal_config_keeps_policy_frame_clean(tmp_path, bad_config):
     write_workspace_config(tmp_path / ".config")
     req = Request(protocol=1, kind="image", digest="3" * 64, pages=(1,))
