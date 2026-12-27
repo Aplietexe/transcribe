@@ -2,7 +2,7 @@
 
 One file goes in, and its whole text comes out, for free. The file can have any size, length and number of pages that the programs and services behind Transcribe can handle. This list is complete. Anything else may end in an error that says what went wrong.
 
-1. **Documents.** A PDF gives one `## Page N` heading and the text of every page asked for, once and in order, blank pages too. An image gives its text. Pages are read upright and at 300 dpi.
+1. **Documents.** A PDF gives one `## Page N` heading and the text of every page asked for, once and in order, blank pages too. An image gives its text. Pages are read upright and sharp enough for small print.
 2. **Recordings.** Audio or video gives the speech of its default track, in English or Spanish. The times are those of the recording. Silence gives an empty result.
 3. **Readable text.** Headings, lists, tables, formulas and ticked boxes survive as Markdown, and nothing that the model read is dropped. `--jsonl` gives the same text with page numbers or times, and what the model wrote.
 4. **Complete or no.** Exit 0 means that everything asked for was written. Cut-off or endlessly repeating output is an error, and so is a reply from workers with other settings. What was written before an error is correct.

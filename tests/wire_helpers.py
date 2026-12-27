@@ -40,7 +40,8 @@ def write_workspace_config(
         f"verified_on = {day}\ngrant = 30\nspend_limit = 0\n"
         for profile, name in workspaces
     ]
-    text = "\n".join(blocks)
+    # On a Mac the default host is the real helper on WSL.
+    text = 'host = "local"\n' + "\n".join(blocks)
     if rules:
         text = f"{text}\n{rules}"
     cfg = folder / "config.toml"

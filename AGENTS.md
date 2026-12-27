@@ -8,7 +8,11 @@ Read [requirements.md](requirements.md) and [assumptions.md](assumptions.md) fir
 
 ## When something goes wrong, or could
 
-This holds for a failed run, a reviewer's finding and an idea of your own. Take the first answer that fits:
+This holds for a failed run, a reviewer's finding and an idea of your own.
+
+**First say it from the user's side:** what they did, what they got and what they should have got, without naming anything inside the program. If nothing is wrong there, there is nothing to repair.
+
+Then take the first answer that fits:
 
 1. **An assumption closes it.** Change nothing. If none does but a reasonable one would, [add it](assumptions.md#adding-one). When new code is reviewed for the first time, this should be the usual answer.
 2. **Something is removed or changed so that it cannot happen.**
@@ -20,7 +24,8 @@ Whoever asks for code or a test says why the answers before it do not fit. Whoev
 ## Code
 
 - Every piece serves a requirement. If you cannot name it, remove the piece.
-- **The code sets no limits of its own.** It handles any size, length, number and duration that the things it uses can handle, and it is not built to go beyond them. For example, one run at Modal can take 24 hours. So we ask for 24 hours, and we do not split longer work. No time limit, maximum, counter or reserve of ours makes the program stop or refuse. A number may say how something is done, such as 300 dpi.
+- **Nothing inside the program is the user's problem.** A size, a number or a time may decide how the work is done, never whether it is done. Whoever brings in a number says what happens on the other side of it, and the answer has to be: the same result. So no time limit, maximum, counter or reserve of ours makes the program stop, refuse or hang.
+- **Only a bound of something outside may reach the user.** One run at Modal can take 24 hours, for example. We ask for all of it, and we do not build anything to go beyond it.
 - **Goals for speed are written in the documents, not in the code.** One example is "a command makes at most two round trips". A test may count the round trips from outside, but it never measures time.
 - One place turns everything unforeseen into exit 1 and says what went wrong.
 - One rule has one place. A comment says only what the code cannot, such as why, or an oddity of another program.
@@ -31,7 +36,7 @@ Whoever asks for code or a test says why the answers before it do not fit. Whoev
 - **A check is worth keeping if it can catch a fault that nobody thought of.** Whoever can name a fault can make it impossible instead. So there are no tests for a single imagined fault, no versions of the program broken on purpose, and no tests of tests.
 - **Check what must hold for every input, on much and varied input.** "Every page comes out once, in order, with its own text" is such a rule. Good input is real documents and recordings, saved OCR pages, generated files, and random orders of commands, kills and lost connections.
 - **Ask each question where the answer comes fastest.** Inside one process, a rule can be tried on thousands of inputs in a second. Start the installed program only for what shows nowhere else: that the parts fit together, two commands at once, a kill, a pipe, another computer.
-- **Two checks of one requirement look at it in different ways,** such as many random orders inside one process and a few with real programs. If both would fail for the same reason, the slower one goes.
+- **Two checks of one requirement look at it in different ways,** such as many random orders inside one process and a few with real programs.
 - **Judge what comes out, by something independent.** Not by private names, by calls inside, or by a copy of the program's own rule.
 - **Widen a check before you add one.** A real failure joins the input of the check that should have caught it, as the document itself or as a kind of file that is generated from now on.
 - **Try it yourself.** Before a review, use what you changed as an agent would, on files that the checks do not have. Say in the pull request what you ran and what came out.
