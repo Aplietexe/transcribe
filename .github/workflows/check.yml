@@ -106,30 +106,54 @@ jobs:
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --init-groups \
               env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" USER="$6" LOGNAME="$6" UV_OFFLINE=1 \
-              bash -euo pipefail -c "
-                .venv/bin/python - <<\"PY\"
+              bash -euo pipefail -s <<\INNER
+          shm_tmp=
+          cleanup() {
+            if [[ -n "$shm_tmp" ]]; then
+              rm -rf "$shm_tmp"
+            fi
+          }
+          trap cleanup EXIT
+          pytest_args=(-n 4 --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml)
+          if [[ -d /dev/shm && -w /dev/shm ]]; then
+            avail_kb=$(df -Pk /dev/shm | awk "NR==2 {print \$4}")
+            if [[ "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb >= 1048576 )); then
+              shm_tmp=$(mktemp -d /dev/shm/transcribe-ci-XXXXXX)
+              export TMPDIR="$shm_tmp"
+              export COVERAGE_FILE="$shm_tmp/.coverage"
+              pytest_args+=(--basetemp="$shm_tmp/pytest")
+              echo "Using /dev/shm temp root: $shm_tmp (${avail_kb} KiB free)"
+            else
+              echo "Skipping /dev/shm temp root (available=${avail_kb:-unknown} KiB < 1048576 KiB)"
+            fi
+          fi
+          .venv/bin/python - <<\PY
           import socket
           s = socket.socket()
           s.settimeout(1.0)
-          rc = s.connect_ex((\"1.1.1.1\", 443))
+          rc = s.connect_ex(("1.1.1.1", 443))
           s.close()
-          assert rc != 0, \"expected outbound network to be blocked in unshare --net\"
+          assert rc != 0, "expected outbound network to be blocked in unshare --net"
           PY
-                .venv/bin/pytest --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml
-                .venv/bin/python - <<\"PY\"
+          .venv/bin/pytest "${pytest_args[@]}"
+          unset COVERAGE_FILE
+          if [[ -n "$shm_tmp" ]]; then
+            rm -rf "$shm_tmp/pytest" "$shm_tmp"/.coverage*
+          fi
+          .venv/bin/python - <<\PY
           import xml.etree.ElementTree as ET
-          root = ET.parse(\"junit-linux.xml\").getroot()
-          suite = root if root.tag == \"testsuite\" else root.find(\"testsuite\")
-          assert suite is not None, \"missing testsuite\"
-          tests = int(suite.attrib[\"tests\"])
-          skipped = int(suite.attrib[\"skipped\"])
-          failures = int(suite.attrib[\"failures\"])
-          errors = int(suite.attrib[\"errors\"])
-          print(f\"offline-linux junit: tests={tests} skipped={skipped} failures={failures} errors={errors}\")
+          root = ET.parse("junit-linux.xml").getroot()
+          suite = root if root.tag == "testsuite" else root.find("testsuite")
+          assert suite is not None, "missing testsuite"
+          tests = int(suite.attrib["tests"])
+          skipped = int(suite.attrib["skipped"])
+          failures = int(suite.attrib["failures"])
+          errors = int(suite.attrib["errors"])
+          print(f"offline-linux junit: tests={tests} skipped={skipped} failures={failures} errors={errors}")
           assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
           PY
-                .venv/bin/python scripts/check_mutants.py
-              "
+          .venv/bin/python scripts/check_mutants.py
+          INNER
           ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)"
 
   offline-client-matrix:
