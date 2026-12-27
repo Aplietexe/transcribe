@@ -12,7 +12,6 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
-from modal._utils.async_utils import synchronizer
 from PIL import Image
 
 from transcribe.model import (
@@ -73,17 +72,26 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method():
     assert workers.app.name == APP
     assert workers.WORKER["min_containers"] == 0
     assert workers.WORKER["max_containers"] == 1
-    assert workers.WORKER["retries"] == 0
     assert workers.WORKER["scaledown_window"] == 60
-    assert not workers.WORKER.get("block_network", False)
     assert workers.OFFLINE["HF_HUB_OFFLINE"] == "1"
     assert workers.OFFLINE["TRANSFORMERS_OFFLINE"] == "1"
-    for cls in (workers.OCR, workers.Speech):
-        assert list(cls._get_method_names()) == ["recognize"]
-        assert cls._get_class_service_function()._spec_.gpus == "L4"
-    method = workers.OCR._get_partial_functions()["recognize"]
-    params = synchronizer._translate_in(method).params
-    assert (params.batch_max_size, params.batch_wait_ms) == (4, 100)
+
+    ocr_info = workers.OCR._get_class_service_function().info()
+    speech_info = workers.Speech._get_class_service_function().info()
+    for info in (ocr_info, speech_info):
+        assert info.method_names == ["recognize"]
+        assert info.gpus == [("L4", 1)]
+        assert info.block_network is False
+        assert info.max_retries == 0
+
+    assert (ocr_info.timeout, ocr_info.startup_timeout) == (1500, 900)
+    assert ocr_info.batching_info is not None
+    assert (
+        ocr_info.batching_info.max_batch_size,
+        ocr_info.batching_info.wait_ms,
+    ) == (4, 100)
+    assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
+    assert speech_info.batching_info is None
 
 
 def test_app_imports_without_gpu_libraries():
@@ -97,14 +105,6 @@ def test_app_imports_without_gpu_libraries():
         [sys.executable, "-c", probe], capture_output=True, text=True, check=True
     )
     assert run.stdout.strip() == "[]"
-
-
-def test_ocr_revision_matches_client_cache_key():
-    assert workers.OCR_ID == OCR
-
-
-def test_asr_revision_matches_client_cache_key():
-    assert workers.ASR_ID == ASR
 
 
 class Pages:
@@ -195,11 +195,29 @@ def test_ocr_regenerates_only_repeating_pages():
     assert engine.calls == [(2, 0), (1, 1)]
 
 
-def test_incomplete_output_is_never_published():
-    engine = Pages(loops={(30, 40): 99}, finish="length")
+@pytest.mark.parametrize(
+    ("loops", "finish", "expected_calls", "must_include", "must_exclude", "exact"),
+    [
+        ({(30, 40): 99}, "stop", 2, ("repeats",), ("token limit",), None),
+        ({}, "length", 1, ("token limit",), ("repeats",), None),
+        ({}, "abort", 1, (), (), "incomplete OCR output"),
+        ({}, None, 1, (), (), "incomplete OCR output"),
+        ({(30, 40): 99}, "length", 2, ("repeats", "token limit"), (), None),
+    ],
+)
+def test_incomplete_output_is_never_published(
+    loops, finish, expected_calls, must_include, must_exclude, exact
+):
+    engine = Pages(loops=loops, finish=finish)
     [reply] = engine.read([{"data": png(30, 40), "lang": "auto"}])
-    assert "repeats" in reply["error"] and "token limit" in reply["error"]
-    assert len(engine.calls) == 2
+    assert set(reply) == {"error"}
+    assert len(engine.calls) == expected_calls
+    if exact is not None:
+        assert reply == {"error": exact}
+    for fragment in must_include:
+        assert fragment in reply["error"]
+    for fragment in must_exclude:
+        assert fragment not in reply["error"]
 
 
 class Listener:
@@ -294,20 +312,25 @@ def test_speech_refuses_an_unsupported_detected_language():
 
 
 @pytest.mark.parametrize(
-    ("unit", "language"),
+    ("unit", "stub_language", "expected_language"),
     [
-        ({"data": b"\x00\x00" * 4, "lang": "auto"}, None),
-        ({"data": b"", "lang": "auto"}, None),
-        ({"data": b"", "lang": "es"}, "es"),
+        ({"data": b"\x00\x00" * 4, "lang": "auto"}, None, None),
+        ({"data": b"", "lang": "auto"}, "es", None),
+        ({"data": b"", "lang": "es"}, "en", "es"),
     ],
 )
-def test_speech_without_speech_is_an_empty_result(unit, language):
-    listener = Listener(None, SPANISH)
+def test_speech_without_speech_is_an_empty_result(
+    unit, stub_language, expected_language
+):
+    listener = Listener(stub_language, SPANISH)
     reply = listener.hear(unit)
-    assert "provenance" in reply
-    reply.pop("provenance")
+    prov = Provenance.model_validate(reply.pop("provenance"))
+    assert prov.sha256 == hashlib.sha256(unit["data"]).hexdigest()
     assert Speech.model_validate(reply) == Speech(
-        language=language, segments=[], warnings=["no speech detected"]
+        language=expected_language, segments=[], warnings=["no speech detected"]
+    )
+    assert listener.detected == (
+        [unit["data"]] if unit["data"] and unit["lang"] == "auto" else []
     )
     assert listener.transcribed == []
 

@@ -4,11 +4,12 @@
 
 `OCR().recognize` and `Speech().recognize` take one unit, {"data": bytes, "lang": str}.
 OCR reads a PNG with lang "auto". Speech reads a whole recording as s16le mono 16 kHz
-PCM with lang "auto", "es" or "en". Each returns a dict that validates as
-transcribe.model.Layout or transcribe.model.Speech, with times in seconds from the first
-sample, or {"error": str} when that unit can never be recognized. A raised exception is
-a worker failure, not a verdict on the unit. Logs carry digests, sizes and timings, never
-text or media.
+PCM with lang "auto", "es" or "en". Each non-error reply holds the fields of
+transcribe.model.Layout or transcribe.model.Speech (with times in seconds from the first
+sample) plus a top-level "provenance" dict (transcribe.model.Provenance, verified and
+stripped before model validation), or {"error": str} when the unit can never be
+recognized. A raised exception is a worker failure, not a verdict on the unit. Logs
+carry digests, sizes and timings, never text or media.
 """
 
 import hashlib
@@ -96,11 +97,12 @@ def emit(event: dict) -> None:
     print(json.dumps(event, separators=(",", ":")), flush=True)
 
 
-def fingerprint(unit) -> dict:
+def fingerprint(unit) -> tuple[str, dict]:
     data = unit.get("data") if isinstance(unit, dict) else None
     if not isinstance(data, bytes):
-        return {}
-    return {"sha256": hashlib.sha256(data).hexdigest()[:16], "bytes": len(data)}
+        return "", {}
+    digest = hashlib.sha256(data).hexdigest()
+    return digest, {"sha256": digest[:16], "bytes": len(data)}
 
 
 def checked(unit, langs: tuple[str, ...]) -> tuple[bytes, str]:
@@ -131,7 +133,8 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
     notes: list[dict] = []
     pages = {}
     for i, unit in enumerate(units):
-        notes.append(fingerprint(unit))
+        digest, note = fingerprint(unit)
+        notes.append(note)
         try:
             data, _ = checked(unit, ("auto",))
             image = decode_png(data)
@@ -150,7 +153,7 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
                     "app": APP,
                     "settings": OCR_SETTINGS,
                     "revision": OCR_ID,
-                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "sha256": digest,
                     "input_id": str(context.get("first_input") or ""),
                 },
             }
@@ -173,16 +176,16 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
         )
         tries.update(dict.fromkeys(again, attempt))
     for i in order:
-        reply, completion = replies[i], done[i]
-        reply["html"] = completion.text
+        completion = done[i]
+        problems: list[str] = []
         if looping(completion.text):
-            reply["warnings"].append("output still repeats after retry")
+            problems.append("output still repeats after retry")
         if completion.finish == "length":
-            reply["warnings"].append(f"output stopped at the {MAX_TOKENS}-token limit")
-        if reply["warnings"] or completion.finish != "stop":
-            replies[i] = {
-                "error": "; ".join(reply["warnings"]) or "incomplete OCR output"
-            }
+            problems.append(f"output stopped at the {MAX_TOKENS}-token limit")
+        if problems or completion.finish != "stop":
+            replies[i] = {"error": "; ".join(problems) or "incomplete OCR output"}
+        else:
+            replies[i]["html"] = completion.text
         notes[i] |= {
             "tokens": completion.tokens,
             "finish": completion.finish,
@@ -204,7 +207,8 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
     """Recognize one recording. `detect` names the language of its first speech, or
     None without speech; `transcribe` returns aligned WhisperX segments."""
     started = time.monotonic()
-    note = {"event": "speech", **context, **fingerprint(unit)}
+    digest, info = fingerprint(unit)
+    note = {"event": "speech", **context, **info}
     try:
         pcm, lang = checked(unit, ("auto", *ALIGNERS))
         if len(pcm) % 2:
@@ -220,7 +224,7 @@ def hear(unit, detect, transcribe, context: dict) -> dict:
             "app": APP,
             "settings": SPEECH_SETTINGS,
             "revision": ASR_ID,
-            "sha256": hashlib.sha256(pcm).hexdigest(),
+            "sha256": digest,
             "input_id": str(context.get("input") or ""),
         }
         note |= {
@@ -272,8 +276,7 @@ def speech_reply(language: str | None, segments: list[dict]) -> dict:
 
 def finite(value) -> bool:
     return (
-        value is not None
-        and isinstance(value, (int, float))
+        isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(value)
     )
