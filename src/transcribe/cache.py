@@ -156,10 +156,15 @@ async def submit(
     page: int,
     data: bytes,
 ) -> Pending:
+    if router.stopped:
+        raise router.stopped
     publish(path, pending)
     try:
         call = await router.submit(request, data)
     except NotSubmitted as exc:
+        if exc is router.stopped:
+            path.unlink()
+            raise
         router.stop(page, exc)
         record_failure(path, pending.key, exc)
         raise
@@ -249,18 +254,13 @@ class Cache:
             if isinstance(entry, Failed):
                 if entry != hit:
                     raise Failure(entry.message, entry.code)
+                hand_off_failure(slot, entry)
                 entry = None
             if entry is None:
-                if isinstance(hit, Failed):
-                    hand_off_failure(slot, hit)
-                if self.router.stopped:
-                    raise self.router.stopped
                 try:
                     name, account = await self.router.choose(request)
                     data = await media(page)
                     await turn.aclose()
-                    if self.router.stopped:
-                        raise self.router.stopped
                     pending = Pending(
                         key=key,
                         workspace=name,

@@ -67,7 +67,7 @@ class Router:
         self.lock = asyncio.Lock()
         self.accounts: dict[str, Account] = {}
         self.pinned: Workspace | None = None
-        self.stopped: Failure | None = None
+        self.stopped: NotSubmitted | None = None
         self.left = 0
         self.checked = 0.0
 
@@ -81,7 +81,7 @@ class Router:
 
     def stop(self, page: int, cause: Failure) -> None:
         if self.stopped is None:
-            self.stopped = Failure(
+            self.stopped = NotSubmitted(
                 f"submission stopped by unit {page}: {cause}", cause.code
             )
 
@@ -89,18 +89,21 @@ class Router:
         if self.stopped:
             raise self.stopped
         if not verified(w.verified_on, self._today()):
-            raise Failure("workspace verification expired", 77)
+            raise NotSubmitted("workspace verification expired", 77)
 
     async def _check(self, w: Workspace, account: Account, request: Request) -> None:
         self._check_enrollment(w)
         now = self._clock()
         if not self.left or now - self.checked >= 60:
-            credit = await account.remaining()
+            try:
+                credit = await account.remaining()
+            except Failure as exc:
+                raise NotSubmitted(str(exc), exc.code) from exc
             self._check_enrollment(w)
             if self._clock() - now >= 60:
-                raise Failure("billing check timed out", 75)
+                raise NotSubmitted("billing check timed out", 75)
             if credit < required(request):
-                raise Failure(f"insufficient credit in {w.name}", 75)
+                raise NotSubmitted(f"insufficient credit in {w.name}", 75)
             self.left = 4 if request.kind == "pdf" else 1
             self.checked = now
 
@@ -113,10 +116,7 @@ class Router:
                 or (request.scope is not None and w.name not in request.scope)
             ):
                 raise NotSubmitted("workspace differs from pinned account", 77)
-            try:
-                await self._check(w, account, request)
-            except Failure as exc:
-                raise NotSubmitted(str(exc), exc.code) from exc
+            await self._check(w, account, request)
             self.left -= 1
 
     async def submit(self, request: Request, data: bytes) -> str:
