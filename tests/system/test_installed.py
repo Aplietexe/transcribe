@@ -145,6 +145,7 @@ def _file_request(path: Path, kind: Kind, pages: tuple[int, ...] = (1,)) -> Requ
         protocol=1,
         digest=hashlib.sha256(path.read_bytes()).hexdigest(),
         kind=kind,
+        audio_format="flac" if kind == "speech" else None,
         pages=pages,
     )
 
@@ -319,23 +320,66 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         assert rec["start"] == pytest.approx(2.0, abs=0.01)
         assert rec["words"][0]["start"] == pytest.approx(2.0, abs=0.01)
         assert len(srv.service.accepted) == 5
+        assert srv.service.accepted[4].data.startswith(b"fLaC")
+        assert len(srv.service.accepted[4].data) < 2 * 16000 * 2
 
         silent_wav = _make_wav(tmp_path / "silent.wav", seconds=1, silent=True)
+
+        settings = "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1"
 
         def silent_handler(call):
             return {
                 "language": None,
                 "segments": [],
                 "warnings": ["no speech detected"],
-                "provenance": _provenance(
-                    call.sha256, settings=SPEECH_SETTINGS, revision=ASR
-                ),
+                "provenance": _provenance(call.sha256, settings=settings, revision=ASR),
             }
 
         srv.service.handler = silent_handler
+        stale = invoke(silent_wav, binary=host_cli)
+        assert stale.returncode == 75 and stale.stdout == b""
+        assert b"redeploy" in stale.stderr
+        key = _file_request(silent_wav, "speech").key(1)
+        entry = tmp_path / ".cache/transcribe" / key[:2] / f"{key}.json"
+        failed = json.loads(entry.read_bytes())
+        assert failed["code"] == 75 and "result" not in failed
+
+        settings = SPEECH_SETTINGS
         sil = invoke(silent_wav, binary=host_cli)
+        assert len(srv.service.accepted) == 7
         assert sil.returncode == 0 and sil.stdout == b""
         assert b"no speech detected" in sil.stderr
+
+
+@pytest.mark.parametrize(
+    ("status", "error", "message"),
+    [
+        (0, "No space left on device", b"disk space"),
+        (1, "No space left on device", b"disk space"),
+        (0, "Disk quota exceeded", b"cannot write temporary FLAC"),
+    ],
+)
+def test_write_failure_never_submits_partial_audio(
+    installed_envs, invoke, tmp_path, status, error, message
+):
+    write_workspace_config(tmp_path / ".config")
+    wav = _make_wav(tmp_path / "voice.wav")
+    encoder = tmp_path / "ffmpeg"
+    encoder.write_text(
+        '#!/bin/sh\nPATH=${PATH#*:} ffmpeg "$@" || exit $?\n'
+        f'echo "Error writing trailer: {error}" >&2\nexit {status}\n'
+    )
+    encoder.chmod(0o755)
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        result = invoke(
+            wav,
+            binary=installed_envs["host_cli"],
+            extra_env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        )
+        assert result.returncode == 1 and result.stdout == b""
+        assert message in result.stderr
+        assert not srv.service.accepted
 
 
 def test_concurrent_installed_clients_deduplicate_overlapping_page(

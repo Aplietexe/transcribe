@@ -1,6 +1,7 @@
 import io
 import json
 import math
+import random
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from PIL import Image
 
+from tests.fakes.audio import speech_flac
 from transcribe import media
 from transcribe.media import PIXELS, Media, prepare
 from transcribe.model import Failure, Request
@@ -44,8 +46,16 @@ def tone(path: Path, onset: float, rate: int = 48000, channels: int = 2) -> Path
     return path
 
 
-def onsets(pcm: bytes) -> list[float]:
-    samples = array("h", pcm)
+def decode_flac(data: bytes) -> bytes:
+    assert data.startswith(b"fLaC")
+    return subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-xerror", "-i", "pipe:0", "-f", "s16le", "pipe:1"],
+        input=data,
+    )
+
+
+def onsets(audio: bytes) -> list[float]:
+    samples = array("h", decode_flac(audio))
     loud = [i for i, level in enumerate(samples) if abs(level) > 3000]
     starts = [i for n, i in enumerate(loud) if n == 0 or i - loud[n - 1] > 1600]
     return [i / 16000 for i in starts]
@@ -299,11 +309,70 @@ def lecture(tmp_path) -> Path:
 
 
 def test_default_audio_track_is_extracted_with_its_offset(lecture):
-    request, pcm = load(lecture, "es")
+    request, flac_audio = load(lecture, "es")
     assert (request.kind, request.lang) == ("speech", "es")
     assert (request.offset, request.duration) == (2.0, 3.0)
+    pcm = decode_flac(flac_audio)
     assert len(pcm) == 3 * 16000 * 2
-    assert onsets(pcm) == [pytest.approx(1.0, abs=0.005)]
+    assert len(flac_audio) < len(pcm)
+    assert onsets(flac_audio) == [pytest.approx(1.0, abs=0.005)]
+
+
+def test_encoded_limit_still_applies_to_incompressible_audio(tmp_path, monkeypatch):
+    pcm = random.Random(1).randbytes(32000)
+    monkeypatch.setattr(media, "MAX_MEDIA", len(pcm))
+    with pytest.raises(Failure, match="exceeds") as err:
+        speech_flac(tmp_path, pcm)
+    assert err.value.code == 2
+
+
+def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
+    wav = tone(tmp_path / "speech.wav", 1.0)
+    mp3 = tmp_path / "tagged.mp3"
+    ffmpeg(
+        "-i",
+        wav,
+        "-metadata",
+        "title=SECRET_TITLE",
+        "-metadata",
+        "artist=SECRET_ARTIST",
+        mp3,
+    )
+    mono_mp3 = tmp_path / "mono.mp3"
+    ffmpeg("-i", wav, "-ac", "1", "-ar", "44100", mono_mp3)
+    joined = tmp_path / "joined.mp3"
+    joined.write_bytes(mp3.read_bytes() + mono_mp3.read_bytes() + mp3.read_bytes())
+    for source in (wav, mp3, joined):
+        mono = ["-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
+        expected = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                str(source),
+                "-af",
+                "aresample=async=1",
+                *mono,
+            ]
+        )
+        _, data = load(source)
+        assert decode_flac(data) == expected
+        assert len(data) * 2 < len(expected)
+        assert b"SECRET_TITLE" not in data and b"SECRET_ARTIST" not in data
+
+
+def test_zero_sample_audio_track_is_refused(tmp_path):
+    empty = tmp_path / "empty.wav"
+    with wave.open(str(empty), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(b"")
+    with pytest.raises(Failure, match="no samples") as err:
+        load(empty)
+    assert err.value.code == 2
 
 
 def test_audio_limit_is_inclusive_and_checked_before_transfer(tmp_path, monkeypatch):
@@ -313,7 +382,9 @@ def test_audio_limit_is_inclusive_and_checked_before_transfer(tmp_path, monkeypa
     monkeypatch.setattr(media, "CHUNK", 4096)
     with prepare(path, DIGEST, None, None, None) as source:
         monkeypatch.setattr(media, "MAX_MEDIA", len(expected))
-        assert payload(source) == expected
+        encoded = payload(source)
+        assert len(encoded) < len(expected)
+        assert decode_flac(encoded) == expected
         monkeypatch.setattr(media, "MAX_MEDIA", len(expected) - 1)
         with pytest.raises(Failure, match="exceeds") as err, source.payload(1):
             pytest.fail("oversized audio became available for transfer")
@@ -414,7 +485,9 @@ def test_ffmpeg_does_not_follow_playlists(playlist_media, name, text):
     with pytest.raises(
         Failure, match="cannot decode the audio track"
     ) as decode_refused:
-        media.decode_audio(playlist, streams[0]["index"], io.BytesIO())
+        media.encode_flac(
+            playlist, streams[0]["index"], playlist.parent / (name + ".flac")
+        )
     assert decode_refused.value.code == 2
 
 

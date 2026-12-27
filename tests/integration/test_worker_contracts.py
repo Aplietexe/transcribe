@@ -8,7 +8,7 @@ import modal
 import modal._functions
 import modal.config
 
-from transcribe import media, model, provider
+from transcribe import media, model, provider, wire
 from transcribe.billing import TerminalFailure
 from workers import app as workers
 
@@ -29,6 +29,7 @@ def test_settings_strings_match_worker_constants_and_locks():
     assert workers.ASR_ID == model.ASR
     assert workers.OCR_SETTINGS == model.OCR_SETTINGS
     assert workers.SPEECH_SETTINGS == model.SPEECH_SETTINGS
+    assert workers.MAX_PCM_BYTES == wire.MAX_MEDIA
 
     ocr_lock = ROOT / "workers/ocr/uv.lock"
     speech_lock = ROOT / "workers/speech/uv.lock"
@@ -45,7 +46,7 @@ def test_settings_strings_match_worker_constants_and_locks():
     en_sha = workers.ALIGNERS["en"].sha256[:8]
     es_sha = workers.ALIGNERS["es"].sha256[:8]
     expected_speech = (
-        f"pcm16/{workers.SAMPLE_RATE // 1000}k/mono/whisperx{whisperx_ver}/"
+        f"flac16/{workers.SAMPLE_RATE // 1000}k/mono/whisperx{whisperx_ver}/"
         f"large-v3/fp16/{workers.SPEECH_BATCH}/align-en-{en_sha}-es-{es_sha}"
     )
     assert model.SPEECH_SETTINGS == expected_speech

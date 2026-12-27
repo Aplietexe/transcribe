@@ -101,7 +101,7 @@ def exchange(source: Media, jsonl: bool, reader: IO[bytes], writer: IO[bytes]) -
 
     request = source.request
     receive_hello(reader)
-    send_to_host(writer, request.model_dump_json().encode(), reader)
+    send_to_host(writer, request.model_dump_json(exclude_none=True).encode(), reader)
     pages = set(request.pages)
     for page in request.pages:
         while True:

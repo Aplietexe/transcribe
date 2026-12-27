@@ -127,6 +127,7 @@ def test_unavailable_route_and_empty_scope_never_request_media(private):
     unconfigured = Request(
         protocol=1,
         kind="speech",
+        audio_format="flac",
         lang="en",
         digest="f" * 64,
         pages=(1,),
@@ -141,6 +142,7 @@ def test_unavailable_route_and_empty_scope_never_request_media(private):
     forbidden = Request(
         protocol=1,
         kind="speech",
+        audio_format="flac",
         lang="en",
         digest="f" * 64,
         pages=(1,),

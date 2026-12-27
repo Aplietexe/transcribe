@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.fakes.audio import speech_flac
 from transcribe.billing import Router
 from transcribe.cache import Cache
 from transcribe.model import Request, Speech
@@ -40,8 +41,9 @@ def test_switch_languages_with_silence(tmp_path, live_settings):
                 return await ModalAccount.connect(route, lifetime)
 
             for lang, marker, lead, pcm in inputs:
+                recording = speech_flac(tmp_path, pcm)
 
-                async def media(page, data=pcm):
+                async def media(page, data=recording):
                     return data
 
                 duration = len(pcm) / 32000
@@ -49,6 +51,7 @@ def test_switch_languages_with_silence(tmp_path, live_settings):
                     protocol=1,
                     digest=hashlib.sha256(pcm).hexdigest(),
                     kind="speech",
+                    audio_format="flac",
                     pages=(1,),
                     duration=duration,
                 )

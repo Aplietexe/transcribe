@@ -1,6 +1,7 @@
 """Real Modal 1.7.1 SDK integration tests against the local loopback gRPC server."""
 
 import asyncio
+import random
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -15,6 +16,7 @@ from modal._utils import async_utils, blob_utils, grpc_utils
 from modal._utils.function_utils import _process_result
 from modal_proto import api_pb2
 
+from tests.fakes.audio import speech_flac
 from tests.fakes.modal_grpc import FakeModalServer, WorkspaceSpec
 from transcribe.billing import NotSubmitted, TerminalFailure
 from transcribe.config import Workspace
@@ -143,7 +145,12 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch, fast_retr
         srv.configure_in_process(monkeypatch, tmp_path)
         ocr_req = Request(protocol=1, digest="1" * 64, kind="image", pages=(1,))
         sp_req = Request(
-            protocol=1, digest="2" * 64, kind="speech", pages=(1,), lang="es"
+            protocol=1,
+            digest="2" * 64,
+            kind="speech",
+            audio_format="flac",
+            pages=(1,),
+            lang="es",
         )
 
         async def scenario():
@@ -158,8 +165,8 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch, fast_retr
                 assert srv.service.calls[c1].worker == "OCR"
                 assert srv.service.calls[c1].blob_backed is False
 
-                big_pcm = b"\x01\x00" * 16000  # 32 KiB
-                c2 = await acct.submit(sp_req, big_pcm)
+                recording = speech_flac(tmp_path, random.Random(1).randbytes(32000))
+                c2 = await acct.submit(sp_req, recording)
                 r2 = await acct.fetch(c2)
                 assert isinstance(r2, dict) and r2["language"] == "es"
                 assert srv.service.calls[c2].worker == "Speech"
@@ -195,7 +202,7 @@ def test_submit_inline_blob_speech_and_refusals(tmp_path, monkeypatch, fast_retr
                 puts_before = srv.blobs.put_attempts
                 srv.blobs.fail_put = True
                 with pytest.raises(NotSubmitted) as err:
-                    await acct.submit(sp_req, big_pcm)
+                    await acct.submit(sp_req, recording)
                 assert err.value.code == 75
                 assert len(srv.service.accepted) == before
                 assert srv.blobs.put_attempts == puts_before + 3
@@ -354,7 +361,9 @@ def test_concurrent_submissions_share_lookups_until_deployment_disappears(
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, tmp_path)
         pdf = Request(protocol=1, digest="5" * 64, kind="pdf", pages=(1, 2, 3, 4))
-        speech = Request(protocol=1, digest="6" * 64, kind="speech", pages=(1,))
+        speech = Request(
+            protocol=1, digest="6" * 64, kind="speech", audio_format="flac", pages=(1,)
+        )
         workers = srv.service.workspaces["owner"].apps[("transcribe-v1", "main")]
 
         async def scenario():

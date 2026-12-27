@@ -4,6 +4,7 @@ import io
 import math
 import re
 import subprocess
+import sys
 import tempfile
 from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager
@@ -92,11 +93,13 @@ class Media(NamedTuple):
     @contextmanager
     def payload(self, page: int) -> Generator[Frame]:
         if self.track is not None:
-            with tempfile.TemporaryFile(dir=self.path.parent) as audio:
-                decode_audio(self.path, self.track.index, audio)
-                size = audio.tell()
-                audio.seek(0)
-                yield Frame(size, audio_chunks(audio, size))
+            with tempfile.TemporaryDirectory(
+                dir=self.path.parent, ignore_cleanup_errors=sys.platform == "win32"
+            ) as folder:
+                output = Path(folder) / "speech.flac"
+                size = encode_flac(self.path, self.track.index, output)
+                with output.open("rb") as audio:
+                    yield Frame(size, audio_chunks(audio, size))
             return
         with self.image(page) as image:
             buffer = io.BytesIO()
@@ -153,6 +156,7 @@ def prepare(
         protocol=1,
         digest=digest,
         kind="speech",
+        audio_format="flac",
         pages=(1,),
         lang=LANGUAGES[lang or "auto"],
         scope=scope,
@@ -263,33 +267,73 @@ def default_track(path: Path) -> Track:
     return Track(track.index, max(0.0, start - origin), max(0.0, duration))
 
 
-def decode_audio(path: Path, index: int, audio: IO[bytes]) -> None:
-    decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *GUARD]
-    mono = "-af aresample=async=1 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le pipe:1"
-    command = [*decode, "-i", f"file:{path}", "-map", f"0:{index}", *mono.split()]
+@contextmanager
+def ffmpeg(
+    args: list[str],
+    *,
+    stdin: IO[bytes] | int = subprocess.DEVNULL,
+    stdout: int = subprocess.DEVNULL,
+    stderr: int = subprocess.DEVNULL,
+) -> Generator[subprocess.Popen[bytes]]:
     try:
         proc = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            ["ffmpeg", "-nostdin", "-v", "error", *args],
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
         )
     except FileNotFoundError:
         raise Failure("ffmpeg is not installed") from None
     with proc:
-        assert proc.stdout is not None
         try:
-            while chunk := proc.stdout.read(min(CHUNK, MAX_MEDIA - audio.tell() + 1)):
-                if audio.tell() + len(chunk) > MAX_MEDIA:
-                    raise Failure("media payload exceeds 1 GiB", 2)
-                audio.write(chunk)
-            if proc.wait():
-                raise Failure("cannot decode the audio track", 2)
+            yield proc
         finally:
             if proc.poll() is None:
                 proc.kill()
-    if not audio.tell():
-        raise Failure("the audio track has no samples", 2)
+
+
+def encode_flac(path: Path, index: int, output: Path) -> int:
+    # FFmpeg 4.4 loses partial FLAC frames when the source changes sample rate
+    # or channel count. Feed the encoder a stream whose format never changes.
+    mono = "-af aresample=async=1 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le pipe:1"
+    decode = [*GUARD, "-i", f"file:{path}", "-map", f"0:{index}", *mono.split()]
+    pcm = "-f s16le -ar 16000 -ac 1 -i pipe:0"
+    encode = [
+        *pcm.split(),
+        "-af",
+        f"atrim=end_sample={MAX_MEDIA // 2 + 1}",
+        "-f",
+        "flac",
+        "-fs",
+        str(MAX_MEDIA + 1),
+        f"file:{output}",
+    ]
+    with ffmpeg(decode, stdout=subprocess.PIPE) as decoder:
+        assert decoder.stdout is not None
+        with ffmpeg(encode, stdin=decoder.stdout, stderr=subprocess.PIPE) as encoder:
+            decoder.stdout.close()
+            assert encoder.stderr is not None
+            # FFmpeg 4.4 can exit successfully after a failed final write.
+            if error := encoder.stderr.readline():
+                if b"No space left on device" in error:
+                    raise Failure("not enough temporary disk space to encode audio")
+                raise Failure("cannot write temporary FLAC audio")
+            if encoder.wait():
+                raise Failure("cannot encode the audio track")
+        # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
+        size = output.stat().st_size
+        with output.open("rb") as audio:
+            header = audio.read(42)
+        if len(header) < 42 or not header.startswith(b"fLaC"):
+            raise Failure("invalid FLAC output from ffmpeg")
+        samples = int.from_bytes(header[21:26]) & ((1 << 36) - 1)
+        if size > MAX_MEDIA or samples * 2 > MAX_MEDIA:
+            raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
+        if decoder.wait():
+            raise Failure("cannot decode the audio track", 2)
+        if not samples:
+            raise Failure("the audio track has no samples", 2)
+        return size
 
 
 def audio_chunks(audio: IO[bytes], size: int) -> Iterator[bytes]:
@@ -297,7 +341,7 @@ def audio_chunks(audio: IO[bytes], size: int) -> Iterator[bytes]:
         try:
             chunk = audio.read(min(CHUNK, size))
         except OSError as exc:
-            raise Failure(f"cannot read decoded audio: {exc}") from exc
+            raise Failure(f"cannot read encoded audio: {exc}") from exc
         if not chunk:
             raise Failure("interrupted local audio read")
         size -= len(chunk)

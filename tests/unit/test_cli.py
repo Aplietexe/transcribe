@@ -67,7 +67,9 @@ def test_payload_only_when_requested_and_ack_after_output(tmp_path, capsysbinary
     output = io.BytesIO()
     exchange(Media(req, path), False, incoming, output)
     output.seek(0)
-    assert json.loads(receive(output))["kind"] == "image"
+    request = json.loads(receive(output))
+    assert request["kind"] == "image"
+    assert "audio_format" not in request
     with Image.open(io.BytesIO(receive(output))) as img:
         assert img.size == (12, 20) and img.getpixel((0, 0)) == (255, 0, 0)
     assert receive(output) == b"" and output.read() == b""
@@ -209,7 +211,9 @@ def test_exited_helper_preserves_queued_error_on_pipe_close(tmp_path, monkeypatc
 
 
 def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbinary):
-    req = Request(protocol=1, digest="3" * 64, kind="speech", pages=(1,))
+    req = Request(
+        protocol=1, digest="3" * 64, kind="speech", audio_format="flac", pages=(1,)
+    )
     incoming = replies(
         {
             "page": 1,
@@ -220,7 +224,10 @@ def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbin
             },
         }
     )
-    exchange(Media(req, tmp_path / "absent"), True, incoming, io.BytesIO())
+    outgoing = io.BytesIO()
+    exchange(Media(req, tmp_path / "absent"), True, incoming, outgoing)
+    outgoing.seek(0)
+    assert json.loads(receive(outgoing))["audio_format"] == "flac"
     captured = capsysbinary.readouterr()
     assert captured.out == b"" and b"no speech detected" in captured.err
 
