@@ -120,6 +120,14 @@ def test_choices_keep_the_selected_answer_in_prose_and_table_cells(kind):
     assert record["html"] == raw
 
 
+def test_table_distinguishes_unquoted_choices_from_text_fields():
+    raw = (
+        "<table><tr><td><input checked/> A <input type=CHECKBOX/> B "
+        '<input type="text"/></td></tr></table>'
+    )
+    assert markdown(raw) == "<table><tr><td>☑ A ☐ B <input/></td></tr></table>"
+
+
 @pytest.mark.parametrize(
     ("overlap", "picture"),
     [

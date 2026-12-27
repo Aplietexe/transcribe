@@ -91,7 +91,11 @@ def _converter() -> MarkdownConverter:
             return f"\n\n{el}\n\n"
 
         def convert_input(self, el, text, parent_tags):
-            return "☑" if el.has_attr("checked") else "☐"
+            mark = "☑" if el.has_attr("checked") else "☐"
+            kind = el.get("type", "checkbox").lower().removesuffix("/")
+            if "table" in parent_tags and kind in ("checkbox", "radio"):
+                el.replace_with(mark)
+            return mark
 
     return Converter(
         heading_style="ATX",
