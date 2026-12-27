@@ -1,6 +1,5 @@
 import sys
 import unicodedata
-from datetime import date
 from pathlib import Path
 
 import pytest
@@ -9,14 +8,7 @@ from hypothesis import settings as hsettings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from transcribe.config import (
-    Rule,
-    Settings,
-    Workspace,
-    cache_root,
-    config_path,
-    settings,
-)
+from transcribe.config import Rule, Settings, cache_root, config_path, settings
 from transcribe.model import Failure
 
 
@@ -25,17 +17,45 @@ def test_restrict_cwd_and_source(tmp_path, monkeypatch):
     manual = tmp_path / "manual"
     for p in (owner, manual):
         p.mkdir()
-    symlink = tmp_path / "alias"
-    symlink.symlink_to(manual, target_is_directory=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(owner, target_is_directory=True)
+    inbound = tmp_path / "inbound"
+    outbound = manual / "outbound"
+    inbound.symlink_to(manual, target_is_directory=True)
+    outbound.symlink_to(owner, target_is_directory=True)
     cfg = Settings(
-        rule=[Rule(path=str(owner), allow=["owner"]), Rule(path=str(manual), allow=[])]
+        rule=[Rule(path=str(alias), allow=["owner"]), Rule(path=str(manual), allow=[])]
     )
     monkeypatch.chdir(owner)
     assert cfg.scope(None) == ("owner",)
-    with pytest.raises(Failure):
-        cfg.scope(symlink / "book")
-    with pytest.raises(Failure):
+    assert cfg.scope(tmp_path / "book") == ("owner",)
+    with pytest.raises(Failure) as err:
         cfg.scope(manual / "book")
+    assert err.value.code == 77
+
+    monkeypatch.chdir(tmp_path)
+    assert cfg.scope(tmp_path / "book") is None
+    assert cfg.scope(owner / "book") == ("owner",)
+    assert cfg.scope(alias / "book") == ("owner",)
+    for folder in (manual, inbound, outbound):
+        with pytest.raises(Failure) as err:
+            cfg.scope(folder / "book")
+        assert err.value.code == 77
+
+
+@pytest.mark.parametrize(
+    "path", ["relative/folder", "~no-such-transcribe-user/notes", "~/bad\0path"]
+)
+def test_invalid_rule_path_fails_closed(monkeypatch, path):
+    # Windows can guess a sibling profile for an unknown user if USERNAME is set.
+    monkeypatch.delenv("USERNAME", raising=False)
+    cfg = Settings(rule=[Rule(path=path, allow=["owner"])])
+    with pytest.raises(Failure, match="policy") as err:
+        cfg.scope(None)
+    assert err.value.code == 77
+
+
+WORKSPACE = '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\n'
 
 
 @pytest.mark.parametrize(
@@ -44,10 +64,10 @@ def test_restrict_cwd_and_source(tmp_path, monkeypatch):
         "[",
         "workspaces=[]",
         "[[workspace]]\nname='p'",
-        '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\nspend_limit=1\ngrant=30\n',
-        '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\nspend_limit=false\ngrant=30\n',
-        '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\nspend_limit=0.0\ngrant=30\n',
-        '[[workspace]]\nname="a"\nprofile="p"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30.0\n',
+        WORKSPACE + "spend_limit=1\ngrant=30\n",
+        WORKSPACE + "spend_limit=false\ngrant=30\n",
+        WORKSPACE + "spend_limit=0.0\ngrant=30\n",
+        WORKSPACE + "spend_limit=0\ngrant=30.0\n",
         (
             '[[workspace]]\nname="a"\nprofile="p1"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30\n'
             '[[workspace]]\nname="a"\nprofile="p2"\nverified_on=2026-12-20\nspend_limit=0\ngrant=30\n'
@@ -67,18 +87,14 @@ def test_bad_config_fails_closed(tmp_path, monkeypatch, text):
     assert failure.value.code == 77
 
 
-def test_workspace_rejects_bool_and_float_literals():
-    for bad in (False, 0.0):
-        with pytest.raises(ValidationError):
-            Workspace.model_validate(
-                {
-                    "profile": "p",
-                    "name": "n",
-                    "verified_on": date(2026, 12, 20),
-                    "spend_limit": bad,
-                    "grant": 30,
-                }
-            )
+def test_workspace_accepts_integer_limits(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "transcribe").mkdir()
+    (tmp_path / "transcribe/config.toml").write_text(
+        WORKSPACE + "spend_limit=0\ngrant=30\n"
+    )
+    (workspace,) = settings().workspace
+    assert (workspace.spend_limit, workspace.grant) == (0, 30)
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -141,12 +157,7 @@ def test_wsl_distribution_accepts_dotted_names_and_rejects_bad_prefixes():
             Settings(wsl_distribution=bad)
 
 
-def test_relative_rule_path_and_rule_intersections(tmp_path, monkeypatch):
-    bad_cfg = Settings(rule=[Rule(path="relative/folder", allow=["owner"])])
-    with pytest.raises(Failure) as err:
-        bad_cfg.scope(None)
-    assert err.value.code == 77
-
+def test_rule_intersections(tmp_path, monkeypatch):
     folder = tmp_path / "course"
     folder.mkdir()
     monkeypatch.chdir(folder)
