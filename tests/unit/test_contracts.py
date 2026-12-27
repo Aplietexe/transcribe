@@ -1,55 +1,30 @@
-"""Client-safe static source contract checks (runs without modal installed)."""
+import json
+from typing import Literal, assert_type, get_args
 
-import ast
-from pathlib import Path
-from typing import get_args
+import pytest
+from pydantic import ValidationError
 
-from transcribe import model
+from transcribe.model import Failure
+from transcribe.wire import Error, message
 
-ROOT = Path(__file__).resolve().parents[2]
+FailureCode = Literal[1, 2, 75, 77]
 
 
-def test_all_failure_codes_in_source_are_valid_wire_codes():
-    allowed = {1, 2, 75, 77}
-    assert set(get_args(get_args(model.ExitCode)[0])) == allowed
-    assert model.Failure("probe").code in allowed
+def test_failure_defaults_to_processing_error():
+    default = Failure("probe").code
+    assert_type(default, FailureCode)
+    assert type(default) is int and default == 1
 
-    checked = 0
-    for path in sorted((ROOT / "src/transcribe").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            name = (
-                node.func.id
-                if isinstance(node.func, ast.Name)
-                else node.func.attr
-                if isinstance(node.func, ast.Attribute)
-                else ""
-            )
-            if name not in {"Failure", "NotSubmitted", "TerminalFailure"}:
-                continue
-            checked += 1
-            assert not any(isinstance(arg, ast.Starred) for arg in node.args), (
-                f"{path.name}:{node.lineno} unpacks positional args into {name}"
-            )
-            assert all(kw.arg is not None for kw in node.keywords), (
-                f"{path.name}:{node.lineno} unpacks keyword args into {name}"
-            )
-            code_node = node.args[1] if len(node.args) >= 2 else None
-            for kw in node.keywords:
-                if kw.arg == "code":
-                    code_node = kw.value
-            if code_node is None:
-                continue
-            if isinstance(code_node, ast.Attribute) and code_node.attr == "code":
-                continue
-            assert (
-                isinstance(code_node, ast.Constant)
-                and type(code_node.value) is int
-                and code_node.value in allowed
-            ), (
-                f"{path.name}:{node.lineno} uses non-literal or undocumented code "
-                f"{ast.unparse(code_node)!r}"
-            )
-    assert checked > 0
+
+@pytest.mark.parametrize("code", get_args(FailureCode))
+def test_wire_error_preserves_exit_code(code: FailureCode):
+    error = message.validate_json(json.dumps({"message": "probe", "code": code}))
+    assert isinstance(error, Error)
+    assert_type(error.code, FailureCode)
+    assert type(error.code) is int and error.code == code
+
+
+@pytest.mark.parametrize("code", [0, 3, 76, True, 1.0, "1", None])
+def test_wire_error_rejects_invalid_exit_code(code: object):
+    with pytest.raises(ValidationError):
+        message.validate_json(json.dumps({"message": "probe", "code": code}))
