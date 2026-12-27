@@ -14,11 +14,13 @@ import hashlib
 import io
 import json
 import math
+import re
 import subprocess
 import time
 import urllib.request
 import uuid
 import zipfile
+from collections.abc import Iterable
 from functools import cache
 from pathlib import Path
 from typing import NamedTuple, TypedDict
@@ -80,6 +82,7 @@ CHUNK_SECONDS = 30
 DETECT_INITIAL_SECONDS = 60
 DETECT_WINDOW_SECONDS = 240
 VAD_CONTEXT_SECONDS = 5
+WORD = re.compile("[^ ]+")
 
 HERE = Path(__file__).resolve().parent
 OCR_DIR = Path("/models/chandra-ocr-2")
@@ -244,6 +247,120 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
     return replies
 
 
+def token_frame_boundaries(
+    emission, text: str, dictionary: dict[str, int]
+) -> list[int]:
+    import numpy as np  # ty: ignore[import-not-found]
+
+    frames, classes = emission.shape
+    labels = "".join(c.lower() for c in text).replace(" ", "|")
+    if not labels or len(labels) > frames:
+        return []
+    tokens = np.array([dictionary.get(c, classes) for c in labels])
+    # Both pinned torchaudio bundles put blank first. Unknowns score as the
+    # best non-blank label at that frame, including for digits and punctuation.
+    scores = emission.numpy()
+    if classes in tokens:
+        scores = np.column_stack((scores, scores[:, 1:].max(axis=1)))
+
+    trellis = np.full((frames + 1, len(tokens) + 1), -np.inf, dtype=scores.dtype)
+    trellis[0, 0] = 0
+    trellis[1:, 0] = emission[:, 0].cumsum(0).numpy()
+    for t, row in enumerate(scores):
+        stay = trellis[t, 1:] + row[0]
+        advance = trellis[t, :-1] + row[tokens]
+        np.maximum(stay, advance, out=trellis[t + 1, 1:])
+
+    return backtrack(trellis, scores, tokens)
+
+
+def backtrack(trellis, scores, tokens) -> list[int]:
+    j = len(tokens)
+    end = max(range(len(trellis)), key=lambda t: trellis[t][j])
+    boundaries = [end]
+    for t in range(end - 1, -1, -1):
+        row = trellis[t]
+        stay = row[j] + scores[t][0]
+        advance = row[j - 1] + scores[t][tokens[j - 1]]
+        if advance > stay:
+            boundaries.append(t)
+            j -= 1
+            if j == 0:
+                return boundaries[::-1]
+    return []
+
+
+def timed_sentences(
+    text: str, spans: Iterable[tuple[int, int]], times: list[float]
+) -> list[dict]:
+    sentences = []
+    for start, end in spans:
+        # WhisperX 3.8.6 includes Punkt's end index when grouping words.
+        words = []
+        for match in WORD.finditer(text, start, end + 1):
+            word = match.group().strip()
+            if word:
+                words.append(
+                    {
+                        "word": word,
+                        "start": times[match.start()],
+                        "end": times[match.end()],
+                    }
+                )
+        if words:
+            sentences.append(
+                {
+                    "text": text[start:end],
+                    "start": words[0]["start"],
+                    "end": words[-1]["end"],
+                    "words": words,
+                }
+            )
+    return sentences
+
+
+@cache
+def sentence_splitter(language: str):
+    from nltk.tokenize import PunktTokenizer  # ty: ignore[import-not-found]
+
+    return PunktTokenizer(ALIGNERS[language].punkt)
+
+
+def align_waveform(samples, text, model, dictionary) -> tuple[list[int], int]:
+    import torch  # ty: ignore[import-not-found]
+
+    waveform = torch.from_numpy(samples).unsqueeze(0)
+    lengths = None
+    if len(samples) < 400:
+        lengths = torch.tensor([len(samples)], device="cuda")
+        waveform = torch.nn.functional.pad(waveform, (0, 400 - len(samples)))
+    with torch.inference_mode():
+        logits, _ = model(waveform.to("cuda"), lengths=lengths)
+        emission = torch.log_softmax(logits, dim=-1)[0].cpu()
+    return token_frame_boundaries(emission, text, dictionary), len(emission)
+
+
+def align_segments(segments, audio, model, metadata) -> list[dict]:
+    splitter = sentence_splitter(metadata["language"])
+    aligned = []
+    for segment in segments:
+        start, end = segment["start"], segment["end"]
+        text = segment["text"].strip()
+        samples = audio[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
+        if not text or not len(samples):
+            aligned.append(segment)
+            continue
+        frames, count = align_waveform(samples, text, model, metadata["dictionary"])
+        if not frames:
+            aligned.append(segment)
+            continue
+        ratio = (end - start) / count
+        times = [round(start + frame * ratio, 3) for frame in frames]
+        sentences = timed_sentences(text, splitter.span_tokenize(text), times)
+        aligned.extend(sentences or [segment])
+    return aligned
+
+
 def speech_handlers(asr, whisperx, samples):
     vad = asr.vad_model
 
@@ -303,10 +420,7 @@ def speech_handlers(asr, whisperx, samples):
         if not segments:
             return []
         model, metadata = aligner(language)
-        aligned = whisperx.align(
-            segments, model, metadata, audio, "cuda", return_char_alignments=False
-        )
-        return aligned["segments"]
+        return align_segments(segments, audio, model, metadata)
 
     return detect, transcribe
 
@@ -390,7 +504,6 @@ def finite(value) -> bool:
 
 
 def interval(start, end) -> dict:
-    # Word times are interpolated separately, so an untimed word can end before it starts.
     start = max(0.0, round(float(start), 3))
     return {"start": start, "end": max(start, round(float(end), 3))}
 
