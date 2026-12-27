@@ -5,7 +5,7 @@ import hashlib
 import json
 import random
 from contextlib import AsyncExitStack
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -418,6 +418,49 @@ def test_local_deserialization_execution_error_is_not_terminal():
         ),
         TerminalFailure,
     )
+
+
+@pytest.mark.parametrize(
+    "change,code", [("expired", 77), ("depleted", 75), ("funded", 0)]
+)
+def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        route = _route().model_copy(update={"verified_on": TODAY - timedelta(days=30)})
+        req = Request(protocol=1, digest="b" * 64, kind="image", pages=(1,))
+
+        def today():
+            if change == "expired" and srv.service.class_lookups:
+                return TODAY + timedelta(days=1)
+            return TODAY
+
+        async def media(page):
+            assert srv.service.billing_reads == ["owner"]
+            if change == "depleted":
+                srv.service.workspaces["owner"].adjustments["Credits"] = "-30"
+            return b"image"
+
+        async def recognize():
+            async with AsyncExitStack() as stack:
+                router = Router(
+                    [route],
+                    lambda w: ModalAccount.connect(w, stack),
+                    today=today,
+                    clock=lambda: 60.0 if srv.service.class_lookups else 0.0,
+                )
+                return await Cache(tmp_path, router).recognize(req, 1, media)
+
+        if code:
+            with pytest.raises(Failure) as err:
+                asyncio.run(recognize())
+            assert err.value.code == code
+            assert not srv.service.submit_attempts and not srv.service.accepted
+        else:
+            asyncio.run(recognize())
+            assert srv.service.submit_attempts == len(srv.service.accepted) == 1
+        assert srv.service.class_lookups == ["OCR"]
+        if change != "expired":
+            assert srv.service.billing_reads == ["owner", "owner"]
 
 
 def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retries):
