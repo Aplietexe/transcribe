@@ -118,9 +118,12 @@ def test_replay_saved_probe_chandra_html():
         if line.strip()
     ]
     assert len(rows) == 1
-    assert markdown(rows[0]["result"]["text"]) == (
+    expected = (
         "# Motion on a line\n\n"
         "A blue notebook is open on page 17. The velocity of a moving object is given by\n\n"
         "$$v(t) = 3t^2 + 2t, \\quad 0 \\leq t \\leq 4.$$\n\n"
         "The distance traveled is"
     )
+    rendered = markdown(rows[0]["result"]["text"])
+    # Python <3.12.12 html.parser emits the truncated EOF "<mat" tag as literal text.
+    assert rendered in {expected, f"{expected}\n\n<mat"}
