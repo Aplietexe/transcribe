@@ -242,11 +242,28 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
     assert len(engine.calls) == (2 if repeats else 1)
 
 
-@pytest.mark.parametrize("intro", [1, 59, 59.5, 90, 294, 598, None])
-def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
+@pytest.mark.parametrize(
+    ("intro", "noise_edges"),
+    [
+        (1, ()),
+        (59, ()),
+        (59.5, ()),
+        (90, ()),
+        (294, ()),
+        (598, ()),
+        (None, ()),
+        (None, (60,)),
+        (89, (60,)),
+        (95, (60,)),
+        (598, range(60, 301, 30)),
+    ],
+)
+def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatch):
     monkeypatch.setattr(workers, "SAMPLE_RATE", 16)
     second = 2 * workers.SAMPLE_RATE
     pcm = bytearray(600 * second)
+    for edge in noise_edges:
+        pcm[(edge - 1) * second : edge * second] = b"\x02" * second
     speech = b"\x01\x01" * (2 * workers.SAMPLE_RATE)
     if intro is not None:
         start = int(intro * second)
@@ -257,6 +274,8 @@ def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
         assert payload["sample_rate"] == 16
         data = payload["waveform"].tobytes()
         windows.append(len(data) / second)
+        if data.endswith(b"\x02"):
+            return [{"start": windows[-1] - 1, "end": windows[-1]}]
         start = data.find(b"\x01")
         if start == -1 or len(data) - start < second:
             return []
@@ -289,17 +308,6 @@ def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
         assert windows == [60]
 
 
-def test_language_keeps_the_detected_clip_when_the_longer_scan_finds_nothing():
-    asr = Mock(_vad_params={"vad_onset": 0.5, "vad_offset": 0.363})
-    asr.vad_model.merge_chunks.side_effect = [[{"start": 59, "end": 60}], []]
-    detect, _ = workers.speech_handlers(asr, Mock(), memoryview)
-    second = workers.SAMPLE_RATE * 2
-    speech = b"\x01" * second
-    detect(bytes(59 * second) + speech + bytes(second))
-    asr.detect_language.assert_called_once()
-    assert asr.detect_language.call_args.args[0].tobytes() == speech
-
-
 def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language():
     asr = Mock()
     whisperx = Mock()
@@ -315,12 +323,14 @@ def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language():
     assert transcribe(b"\0\0", "en") == []
     whisperx.load_align_model.assert_not_called()
 
-    asr.transcribe.return_value = {"segments": [{"text": "hello"}]}
+    segments = [{"text": "hello"}]
+    asr.transcribe.return_value = {"segments": segments}
     pcm = bytes(range(64))
     for lang in ("es", "en", "es"):
         assert transcribe(pcm, lang) == [
             {"language": lang, "bundle": workers.ALIGNERS[lang].bundle}
         ]
+        assert whisperx.align.call_args.args[0] == segments
         assert whisperx.align.call_args.args[3] == pcm
     assert [call.args[0] for call in whisperx.load_align_model.call_args_list] == [
         "es",

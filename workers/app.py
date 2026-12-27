@@ -228,20 +228,22 @@ def speech_handlers(asr, whisperx, samples):
         offset = 0
         stop = DETECT_INITIAL_SECONDS * SAMPLE_RATE
         chunk_size = CHUNK_SECONDS * SAMPLE_RATE
+        window_size = DETECT_WINDOW_SECONDS * SAMPLE_RATE
         while offset < len(view):
             audio = samples(view[offset:stop])
             chunk = first_chunk(audio)
             if chunk:
                 start, end = chunk
-                may_cross_window = start + chunk_size > len(audio)
-                if may_cross_window and stop < len(view):
-                    audio = samples(view[offset : stop + chunk_size])
-                    start, end = first_chunk(audio) or chunk
-                return asr.detect_language(audio[start:end])
+                if stop >= len(view) or start + chunk_size <= len(audio):
+                    return asr.detect_language(audio[start:end])
+                # PyAnnote can retract an edge hit when it sees the next samples.
+                offset = max(offset, stop - window_size)
+                stop += chunk_size
+                continue
             if stop >= len(view):
                 break
             offset = stop - DETECT_OVERLAP_SECONDS * SAMPLE_RATE
-            stop = offset + DETECT_WINDOW_SECONDS * SAMPLE_RATE
+            stop = offset + window_size
         return None
 
     @cache
