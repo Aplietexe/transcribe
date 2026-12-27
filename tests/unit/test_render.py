@@ -2,6 +2,7 @@ import html as html_lib
 import json
 import re
 
+import pytest
 from bs4 import BeautifulSoup
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -94,35 +95,46 @@ def test_entities_decoded_once_and_tables_preserve_valid_html():
     assert markdown(math_lt) == "Check a<b and x<y<z."
 
 
-def test_checkboxes_links_alt_dedup_and_white_image_suppression():
+@pytest.mark.parametrize("kind", ["checkbox", "radio"])
+def test_choices_keep_the_selected_answer_in_prose_and_table_cells(kind):
     raw = (
         '<div data-label="Text"><p>'
-        '<input type="checkbox" checked/> Yes '
-        '<input type="checkbox"/> No '
+        f'<input type="{kind}" checked/> Yes '
+        f'<input type="{kind}"/> No '
         '<a href="https://example.com">Link</a>'
         "</p></div>"
+        '<table><tr><th rowspan="2">Q</th>'
+        f'<td><input type="{kind}"/> Red</td>'
+        f'<td><input type="{kind}" checked="checked"/> Blue</td></tr>'
+        '<tr><td colspan="2"><math>x \\leq 4</math></td></tr></table>'
     )
-    assert markdown(raw) == "☑ Yes ☐ No Link"
+    expected = (
+        "☑ Yes ☐ No Link\n\n"
+        '<table><tr><th rowspan="2">Q</th><td>☐ Red</td><td>☑ Blue</td></tr>'
+        '<tr><td colspan="2">x ≤ 4</td></tr></table>'
+    )
+    page = layout(raw)
+    assert render(PHOTO, 1, page, False) == expected + "\n"
+    record = json.loads(render(PHOTO, 1, page, True))
+    assert record["text"] == expected
+    assert record["html"] == raw
 
-    # 6 of 10 alt words repeated in body (60% < 70%) -> alt kept
-    kept = (
-        '<div data-label="Figure">'
-        '<img alt="one two three four five six seven eight nine ten"/>'
-        "<p>one two three four five six</p></div>"
-    )
-    assert "[Picture: one two three four five six seven eight nine ten]" in markdown(
-        kept
-    )
 
-    # 7 of 10 alt words repeated in body (70% >= 70%) -> alt suppressed
-    dropped = (
-        '<div data-label="Figure">'
-        '<img alt="one two three four five six seven eight nine ten"/>'
-        "<p>one two three four five six seven</p></div>"
-    )
-    assert markdown(dropped) == "> [Picture]\n>\n> one two three four five six seven"
+@pytest.mark.parametrize(
+    ("overlap", "picture"),
+    [
+        (6, "[Picture: one two three four five six seven eight nine ten]"),
+        (7, "[Picture]"),
+    ],
+)
+def test_figure_omits_alt_text_at_70_percent_overlap(overlap, picture):
+    alt = "one two three four five six seven eight nine ten"
+    caption = " ".join(alt.split()[:overlap])
+    raw = f'<div data-label="Figure"><img alt="{alt}"/><p>{caption}</p></div>'
+    assert markdown(raw) == f"> {picture}\n>\n> {caption}"
 
-    # is_white is skipped lazily when prose is present, and suppresses picture-only white image
+
+def test_white_image_suppression_skips_the_pixel_check_for_prose():
     calls = 0
 
     def check_white() -> bool:
@@ -221,8 +233,7 @@ def test_markdown_preserves_every_block_marker_in_order(items):
         else:
             parts.append(f" {escaped} ")
     out = markdown("".join(parts))
-    positions = [out.index(m) for m in markers]
-    assert positions == sorted(positions)
+    assert re.findall(r"TOK\d+Z", out) == markers
     assert "\n\n\n" not in out
 
 
@@ -272,8 +283,11 @@ def test_speech_records_shift_segments_and_words_by_the_offset():
     assert json.loads(lines[2])["start"] == 3600.0
 
 
-def test_silent_recording_renders_nothing():
-    silence = Speech(language="en", segments=[])
+@pytest.mark.parametrize(
+    ("language", "warnings"), [("en", []), (None, ["no speech detected"])]
+)
+def test_silent_recording_renders_nothing(language, warnings):
+    silence = Speech(language=language, segments=[], warnings=warnings)
     assert render(LECTURE, 1, silence, False) == ""
     assert render(LECTURE, 1, silence, True) == ""
 
@@ -307,7 +321,6 @@ def test_both_modes_place_each_segment_and_word_at_offset_plus_start(parts, offs
     records = [
         json.loads(line) for line in render(request, 1, result, True).splitlines()
     ]
-    assert len(lines) == len(records) == len(parts)
     for line, record, segment in zip(lines, records, built, strict=True):
         assert record["start"] == round(segment.start + offset, 3)
         assert record["end"] == round(segment.end + offset, 3)
@@ -320,10 +333,3 @@ def test_both_modes_place_each_segment_and_word_at_offset_plus_start(parts, offs
         assert stamp is not None and stamp[4] == record["text"] == segment.text
         seconds = int(stamp[1]) * 3600 + int(stamp[2]) * 60 + int(stamp[3])
         assert seconds <= record["start"] < seconds + 1
-
-
-def test_silent_auto_recording_has_no_invented_language_or_segment():
-    silence = Speech(language=None, segments=[], warnings=["no speech detected"])
-    assert silence.segments == []
-    for structured in (True, False):
-        assert render(LECTURE, 1, silence, structured) == ""
