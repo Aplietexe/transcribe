@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import math
@@ -6,15 +7,15 @@ import struct
 import subprocess
 import sys
 import wave
-import zlib
 from array import array
 from pathlib import Path
 
 import pypdfium2 as pdfium
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from PIL import Image
+from PIL.TiffImagePlugin import TiffImageFile
 
 from tests.fakes.audio import speech_flac
 from transcribe import media
@@ -88,20 +89,6 @@ def decoded(data: bytes) -> Image.Image:
         return image.copy()
 
 
-def png_header(width: int, height: int) -> bytes:
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        size, crc = len(data), zlib.crc32(kind + data)
-        return struct.pack(">I", size) + kind + data + struct.pack(">I", crc)
-
-    header = struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(b""))
-        + chunk(b"IEND", b"")
-    )
-
-
 def near(image: Image.Image, xy: tuple[int, int], color: tuple[int, int, int]) -> bool:
     pixel = image.getpixel(xy)
     return isinstance(pixel, tuple) and all(
@@ -125,11 +112,6 @@ def test_pdf_selects_every_page_by_default(inputs):
     assert request.pages == tuple(range(1, PAGES + 1))
 
 
-def test_selected_pages_are_unique_and_in_document_order(inputs):
-    request = request_for(inputs / "book", "9,2-4,3,12")
-    assert request.pages == (2, 3, 4, 9, 12)
-
-
 @pytest.mark.parametrize(
     "spec", ["", "0", "4-2", "1,,2", "2-", "-3", "x", "٣", " 2", "13", "1-13"]
 )
@@ -149,6 +131,7 @@ ranges = st.lists(
 
 @settings(deadline=None)
 @given(ranges)
+@example([(9, 9), (2, 4), (3, 3), (12, 12)])
 def test_any_range_list_selects_its_union(inputs, chosen):
     spec = ",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in chosen)
     union = {page for a, b in chosen for page in range(a, b + 1)}
@@ -167,8 +150,6 @@ def test_image_is_one_unit(inputs):
         ("photo", None, "es"),
         ("book", None, "en"),
         ("book", None, "auto"),
-        ("book", None, "fr"),
-        ("photo", None, "ES"),
         ("broken", None, None),
     ],
 )
@@ -176,6 +157,14 @@ def test_incompatible_or_unreadable_inputs_are_refused(inputs, name, pages, lang
     with pytest.raises(Failure) as failure:
         request_for(inputs / name, pages, lang)
     assert failure.value.code == 2
+
+
+@pytest.mark.parametrize("lang", ["fr", "ES"])
+def test_unsupported_language_is_refused_for_audio(tmp_path, lang):
+    path = tone(tmp_path / "clip.wav", 1.0)
+    with pytest.raises(Failure, match="unsupported language") as err:
+        request_for(path, lang=lang)
+    assert err.value.code == 2
 
 
 def test_pdf_pages_render_at_300_dpi_with_their_rotation(tmp_path):
@@ -228,10 +217,125 @@ def test_transparency_becomes_white(tmp_path):
     assert flat.getpixel((7, 5)) == (0, 0, 0)
 
 
-def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path):
-    Image.new("I;16", (10, 10), 30000).save(tmp_path / "scan", "PNG")
-    scan = decoded(load(tmp_path / "scan")[1])
-    assert near(scan, (5, 5), (117, 117, 117))
+@pytest.mark.parametrize("format", ["PNG", "TIFF"])
+@pytest.mark.parametrize(("left", "gray"), [(30000, 117), (10000, 39)])
+def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path, format, left, gray):
+    scan = Image.new("I;16", (2, 1))
+    scan.putdata((left, 30000))
+    scan.save(tmp_path / "scan", format)
+    image = decoded(load(tmp_path / "scan")[1])
+    assert image.getpixel((0, 0)) == (gray, gray, gray)
+    assert image.getpixel((1, 0)) == (117, 117, 117)
+
+
+def test_rotated_sixteen_bit_tiff_keeps_its_rows(tmp_path):
+    path = tmp_path / "scan.tiff"
+    scan = Image.new("I;16", (3, 2))
+    scan.putdata((0, 30000, 65535) * 2)
+    scan.save(path, tiffinfo={0x0112: 6})
+    upright = decoded(load(path)[1])
+    assert upright.size == (2, 3)
+    assert upright.convert("L").tobytes() == bytes([0, 0, 117, 117, 255, 255])
+
+
+@pytest.mark.parametrize(
+    "tones",
+    [
+        (100_000, 550_000, 1_000_000),
+        (-100_000, -50_000, 0),
+        (2**31 - 3, 2**31 - 2, 2**31 - 1),
+    ],
+)
+def test_integer_tiff_keeps_distinct_tones(tmp_path, tones):
+    scan = Image.new("I", (3, 1))
+    scan.putdata(tones)
+    scan.save(tmp_path / "scan", "TIFF")
+    image = decoded(load(tmp_path / "scan")[1])
+    for x, gray in enumerate((0, 127, 255)):
+        assert near(image, (x, 0), (gray, gray, gray))
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+@pytest.mark.parametrize(
+    ("tones", "expected"),
+    [
+        ((0, 2**31 - 1, -1), (0, 127, 255)),
+        ((65535,) * 3, (255,) * 3),
+        ((-1,) * 3, (255,) * 3),
+    ],
+)
+def test_unsigned_tiff_keeps_tone_order_and_blank_pages(
+    tmp_path, monkeypatch, tones, expected, rotated
+):
+    path = tmp_path / "unsigned.tif"
+    scan = Image.new("I", (30, 10))
+    for i, tone in enumerate(tones):
+        scan.paste(tone, (10 * i, 0, 10 * (i + 1), 10))
+    if rotated:
+        xmp = b'<tiff:Image xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/>'
+        scan = scan.transpose(Image.Transpose.ROTATE_90)
+        scan.save(path, tiffinfo={700: xmp})
+    else:
+        scan.save(path)
+    # Pillow writes signed samples. Change only the TIFF SampleFormat tag.
+    signed = struct.pack("<HHII", 339, 3, 1, 2)
+    unsigned = struct.pack("<HHII", 339, 3, 1, 1)
+    path.write_bytes(path.read_bytes().replace(signed, unsigned))
+    monkeypatch.setattr(media, "PIXELS", 75)
+    image = decoded(load(path)[1])
+    assert image.size == (15, 5)
+    for x, gray in zip((2, 7, 12), expected):
+        assert image.getpixel((x, 2)) == (gray, gray, gray)
+
+
+@pytest.mark.parametrize("width", [12, 24])
+def test_shrinking_full_range_tiff_keeps_bright_edges(tmp_path, monkeypatch, width):
+    scan = Image.new("I", (width, 1), -(2**31))
+    scan.paste(2**31 - 1, (width // 2, 0, width, 1))
+    scan.save(tmp_path / "scan", "TIFF")
+    monkeypatch.setattr(media, "PIXELS", 6)
+    row = decoded(load(tmp_path / "scan")[1]).convert("L").tobytes()
+    assert row[:2] == b"\0\0" and row[-2:] == b"\xff\xff"
+
+
+def test_shrinking_float_scan_keeps_mid_gray(tmp_path, monkeypatch):
+    scan = Image.new("F", (20, 20), 0.5)
+    scan.paste(1.0, (10, 0, 20, 20))
+    scan.save(tmp_path / "scan", "TIFF")
+    monkeypatch.setattr(media, "PIXELS", 100)
+    image = decoded(load(tmp_path / "scan")[1])
+    assert near(image, (0, 0), (127, 127, 127))
+    assert image.getpixel((9, 0)) == (255, 255, 255)
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"), [((500, 1), (100, 1)), ((1, 500), (1, 100))]
+)
+def test_thin_images_fit_the_pixel_budget(tmp_path, monkeypatch, size, expected):
+    strip = tmp_path / "strip.png"
+    Image.new("RGB", size, RED).save(strip)
+    monkeypatch.setattr(media, "PIXELS", 100)
+    assert decoded(load(strip)[1]).size == expected
+
+
+@pytest.mark.parametrize("chunk", [b"", b"\0\0\0\x01IHDR\0", b"\0\0\0\rIHDR\0"])
+def test_malformed_png_header_is_an_input_error(tmp_path, monkeypatch, chunk):
+    path = tmp_path / "bad.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk)
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(Failure, match="image") as err:
+        request_for(path)
+    assert err.value.code == 2
+
+
+def test_image_read_error_stays_a_filesystem_error(inputs, monkeypatch):
+    def read_error(*args, **kwargs):
+        raise OSError(errno.EIO, "disk read failed")
+
+    monkeypatch.setattr(Image, "open", read_error)
+    with pytest.raises(OSError) as err:
+        request_for(inputs / "photo")
+    assert err.value.errno == errno.EIO
 
 
 def test_phone_jpeg_with_a_gain_map_uses_the_primary_image(tmp_path):
@@ -252,70 +356,118 @@ def test_large_photo_is_scaled_into_the_pixel_budget(tmp_path):
         tmp_path / "panorama", "PNG", compress_level=1
     )
     width, height = Image.open(io.BytesIO(load(tmp_path / "panorama")[1])).size
-    assert abs(width * height - PIXELS) <= 0.001 * PIXELS
+    assert 0.999 * PIXELS <= width * height <= PIXELS
     assert abs(width / height - 9 / 4) < 0.01
 
 
-def test_multipage_tiff_and_oversized_images_are_refused(tmp_path):
-    first = Image.new("RGB", (8, 8), RED)
-    first.save(
-        tmp_path / "fax",
-        "TIFF",
+@pytest.mark.parametrize("format", ["TIFF", "WEBP"])
+def test_multiframe_images_are_refused(tmp_path, format):
+    path = tmp_path / "frames"
+    Image.new("RGB", (8, 8), RED).save(
+        path,
+        format,
         save_all=True,
         append_images=[Image.new("RGB", (8, 8), BLUE)],
     )
-    (tmp_path / "bomb").write_bytes(png_header(20000, 20000))
-    for name in ("fax", "bomb"):
-        with pytest.raises(Failure) as failure:
-            request_for(tmp_path / name)
-        assert failure.value.code == 2
+    with pytest.raises(Failure, match="2 frames") as err:
+        request_for(path)
+    assert err.value.code == 2
 
 
-@pytest.fixture
-def lecture(tmp_path) -> Path:
+@pytest.mark.parametrize("damage", ["missing-dimensions", "unsupported-compression"])
+def test_tiff_with_broken_second_frame_is_an_input_error(tmp_path, damage):
+    path = tmp_path / "fax.tiff"
+    page = Image.new("L", (8, 8))
+    page.save(path, save_all=True, append_images=[page])
+    with TiffImageFile(path) as fax:
+        fax.seek(1)
+        offset = fax.tag_v2.offset
+    raw = path.read_bytes()
+    if damage == "missing-dimensions":
+        path.write_bytes(raw[:offset] + bytes(6))
+    else:
+        plain = struct.pack("<HHII", 259, 3, 1, 1)
+        jpeg2000 = struct.pack("<HHII", 259, 3, 1, 34712)
+        path.write_bytes(raw[:offset] + raw[offset:].replace(plain, jpeg2000))
+    with pytest.raises(Failure, match="cannot decode") as err:
+        request_for(path)
+    assert err.value.code == 2
+
+
+def test_invalid_bigtiff_strip_offset_is_an_input_error(tmp_path):
+    path = tmp_path / "scan.tiff"
+    Image.new("L", (8, 8)).save(path, big_tiff=True)
+    with TiffImageFile(path) as scan:
+        tags = scan.tag_v2
+        strip = struct.pack("<HHQQ", 273, tags.tagtype[273], 1, tags[273][0])
+    invalid = struct.pack("<HHQQ", 273, 16, 1, 2**50)
+    path.write_bytes(path.read_bytes().replace(strip, invalid))
+    with pytest.raises(Failure) as err:
+        load(path)
+    assert err.value.code == 2
+
+
+def test_image_exceeding_pillow_decode_limit_is_refused(inputs, monkeypatch):
+    assert Image.MAX_IMAGE_PIXELS is not None
+    assert 2 * Image.MAX_IMAGE_PIXELS < 20_000**2
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 30)
+    with pytest.raises(Failure, match="too large") as err:
+        request_for(inputs / "photo")
+    assert err.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("offset", "second_disposition", "onset"),
+    [
+        pytest.param(2, "default", 1.0, id="delayed-video-second-default"),
+        pytest.param(0, "0", 0.5, id="audio-only-no-default"),
+    ],
+)
+def test_audio_track_selection_and_offset(tmp_path, offset, second_disposition, onset):
     path = tmp_path / "lecture"
+    video = []
+    if offset:
+        video = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=gray:s=64x64:r=5:d=5",
+            "-map",
+            "2:v",
+            "-c:v",
+            "ffv1",
+        ]
     ffmpeg(
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=gray:s=64x64:r=5:d=5",
         "-itsoffset",
-        "2",
+        str(offset),
         "-i",
-        tone(tmp_path / "other.wav", 0.5),
+        tone(tmp_path / "first.wav", 0.5),
         "-itsoffset",
-        "2",
+        str(offset),
         "-i",
-        tone(tmp_path / "main.wav", 1.0),
+        tone(tmp_path / "second.wav", 1.0),
+        *video,
         "-map",
-        "0:v",
+        "0:a",
         "-map",
         "1:a",
-        "-map",
-        "2:a",
-        "-c:v",
-        "ffv1",
         "-c:a",
         "flac",
         "-disposition:a:0",
         "0",
         "-disposition:a:1",
-        "default",
+        second_disposition,
         "-f",
         "matroska",
         path,
     )
-    return path
-
-
-def test_default_audio_track_is_extracted_with_its_offset(lecture):
-    request, flac_audio = load(lecture, "es")
+    request, flac_audio = load(path, "es")
     assert (request.kind, request.lang) == ("speech", "es")
-    assert (request.offset, request.duration) == (2.0, 3.0)
+    assert (request.offset, request.duration) == (offset, 3.0)
     pcm = decode_flac(flac_audio)
     assert len(pcm) == 3 * 16000 * 2
     assert len(flac_audio) < len(pcm)
-    assert onsets(flac_audio) == [pytest.approx(1.0, abs=0.005)]
+    assert onsets(flac_audio) == [pytest.approx(onset, abs=0.005)]
 
 
 def test_encoded_limit_still_applies_to_incompressible_audio(tmp_path, monkeypatch):
@@ -512,15 +664,13 @@ def test_png_with_embedded_pdf_magic_is_detected_as_image(tmp_path):
     assert near(decoded(data), (8, 8), RED)
 
 
-def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path, monkeypatch):
-    # CMYK JPEG
+def test_cmyk_palette_la_and_float_tiff_images(tmp_path):
     cmyk = tmp_path / "cmyk.jpg"
     Image.new("CMYK", (20, 20), (0, 255, 255, 0)).save(cmyk, format="JPEG")
     _, data = load(cmyk)
     cmyk_out = decoded(data)
     assert cmyk_out.size == (20, 20) and near(cmyk_out, (10, 10), RED)
 
-    # Palette P with tRNS transparency
     pal = tmp_path / "pal.png"
     im_p = Image.new("P", (10, 10), 0)
     im_p.putpalette([0, 0, 0, 255, 0, 0] + [0] * (254 * 3))
@@ -531,7 +681,6 @@ def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path, monkeypa
     assert flat_p.getpixel((2, 5)) == (255, 255, 255)
     assert flat_p.getpixel((7, 5)) == (255, 0, 0)
 
-    # LA grayscale + alpha
     la = tmp_path / "la.png"
     im_la = Image.new("LA", (10, 10), (0, 0))
     im_la.paste((100, 255), (5, 0, 10, 10))
@@ -540,58 +689,43 @@ def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path, monkeypa
     assert flat_la.getpixel((2, 5)) == (255, 255, 255)
     assert flat_la.getpixel((7, 5)) == (100, 100, 100)
 
-    # 32-bit float grayscale TIFF in [0.0, 1.0] preserves mid-gray (not black!)
     ftiff = tmp_path / "float.tiff"
     Image.new("F", (10, 10), 0.5).save(ftiff, format="TIFF")
     flat_f = decoded(load(ftiff)[1])
     assert near(flat_f, (5, 5), (127, 127, 127))
 
-    # Animated WebP refused
-    anim = tmp_path / "anim.webp"
-    Image.new("RGB", (8, 8), RED).save(
-        anim,
-        format="WEBP",
-        save_all=True,
-        append_images=[Image.new("RGB", (8, 8), BLUE)],
-    )
-    with pytest.raises(Failure) as err:
-        request_for(anim)
-    assert err.value.code == 2
 
-    # Truncated PNG passes lazy header open in prepare(), fails decode cleanly with exit 2
+@pytest.mark.parametrize("damage", ["truncated", "bad-compression-method"])
+def test_damaged_png_opens_but_fails_during_pixel_decode(tmp_path, damage):
     good_png = tmp_path / "good.png"
     Image.new("RGB", (64, 64), RED).save(good_png, format="PNG")
     raw_png = good_png.read_bytes()
-    trunc = tmp_path / "trunc.png"
-    trunc.write_bytes(raw_png[: len(raw_png) // 2])
+    damaged = tmp_path / "damaged.png"
+    if damage == "truncated":
+        damaged.write_bytes(raw_png[: len(raw_png) // 2])
+    else:
+        broken_text = b"\0\0\0\x03zTXtx\0\x01" + bytes(4)
+        damaged.write_bytes(raw_png[:-12] + broken_text + raw_png[-12:])
     with (
-        prepare(trunc, DIGEST, None, None, None) as source,
+        prepare(damaged, DIGEST, None, None, None) as source,
         pytest.raises(Failure) as err,
     ):
         payload(source)
     assert err.value.code == 2
 
-    strip = tmp_path / "strip.png"
-    Image.new("RGB", (500, 1), RED).save(strip, format="PNG")
-    monkeypatch.setattr("transcribe.media.PIXELS", 100)
-    assert decoded(load(strip)[1]).size == (224, 1)
-
 
 def test_select_and_fit_extreme_boundaries():
     from transcribe.media import fit, select
 
-    with pytest.raises(Failure) as err:
-        select(None, 0)
-    assert err.value.code == 2
-    with pytest.raises(Failure) as err:
-        select(None, 100_001)
-    assert err.value.code == 2
-    with pytest.raises(Failure) as err:
-        select("1-100001", 200_000)
-    assert err.value.code == 2
-    with pytest.raises(Failure) as err:
-        select("1-60000,60001-100001", 200_000)
-    assert err.value.code == 2
+    for spec, count in [
+        (None, 0),
+        (None, 100_001),
+        ("1-100001", 200_000),
+        ("1-60000,60001-100001", 200_000),
+    ]:
+        with pytest.raises(Failure) as err:
+            select(spec, count)
+        assert err.value.code == 2
     assert len(select("1-100000", 100_000)) == 100_000
 
     for w, h in [(0, 10), (-1, 10), (float("nan"), 10), (float("inf"), 10)]:
@@ -600,10 +734,9 @@ def test_select_and_fit_extreme_boundaries():
         assert err.value.code == 2
 
 
-def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monkeypatch):
+def test_probe_na_cover_art_webm_and_missing_ffprobe(tmp_path, monkeypatch):
     from transcribe.media import Probe
 
-    # ffprobe N/A duration/start_time must parse cleanly as None
     parsed = Probe.model_validate_json(
         '{"format": {"start_time": "N/A", "duration": "N/A"}, '
         '"streams": [{"index": 0, "codec_type": "audio", "start_time": "N/A", "duration": "N/A"}]}'
@@ -640,29 +773,6 @@ def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monke
     _, data = load(webm)
     assert onsets(data) == [pytest.approx(1.0, abs=0.02)]
 
-    # Multi-audio container with NO default disposition picks first audio track
-    no_def = tmp_path / "nodefault.mkv"
-    ffmpeg(
-        "-i",
-        tone(tmp_path / "t1.wav", 0.5),
-        "-i",
-        tone(tmp_path / "t2.wav", 1.5),
-        "-map",
-        "0:a",
-        "-map",
-        "1:a",
-        "-c:a",
-        "flac",
-        "-disposition:a:0",
-        "0",
-        "-disposition:a:1",
-        "0",
-        no_def,
-    )
-    _, data = load(no_def)
-    assert onsets(data) == [pytest.approx(0.5, abs=0.01)]
-
-    # Missing ffprobe on isolated PATH -> exit 1 (tool not installed)
     monkeypatch.setenv("PATH", "")
     with pytest.raises(Failure, match="not installed") as err:
         request_for(webm)
