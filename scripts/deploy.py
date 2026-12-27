@@ -5,12 +5,12 @@ import asyncio
 import os
 import subprocess
 import sys
-from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
 from transcribe.billing import verified
 from transcribe.config import settings
+from transcribe.host import account_lifetime, connect_modal
 from transcribe.model import APP, Failure
 
 
@@ -32,21 +32,23 @@ def main(argv: list[str] | None = None) -> None:
         if variable.startswith("MODAL_"):
             del os.environ[variable]
     os.environ["MODAL_PROFILE"] = args.profile
-    from transcribe.provider import ModalAccount
 
     route = next((w for w in settings().workspace if w.profile == args.profile), None)
     if not route or not verified(route.verified_on, datetime.now(UTC).date()):
         raise Failure("check the $0 spend limit before enrolling this profile", 77)
 
-    async def check():
-        async with AsyncExitStack() as lifetime:
-            account = await ModalAccount.connect(route, lifetime, app_name=args.app)
-            return await account.remaining()
+    async def check() -> None:
+        async with account_lifetime(require_clean_close=True) as lifetime:
+            account = await connect_modal(route, lifetime, app_name=args.app)
+            credit = await account.remaining()
+            print(
+                f"{route.name} has ${credit:.2f} in estimated Starter credit",
+                flush=True,
+            )
+            if credit < 2:
+                raise Failure("insufficient deployment headroom", 75)
 
-    credit = asyncio.run(check())
-    print(f"{route.name} has ${credit:.2f} in estimated Starter credit", flush=True)
-    if credit < 2:
-        raise Failure("insufficient deployment headroom", 75)
+    asyncio.run(check())
     if args.check:
         return
     root = Path(__file__).resolve().parents[1]

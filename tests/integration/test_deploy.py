@@ -6,7 +6,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -30,8 +30,6 @@ def poisoned_env(tmp_path: Path) -> dict[str, str]:
 
 
 def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
-    import modal.config
-
     home = tmp_path / "home"
     config = home / ".config"
     write_workspace_config(config)
@@ -46,13 +44,6 @@ def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, home)
-        for key in tuple(os.environ):
-            if key.startswith("MODAL_"):
-                monkeypatch.delenv(key)
-        monkeypatch.setattr(
-            modal.config, "_user_config", modal.config._read_user_config()
-        )
-        monkeypatch.setattr(modal.config, "_profile", "primary")
 
         for key, value in poison.items():
             monkeypatch.setenv(key, value)
@@ -106,11 +97,11 @@ def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
         assert err.value.code == 75
         run.assert_not_called()
 
-        expired = datetime.now(UTC).date() - timedelta(days=31)
-        write_workspace_config(config, verified_on=str(expired))
         lookups = list(srv.service.lookups)
         billing = list(srv.service.billing_reads)
-        for profile in ("primary", "unknown"):
+        expired = datetime.now(UTC).date() - timedelta(days=31)
+        for profile, day in (("unknown", None), ("primary", str(expired))):
+            write_workspace_config(config, verified_on=day)
             for flags in ([], ["--check"]):
                 with pytest.raises(Failure, match="spend limit") as err:
                     deploy.main([profile, *flags])
@@ -118,6 +109,34 @@ def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
         assert srv.service.lookups == lookups
         assert srv.service.billing_reads == billing
         run.assert_not_called()
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_deploy_close_failure(tmp_path, monkeypatch, capsys, verified):
+    write_workspace_config(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    def bad_close():
+        raise RuntimeError("close failed")
+
+    async def connect(route, lifetime, *, app_name):
+        lifetime.callback(bad_close)
+        if not verified:
+            raise Failure("identity mismatch", 77)
+        return Mock(remaining=AsyncMock(return_value=Decimal("2.00")))
+
+    monkeypatch.setattr("transcribe.provider.ModalAccount.connect", connect)
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    if verified:
+        with pytest.raises(RuntimeError, match="close failed"):
+            deploy.main(["primary"])
+    else:
+        with pytest.raises(Failure, match="identity mismatch") as err:
+            deploy.main(["primary", "--check"])
+        assert err.value.code == 77
+        assert "teardown warning" in capsys.readouterr().err
+    run.assert_not_called()
 
 
 def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):
@@ -139,6 +158,7 @@ def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):
         env = {
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
             "PATH": os.environ["PATH"],
             **poisoned_env(tmp_path),
         }
@@ -164,16 +184,25 @@ def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):
         assert low.returncode == 75
         assert "headroom" in low.stderr
 
-        write_workspace_config(
-            home / ".config", verified_on=str(today - timedelta(days=31))
-        )
         lookups_before = len(srv.service.lookups)
         billing_before = len(srv.service.billing_reads)
-        expired = run_cli("primary", "--check")
-        assert expired.returncode == 77
-        assert "spend limit" in expired.stderr
         unknown = run_cli("unknown", "--check")
         assert unknown.returncode == 77
         assert "spend limit" in unknown.stderr
+
+        write_workspace_config(
+            home / ".config", verified_on=str(today - timedelta(days=31))
+        )
+        expired = run_cli("primary", "--check")
+        assert expired.returncode == 77
+        assert "spend limit" in expired.stderr
+
+        write_workspace_config(home / ".config")
+        modal_toml.write_text("[primary", encoding="utf-8")
+        malformed = run_cli("primary", "--check")
+        assert malformed.returncode == 77
+        assert malformed.stdout == ""
+        assert "Modal" in malformed.stderr and "Traceback" not in malformed.stderr
         assert len(srv.service.lookups) == lookups_before
         assert len(srv.service.billing_reads) == billing_before
+        assert not srv.service.accepted
