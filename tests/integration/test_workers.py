@@ -208,15 +208,17 @@ def test_ocr_rejects_units_that_are_not_data_and_lang():
 
 
 def test_ocr_regenerates_only_repeating_pages(capsys):
-    engine = Pages(loops={(30, 40): 1})
+    engine = Pages(loops={(50, 60): 1})
+    first, second = png(30, 40), png(50, 60)
     replies = engine.read(
-        [{"data": png(30, 40), "lang": "auto"}, {"data": png(50, 60), "lang": "auto"}]
+        [{"data": first, "lang": "auto"}, {"data": second, "lang": "auto"}]
     )
     assert [r["html"] for r in replies] == ["<p>30x40</p>", "<p>50x60</p>"]
+    assert replies[1]["provenance"]["sha256"] == hashlib.sha256(second).hexdigest()
     assert all(r["warnings"] == [] for r in replies)
     assert engine.calls == [(2, 0), (1, 1)]
     [event] = logged(capsys)
-    assert [unit["retries"] for unit in event["units"]] == [1, 0]
+    assert [unit["retries"] for unit in event["units"]] == [0, 1]
 
 
 REPEATS = "output still repeats after retry"
@@ -240,14 +242,15 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
     assert len(engine.calls) == (2 if repeats else 1)
 
 
-@pytest.mark.parametrize("intro", [1, 59, 90, 294, 598, None])
+@pytest.mark.parametrize("intro", [1, 59, 59.5, 90, 294, 598, None])
 def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
     monkeypatch.setattr(workers, "SAMPLE_RATE", 16)
     second = 2 * workers.SAMPLE_RATE
     pcm = bytearray(600 * second)
     speech = b"\x01\x01" * (2 * workers.SAMPLE_RATE)
     if intro is not None:
-        pcm[intro * second : (intro + 2) * second] = speech
+        start = int(intro * second)
+        pcm[start : start + len(speech)] = speech
     windows = []
 
     def voice_activity(payload):
@@ -255,13 +258,17 @@ def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
         data = payload["waveform"].tobytes()
         windows.append(len(data) / second)
         start = data.find(b"\x01")
-        if start == -1:
+        if start == -1 or len(data) - start < second:
             return []
         return [{"start": start / second, "end": (data.rindex(b"\x01") + 1) / second}]
 
+    def merge_chunks(scores, size, *, onset, offset):
+        assert (size, onset, offset) == (30, 0.5, 0.363)
+        return scores
+
     vad = Mock(side_effect=voice_activity)
     vad.preprocess_audio.side_effect = lambda audio: audio
-    vad.merge_chunks.side_effect = lambda scores, size, **kwargs: scores
+    vad.merge_chunks.side_effect = merge_chunks
     asr = Mock(vad_model=vad, _vad_params={"vad_onset": 0.5, "vad_offset": 0.363})
     asr.detect_language.return_value = "es"
     asr.transcribe.return_value = {"segments": []}
@@ -282,6 +289,17 @@ def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
         assert windows == [60]
 
 
+def test_language_keeps_the_detected_clip_when_the_longer_scan_finds_nothing():
+    asr = Mock(_vad_params={"vad_onset": 0.5, "vad_offset": 0.363})
+    asr.vad_model.merge_chunks.side_effect = [[{"start": 59, "end": 60}], []]
+    detect, _ = workers.speech_handlers(asr, Mock(), memoryview)
+    second = workers.SAMPLE_RATE * 2
+    speech = b"\x01" * second
+    detect(bytes(59 * second) + speech + bytes(second))
+    asr.detect_language.assert_called_once()
+    assert asr.detect_language.call_args.args[0].tobytes() == speech
+
+
 def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language():
     asr = Mock()
     whisperx = Mock()
@@ -298,10 +316,12 @@ def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language():
     whisperx.load_align_model.assert_not_called()
 
     asr.transcribe.return_value = {"segments": [{"text": "hello"}]}
+    pcm = bytes(range(64))
     for lang in ("es", "en", "es"):
-        assert transcribe(b"\0\0", lang) == [
+        assert transcribe(pcm, lang) == [
             {"language": lang, "bundle": workers.ALIGNERS[lang].bundle}
         ]
+        assert whisperx.align.call_args.args[3] == pcm
     assert [call.args[0] for call in whisperx.load_align_model.call_args_list] == [
         "es",
         "en",
