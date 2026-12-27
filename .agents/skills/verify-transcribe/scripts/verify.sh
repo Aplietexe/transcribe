@@ -12,12 +12,12 @@ Modes (choose exactly one):
   --doctor                  Read-only preflight of tools, lockfiles, wheel SHA-256, and unshare -Urn
   --fast                    Lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
   --full                    Static checks + wheel build/audit + full offline pytest inside unshare -Urn (0 skips)
-  --extended                Full offline suite with branch and subprocess coverage
+  --extended                --full plus branch and subprocess coverage
   --feature <id>            Run mapped verification for one feature map entry
 
 Options:
   --extended                With --feature, expand the run to the full suite with coverage
-  --no-build                With --feature, reuse existing dist/transcribe_filter-*.whl instead of rebuilding
+  --no-build                Reuse an existing wheel for --feature without --extended
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
   --evidence-dir <path>     Directory for proof logs and JUnit XML (default: .audit/proof-<mode>-<ts>)
   -h, --help                Show this help
@@ -93,8 +93,8 @@ elif [[ -z "$MODE" ]]; then
     exit 2
 fi
 
-if [[ $NO_BUILD -eq 1 && -z "$FEATURE" ]]; then
-    echo "ERROR: --no-build is only valid with --feature <id>" >&2
+if [[ $NO_BUILD -eq 1 && "$MODE" != "feature" ]]; then
+    echo "ERROR: --no-build requires --feature <id> without --extended" >&2
     exit 2
 fi
 if [[ $REQUIRE_WHEEL -eq 1 && "$MODE" != "doctor" ]]; then
