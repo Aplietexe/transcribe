@@ -517,7 +517,9 @@ def test_lost_reply_blocks_until_confirmed_rejection(
     installed_envs, invoke, tmp_path, accepted
 ):
     host_cli = installed_envs["host_cli"]
-    write_workspace_config(tmp_path / ".config")
+    write_workspace_config(
+        tmp_path / ".config", workspaces=(("primary", "owner"), ("alt", "alt"))
+    )
     image = tmp_path / "purple.png"
     Image.new("RGB", (20, 20), "purple").save(image)
     key = _file_request(image, "image").key(1)
@@ -585,11 +587,10 @@ def test_v013_complete_without_credentials(invoke, v013_image):
     assert hit.stdout == b"archived\n"
 
 
-@pytest.mark.parametrize("call_id", [None, "fc-013"])
-def test_v013_pending_never_publishes_unverified_output(
-    installed_envs, invoke, tmp_path, v013_image, call_id
-):
+@pytest.mark.parametrize("case", ["no-id", "old-worker", "current-worker"])
+def test_v013_pending_recovery(installed_envs, invoke, tmp_path, v013_image, case):
     image, path = v013_image
+    call_id = None if case == "no-id" else "fc-013"
     pending = {"key": path.stem, "workspace": "alt", "call": call_id}
     path.write_text(json.dumps(pending))
     write_workspace_config(
@@ -608,20 +609,28 @@ def test_v013_pending_never_publishes_unverified_output(
             data=data,
             sha256=hashlib.sha256(data).hexdigest(),
             blob_backed=False,
-            reply=layout,
+            reply=layout if case == "old-worker" else None,
         )
         srv.service.calls[call.call_id] = call
         resumed = invoke(image, binary=installed_envs["host_cli"])
-        assert resumed.stdout == b""
         assert srv.service.submit_attempts == 0 and not srv.service.accepted
         entry = json.loads(path.read_bytes())
         if call_id is None:
-            assert resumed.returncode == 1 and b"unresolved" in resumed.stderr
+            assert resumed.returncode == 1 and resumed.stdout == b""
+            assert b"unresolved" in resumed.stderr
             assert entry == pending and call.fetches == 0
-        else:
-            assert set(srv.service.lookups) == {"alt"} and call.fetches > 0
-            assert resumed.returncode == 75 and b"provenance" in resumed.stderr
+            return
+
+        assert set(srv.service.lookups) == {"alt"} and call.fetches > 0
+        if case == "old-worker":
+            assert resumed.returncode == 75 and resumed.stdout == b""
+            assert b"provenance" in resumed.stderr
             assert entry["code"] == 75 and "result" not in entry
+        else:
+            assert resumed.returncode == 0, resumed.stderr
+            assert resumed.stdout == b"page be21aef1 rgb=(255, 0, 0)\n"
+            assert isinstance(call.reply, dict)
+            assert entry["result"]["html"] == call.reply["html"]
 
 
 def test_resume_saved_call_after_workspace_preference_changes(
