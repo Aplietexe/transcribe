@@ -12,7 +12,7 @@ import modal
 import pytest
 from grpclib.const import Status
 from grpclib.exceptions import StreamTerminatedError
-from modal._serialization import serialize
+from modal._serialization import pickle_traceback, serialize
 from modal._utils import async_utils, blob_utils, grpc_utils
 from modal_proto import api_pb2
 
@@ -268,6 +268,22 @@ def test_fetch_real_sdk_result_and_error_classification(
                     with pytest.raises(TerminalFailure, match=type(error).__name__):
                         await owner.fetch(c_user)
 
+                with pytest.raises(FileNotFoundError) as missing:
+                    blob_utils.get_file_upload_spec_from_path(
+                        tmp_path / "weights", tmp_path
+                    )
+                tb, lines = pickle_traceback(missing.value, "ta-worker")
+                assert tb and lines
+                c_remote = await owner.submit(req, b"worker-blob-error")
+                srv.service.calls[c_remote].generic_result = api_pb2.GenericResult(
+                    status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE,
+                    data=serialize(missing.value),
+                    serialized_tb=tb,
+                    tb_line_cache=lines,
+                )
+                with pytest.raises(TerminalFailure, match="FileNotFoundError"):
+                    await owner.fetch(c_remote)
+
                 # Pickled InputCancellation (BaseException) -> TerminalFailure!
                 c_cancel = await owner.submit(req, b"cancel-exc")
                 srv.service.calls[c_cancel].generic_result = api_pb2.GenericResult(
@@ -298,9 +314,35 @@ def test_fetch_real_sdk_result_and_error_classification(
         asyncio.run(scenario())
 
 
+def test_fetch_missing_worker_module(tmp_path, monkeypatch):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        req = Request(protocol=1, digest="9" * 64, kind="image", pages=(1,))
+        # Protocol 0 pickle of worker_only.ModelError(), unavailable on the host.
+        data = b"cworker_only\nModelError\n(tR."
+
+        async def scenario():
+            async with AsyncExitStack() as stack:
+                owner = await ModalAccount.connect(_route(), stack)
+                success = await owner.submit(req, b"worker-only-result")
+                srv.service.calls[success].generic_result = api_pb2.GenericResult(
+                    status=api_pb2.GenericResult.GENERIC_STATUS_SUCCESS, data=data
+                )
+                with pytest.raises(modal.exception.DeserializationError) as local:
+                    await owner.fetch(success)
+                assert isinstance(local.value.__cause__, ModuleNotFoundError)
+
+                failure = await owner.submit(req, b"worker-only-exception")
+                srv.service.calls[failure].generic_result = api_pb2.GenericResult(
+                    status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE, data=data
+                )
+                with pytest.raises(TerminalFailure, match="ExecutionError"):
+                    await owner.fetch(failure)
+
+        asyncio.run(scenario())
+
+
 def test_local_deserialization_execution_error_is_not_terminal():
-    # Modal raises ExecutionError(cause=ModuleNotFoundError) on local deserialization mismatch;
-    # preserving the receipt prevents duplicate GPU billing.
     try:
         try:
             raise ModuleNotFoundError("No module named 'numpy'")
