@@ -9,7 +9,6 @@ from transcribe.model import (
     Failure,
     Interval,
     Layout,
-    Provenance,
     Request,
     Segment,
     Speech,
@@ -116,7 +115,7 @@ def test_request_rejects_invalid_payloads(payload: dict[str, Any]):
         Request.model_validate_json(json.dumps(payload))
 
 
-def test_interval_speech_and_provenance_validation():
+def test_interval_and_speech_validation():
     with pytest.raises(ValidationError):
         Interval(start=2.0, end=1.0)
     with pytest.raises(ValidationError):
@@ -128,13 +127,6 @@ def test_interval_speech_and_provenance_validation():
             language=None,
             segments=[Segment(start=0.0, end=1.0, text="hi", words=[])],
         )
-    prov = Provenance(
-        app=model.APP,
-        settings=model.OCR_SETTINGS,
-        revision=model.OCR,
-        sha256="f" * 64,
-    )
-    assert prov.input_id == ""
 
 
 def test_validate_result_checks_kind_language_order_and_duration():

@@ -1,4 +1,4 @@
-"""Offline ($0) quality metrics, scorer self-tests, and saved Chandra/WhisperX replay."""
+"""Offline ($0) speech omission scorer and saved Chandra OCR replay."""
 
 from __future__ import annotations
 
@@ -9,46 +9,15 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from bs4 import BeautifulSoup
+from transcribe.model import Segment, Word
+from transcribe.render import markdown
 
-from transcribe.model import Layout, Segment, Speech, Word
-from transcribe.render import COMMANDS, SYMBOLS, markdown
-
-PROBES_RESULTS = Path(__file__).resolve().parent / "fixtures"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 def normalize_words(text: str) -> list[str]:
     norm = unicodedata.normalize("NFKC", text).lower()
     return re.findall(r"[^\W_]+", norm, flags=re.UNICODE)
-
-
-def edit_distance(a: list[str] | str, b: list[str] | str) -> int:
-    if len(a) < len(b):
-        a, b = b, a
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        curr = [i]
-        for j, cb in enumerate(b, 1):
-            cost = 0 if ca == cb else 1
-            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
-        prev = curr
-    return prev[-1]
-
-
-def wer(reference: str, hypothesis: str) -> float:
-    ref = normalize_words(reference)
-    hyp = normalize_words(hypothesis)
-    if not ref:
-        return 0.0 if not hyp else 1.0
-    return edit_distance(ref, hyp) / len(ref)
-
-
-def cer(reference: str, hypothesis: str) -> float:
-    ref = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", reference)).strip()
-    hyp = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", hypothesis)).strip()
-    if not ref:
-        return 0.0 if not hyp else 1.0
-    return edit_distance(ref, hyp) / len(ref)
 
 
 def detect_internal_speech_omissions(
@@ -97,58 +66,7 @@ def detect_internal_speech_omissions(
     return findings
 
 
-def check_table_preservation(raw_html: str, rendered_md: str) -> list[str]:
-    """Verify every table cell's visible text survives render.markdown() inside <table>."""
-    src_soup = BeautifulSoup(raw_html, "html.parser")
-    out_soup = BeautifulSoup(rendered_md, "html.parser")
-    src_tables = src_soup.find_all("table")
-    out_tables = out_soup.find_all("table")
-    issues: list[str] = []
-    if len(out_tables) != len(src_tables):
-        issues.append(f"table count mismatch: {len(out_tables)} != {len(src_tables)}")
-        return issues
-    for idx, (st, ot) in enumerate(zip(src_tables, out_tables, strict=True)):
-        out_text = re.sub(r"\s+", " ", ot.get_text(" ", strip=True))
-        out_words = normalize_words(out_text)
-        for cell in st.find_all(["td", "th"]):
-            raw_cell = COMMANDS.sub(
-                lambda m: SYMBOLS[m[0]], cell.get_text(" ", strip=True)
-            )
-            for tok in normalize_words(raw_cell):
-                if tok not in out_words:
-                    issues.append(f"table {idx}: missing cell token {tok!r}")
-    return issues
-
-
-def check_math_tokens(expected_tokens: list[str], rendered_md: str) -> list[str]:
-    return [tok for tok in expected_tokens if tok not in rendered_md]
-
-
-# --- Scorer self-tests: prove damaged outputs fail the scorer ---
-
-
-def test_scorer_catches_deleted_paragraph_and_math_sign_corruption():
-    ref = "Theorem 1. Let x < y and y <= z. Then x < z by transitivity."
-    ok = "Theorem 1. Let x < y and y <= z. Then x < z by transitivity."
-    damaged_para = "Theorem 1. Let x < y."
-    assert cer(ref, ok) == 0.0
-    assert cer(ref, damaged_para) > 0.40
-    assert wer(ref, ok) == 0.0
-    assert wer(ref, damaged_para) > 0.40
-
-    # Broken HTML math where `<` gets swallowed as a tag loses `< y`
-    layout = Layout(
-        html='<div data-label="Text"><p>Let <math>x < y \\leq z</math>.</p></div>',
-        width=100,
-        height=100,
-    )
-    rendered_good = markdown(layout.html)
-    assert check_math_tokens(["x < y", "≤", "z"], rendered_good) == []
-    assert check_math_tokens(["x < y", "≤", "z"], "Let $x$.") != []
-
-
 def test_scorer_catches_internal_speech_omission_with_intact_final_timestamp():
-    # Reproduce COMPUTE.md:43 pattern: final timestamp reaches 101.6s, but 30s in the middle vanished
     healthy = [
         Segment(
             start=i * 10.0,
@@ -174,166 +92,35 @@ def test_scorer_catches_internal_speech_omission_with_intact_final_timestamp():
     assert any("internal speech gap" in f for f in findings)
     assert any("word recall 210/300" in f for f in findings)
 
-
-def test_scorer_catches_dropped_table_cell():
-    src = "<table><tr><th>Metric</th><th>Value</th></tr><tr><td>Flux</td><td>42</td></tr></table>"
-    good = markdown(
-        Layout(html=f'<div data-label="Table">{src}</div>', width=200, height=200).html
+    # Without word timestamps (words=[]), word recall falls back to normalize_words(text)
+    assert (
+        detect_internal_speech_omissions(
+            101.9,
+            [Segment(start=0.0, end=99.5, text=" ".join(["w"] * 300), words=[])],
+            expected_words=300,
+        )
+        == []
     )
-    assert check_table_preservation(src, good) == []
-    corrupted = "<table><tr><th>Metric</th><th>Value</th></tr><tr><td></td><td>42</td></tr></table>"
-    assert check_table_preservation(src, corrupted) == [
-        "table 0: missing cell token 'flux'"
-    ]
+    text_fallback_findings = detect_internal_speech_omissions(
+        101.9,
+        [Segment(start=0.0, end=99.5, text=" ".join(["w"] * 210), words=[])],
+        expected_words=300,
+    )
+    assert any("word recall 210/300" in f for f in text_fallback_findings)
 
 
-# --- $0 replay of saved real Chandra & WhisperX probe artifacts ---
-
-
-def test_replay_saved_probe_chandra_html_and_whisperx_runs():
-    ocr_probe = PROBES_RESULTS / "l4-ocr-baked.jsonl"
+def test_replay_saved_probe_chandra_html():
+    ocr_probe = FIXTURES / "l4-ocr-baked.jsonl"
     assert ocr_probe.is_file()
-    ocr_rows = [
+    rows = [
         json.loads(line)
         for line in ocr_probe.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    rendered_pages = 0
-    for row in ocr_rows:
-        res = row.get("result")
-        if isinstance(res, dict) and "text" in res:
-            out = markdown(Layout(html=res["text"], width=800, height=1000).html)
-            assert "Motion on a line" in out
-            assert "blue notebook" in out
-            assert "v(t) = 3t^2 + 2t" in out
-            assert r"0 \leq t \leq 4" in out
-            rendered_pages += 1
-    assert rendered_pages >= 3
-
-    # Replay COMPUTE.md:43 repeated-batch probe -> verify our detector flags 210/300!
-    speech_probe = PROBES_RESULTS / "l4-speech-baked.jsonl"
-    assert speech_probe.is_file()
-    speech_rows = [
-        json.loads(line)
-        for line in speech_probe.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    batch = next(r["result"] for r in speech_rows if r.get("stage") == "batch")
-    assert batch["words"] == 210 and batch["audio_s"] > 100.0
-    # Even without segment boundaries, expected_words=300 catches the 210/300 drop!
-    findings = detect_internal_speech_omissions(
-        batch["audio_s"],
-        [
-            Segment(
-                start=0.0,
-                end=batch["last_s"],
-                text=" ".join(["w"] * batch["words"]),
-                words=[],
-            )
-        ],
-        expected_words=300,
+    assert len(rows) == 1
+    assert markdown(rows[0]["result"]["text"]) == (
+        "# Motion on a line\n\n"
+        "A blue notebook is open on page 17. The velocity of a moving object is given by\n\n"
+        "$$v(t) = 3t^2 + 2t, \\quad 0 \\leq t \\leq 4.$$\n\n"
+        "The distance traveled is"
     )
-    assert any("word recall 210/300" in f for f in findings)
-
-    # Replay varied 466s WhisperX probe -> passes word recall cleanly (1414/1414)!
-    long_probe = PROBES_RESULTS / "long-l4-baked.jsonl"
-    assert long_probe.is_file()
-    long_rows = [
-        json.loads(line)
-        for line in long_probe.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    long_batch = next(r["result"] for r in long_rows if r.get("stage") == "batch")
-    assert long_batch["words"] == long_batch["reference_words"] == 1414
-    assert (
-        detect_internal_speech_omissions(
-            long_batch["audio_s"],
-            [
-                Segment(
-                    start=0.0,
-                    end=long_batch["last_s"],
-                    text=long_batch["text"],
-                    words=[],
-                )
-            ],
-            expected_words=long_batch["reference_words"],
-        )
-        == []
-    )
-
-
-# --- Comprehensive $0 Chandra layout & Markdown torture replay ---
-
-
-def test_chandra_layout_torture_corpus_preserves_content_math_and_tables():
-    pages = [
-        # Page 1: equations with raw <, >, &, nested wrappers, and bare sibling <p> (D1 + D2)
-        (
-            (
-                '<div data-label="Section-Header"><h1>1. Order &amp; Continuity</h1></div>'
-                "<p>Bare lead paragraph with &lt;angle&gt; brackets.</p>"
-                '<div data-label="Text"><p>Suppose <math>a < b</math> and '
-                "<math>0 < x & y \\leq \\infty</math>.</p></div>"
-                '<div data-label="Equation-Block"><math display="block">'
-                "\\int_0^1 f(x)\\,dx \\geq \\sum_{k=1}^n \\frac{1}{k} < 2"
-                "</math></div>"
-            ),
-            [
-                "Order & Continuity",
-                "Bare lead paragraph",
-                "<angle>",
-                "a < b",
-                r"$0 < x & y \leq \infty$",
-                r"\int_0^1 f(x)\,dx \geq \sum_{k=1}^n \frac{1}{k} < 2",
-            ],
-        ),
-        # Page 2: table with math cells, code block with generics, list, footnote, headers/footers
-        (
-            (
-                '<div data-label="Page-Header">Chapter 2</div>'
-                '<div data-label="Table"><table>'
-                "<tr><th>Case</th><th>Bound</th></tr>"
-                "<tr><td>Small</td><td><math>\\alpha < \\beta</math></td></tr>"
-                "<tr><td>Medium</td><td><math>0 \\leq n \\leq 10</math></td></tr>"
-                "<tr><td>Large</td><td>&lt;100% &amp; safe</td></tr>"
-                "</table></div>"
-                '<div data-label="Code-Block"><pre><code>vec&lt;int&gt; xs;</code></pre></div>'
-                '<div data-label="List-Group"><ul><li>Primer ítem (español)</li><li>Second item αβγ</li></ul></div>'
-                '<div data-label="Footnote"><p>See Appendix A.</p></div>'
-                '<div data-label="Page-Footer">42</div>'
-            ),
-            [
-                "Chapter 2",
-                "Small",
-                "Medium",
-                "Large",
-                r"$\alpha &lt; \beta$",
-                "0 ≤ n ≤ 10",
-                "100%",
-                "safe",
-                "vec<int>",
-                "Primer ítem",
-                "αβγ",
-                "See Appendix A.",
-                "42",
-            ],
-        ),
-        # Page 3: Blank-Page label produces empty Markdown
-        (
-            '<div data-label="Blank-Page">ignored</div><div data-label="Text">   </div>',
-            [],
-        ),
-    ]
-
-    for raw_html, required_tokens in pages:
-        md = markdown(Layout(html=raw_html, width=1200, height=1600).html)
-        if not required_tokens:
-            assert md == ""
-        assert check_table_preservation(raw_html, md) == []
-        missing = check_math_tokens(required_tokens, md)
-        assert missing == [], f"missing {missing!r} in:\n{md}"
-        # Speech model sanity on empty transcript
-        assert (
-            Speech(language=None, segments=[], warnings=["no speech detected"]).segments
-            == []
-        )

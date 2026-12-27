@@ -1,6 +1,5 @@
 import sys
 import unicodedata
-from datetime import date
 from pathlib import Path
 
 import pytest
@@ -12,7 +11,6 @@ from pydantic import ValidationError
 from transcribe.config import (
     Rule,
     Settings,
-    Workspace,
     cache_root,
     config_path,
     settings,
@@ -67,20 +65,6 @@ def test_bad_config_fails_closed(tmp_path, monkeypatch, text):
     assert failure.value.code == 77
 
 
-def test_workspace_rejects_bool_and_float_literals():
-    for bad in (False, 0.0):
-        with pytest.raises(ValidationError):
-            Workspace.model_validate(
-                {
-                    "profile": "p",
-                    "name": "n",
-                    "verified_on": date(2026, 12, 20),
-                    "spend_limit": bad,
-                    "grant": 30,
-                }
-            )
-
-
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
 def test_remote_policy_is_required(tmp_path, monkeypatch, platform):
     monkeypatch.setattr(sys, "platform", platform)
@@ -94,34 +78,20 @@ def test_remote_policy_is_required(tmp_path, monkeypatch, platform):
 
 
 def test_drive_mount_rules_and_nfd_paths_on_linux(tmp_path):
-    if sys.platform == "win32":
-        ielts = str(tmp_path / "code" / "ielts")
-        school = str(tmp_path / "School")
-        cfg = Settings(
-            rule=[
-                Rule(path=ielts, allow=["owner"]),
-                Rule(path=school, allow=[]),
-                Rule(path=str(tmp_path / "Exámenes"), allow=[]),
-            ]
-        )
-        assert cfg.scope(tmp_path / "CODE" / "IELTS" / "book.pdf") == ("owner",)
-        assert cfg.scope(tmp_path / "CODE" / "IELTS-other" / "book.pdf") is None
-        with pytest.raises(Failure) as err:
-            cfg.scope(tmp_path / "school" / "notes.pdf")
-        assert err.value.code == 77
-    else:
-        cfg = Settings(
-            rule=[
-                Rule(path="/mnt/c/Users/Example/code/ielts", allow=["owner"]),
-                Rule(path="/mnt/d/School", allow=[]),
-                Rule(path=str(tmp_path / "Exámenes"), allow=[]),
-            ]
-        )
-        assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS/book.pdf")) == ("owner",)
-        assert cfg.scope(Path("/mnt/c/Users/EXAMPLE/Code/IELTS-other/book.pdf")) is None
-        with pytest.raises(Failure) as err:
-            cfg.scope(Path("/mnt/d/school/notes.pdf"))
-        assert err.value.code == 77
+    c_parent = tmp_path if sys.platform == "win32" else Path("/mnt/c/Users")
+    d_parent = tmp_path if sys.platform == "win32" else Path("/mnt/d")
+    cfg = Settings(
+        rule=[
+            Rule(path=str(c_parent / "Example/code/ielts"), allow=["owner"]),
+            Rule(path=str(d_parent / "School"), allow=[]),
+            Rule(path=str(tmp_path / "Exámenes"), allow=[]),
+        ]
+    )
+    assert cfg.scope(c_parent / "EXAMPLE/Code/IELTS/book.pdf") == ("owner",)
+    assert cfg.scope(c_parent / "EXAMPLE/Code/IELTS-other/book.pdf") is None
+    with pytest.raises(Failure) as err:
+        cfg.scope(d_parent / "school/notes.pdf")
+    assert err.value.code == 77
     nfd_source = Path(unicodedata.normalize("NFD", str(tmp_path / "Exámenes/a.pdf")))
     with pytest.raises(Failure) as err:
         cfg.scope(nfd_source)

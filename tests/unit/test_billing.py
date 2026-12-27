@@ -150,10 +150,8 @@ def test_router_failover_pinning_clock_and_recovery():
         "owner": StubAccount(Decimal("1.00")),
         "alt": StubAccount(Decimal("2.00")),
     }
-    connected: list[str] = []
 
     async def connect(w: Workspace) -> StubAccount:
-        connected.append(w.name)
         return accounts[w.name]
 
     req = Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1, 2, 3, 4, 5))
@@ -199,7 +197,7 @@ def test_router_failover_pinning_clock_and_recovery():
 
 def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
     accounts = {
-        "first": StubAccount(Decimal(10), error=Failure("unreachable", 75)),
+        "first": StubAccount(Decimal(10)),
         "second": StubAccount(Decimal(10)),
     }
 
@@ -219,6 +217,7 @@ def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
         with pytest.raises(Failure) as err:
             await r1.choose(req)
         assert err.value.code == 75
+        assert accounts["first"].checks == 0
 
         # Recovery goes to second workspace even when verification expired, without checking balance
         accounts["second"].error = None

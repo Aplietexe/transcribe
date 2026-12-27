@@ -175,6 +175,38 @@ def test_image_markdown_has_no_page_heading():
     assert render(PHOTO, 1, layout(BLANK, [TRUNCATED]), False) == f"> [{TRUNCATED}]\n"
 
 
+def test_blank_page_table_math_code_block_and_list_rendering():
+    assert (
+        markdown(
+            '<div data-label="Blank-Page">ignored</div><div data-label="Text">   </div>'
+        )
+        == ""
+    )
+    table_math = (
+        '<div data-label="Table"><table><tr>'
+        "<td><math>\\alpha < \\beta</math></td>"
+        "<td><math>\\alpha<\\beta</math></td>"
+        "<td><math>\\alpha<b</math></td>"
+        "</tr></table></div>"
+    )
+    assert (
+        markdown(table_math) == "<table><tr><td>$\\alpha &lt; \\beta$</td>"
+        "<td>$\\alpha&lt;\\beta$</td>"
+        "<td>$\\alpha&lt;b$</td></tr></table>"
+    )
+    code_and_list = (
+        '<div data-label="Code-Block"><pre><code>vec&lt;int&gt; xs;</code></pre></div>'
+        '<div data-label="List-Group"><ul>'
+        "<li>Primer ítem (español)</li>"
+        "<li>Second item αβγ</li>"
+        "</ul></div>"
+    )
+    assert (
+        markdown(code_and_list)
+        == "```\nvec<int> xs;\n```\n\n- Primer ítem (español)\n- Second item αβγ"
+    )
+
+
 @settings(deadline=None)
 @given(
     st.lists(
@@ -292,15 +324,16 @@ def test_both_modes_place_each_segment_and_word_at_offset_plus_start(parts, offs
     records = [
         json.loads(line) for line in render(request, 1, result, True).splitlines()
     ]
-    assert len(lines) == len(records) == len(parts)
-    for line, record, (start, _, words) in zip(lines, records, parts):
-        assert abs(record["start"] - (start + offset)) <= 0.0005
-        assert len(record["words"]) == len(words)
-        for w in record["words"]:
-            assert w["start"] <= w["end"]
-            assert w["start"] >= record["start"] - 0.001
+    assert len(lines) == len(records) == len(built)
+    for line, record, segment in zip(lines, records, built, strict=True):
+        assert abs(record["start"] - (segment.start + offset)) <= 0.0005 + 1e-9
+        assert abs(record["end"] - (segment.end + offset)) <= 0.0005 + 1e-9
+        for w, orig in zip(record["words"], segment.words, strict=True):
+            assert w["word"] == orig.word
+            assert abs(w["start"] - (orig.start + offset)) <= 0.0005 + 1e-9
+            assert abs(w["end"] - (orig.end + offset)) <= 0.0005 + 1e-9
         stamp = re.fullmatch(r"\[(\d{2,}):(\d{2}):(\d{2})\] (.*)", line)
-        assert stamp is not None and stamp[4] == record["text"] == " ".join(words)
+        assert stamp is not None and stamp[4] == record["text"] == segment.text
         seconds = int(stamp[1]) * 3600 + int(stamp[2]) * 60 + int(stamp[3])
         assert seconds <= record["start"] < seconds + 1
 
