@@ -12,8 +12,7 @@ from typing import Any
 import pytest
 from bs4 import BeautifulSoup
 
-from transcribe.model import Layout, Segment, Word
-from transcribe.render import COMMANDS, SYMBOLS, markdown
+from transcribe.render import markdown
 
 PROBES_RESULTS = Path(__file__).resolve().parent / "fixtures"
 
@@ -54,32 +53,18 @@ def cer(reference: str, hypothesis: str) -> float:
 
 def detect_internal_speech_omissions(
     duration_s: float,
-    segments: list[Segment] | list[dict[str, Any]],
+    segments: list[dict[str, Any]],
     *,
     max_gap_s: float = 20.0,
     expected_words: int | None = None,
     min_word_recall: float = 0.85,
 ) -> list[str]:
-    """Detect silent middle drops (like WhisperX returning 210/300 words while hitting last_s)."""
+    """Check segment gaps and transcript length independently of word alignment."""
     findings: list[str] = []
-    spans: list[tuple[float, float]] = []
-    word_count = 0
-    for seg in segments:
-        if isinstance(seg, Segment):
-            start, end = seg.start, seg.end
-            words = seg.words
-            text = seg.text
-        else:
-            start, end = float(seg["start"]), float(seg["end"])
-            words = seg.get("words") or []
-            text = str(seg.get("text", ""))
-        spans.append((start, end))
-        word_count += len(words) if words else len(normalize_words(text))
-
-    spans.sort()
-    for (prev_start, prev_end), (next_start, _next_end) in itertools.pairwise(spans):
+    spans = sorted((seg["start"], seg["end"]) for seg in segments)
+    for (_, prev_end), (next_start, _) in itertools.pairwise(spans):
         gap = next_start - prev_end
-        if gap > max_gap_s and prev_end >= prev_start:
+        if gap > max_gap_s:
             findings.append(
                 f"internal speech gap of {gap:.2f}s between {prev_end:.2f}s and {next_start:.2f}s"
             )
@@ -89,7 +74,8 @@ def detect_internal_speech_omissions(
         tail_gap = duration_s - spans[-1][1]
         if tail_gap > max_gap_s:
             findings.append(f"trailing omission of {tail_gap:.2f}s")
-    if expected_words and expected_words > 0:
+    if expected_words is not None and expected_words > 0:
+        word_count = sum(len(normalize_words(seg["text"])) for seg in segments)
         recall = word_count / expected_words
         if recall < min_word_recall:
             findings.append(
@@ -98,82 +84,67 @@ def detect_internal_speech_omissions(
     return findings
 
 
-def check_table_preservation(raw_html: str, rendered_md: str) -> list[str]:
-    """Verify every table cell's visible text survives render.markdown() inside <table>."""
-    src_soup = BeautifulSoup(raw_html, "html.parser")
-    out_soup = BeautifulSoup(rendered_md, "html.parser")
-    src_tables = src_soup.find_all("table")
-    out_tables = out_soup.find_all("table")
-    issues: list[str] = []
-    if len(out_tables) != len(src_tables):
-        issues.append(f"table count mismatch: {len(out_tables)} != {len(src_tables)}")
-        return issues
-    for idx, (st, ot) in enumerate(zip(src_tables, out_tables, strict=True)):
-        out_text = re.sub(r"\s+", " ", ot.get_text(" ", strip=True))
-        out_words = normalize_words(out_text)
-        for cell in st.find_all(["td", "th"]):
-            raw_cell = COMMANDS.sub(
-                lambda m: SYMBOLS[m[0]], cell.get_text(" ", strip=True)
-            )
-            for tok in normalize_words(raw_cell):
-                if tok not in out_words:
-                    issues.append(f"table {idx}: missing cell token {tok!r}")
-    return issues
+def table_rows(rendered: str) -> list[list[str]]:
+    (table,) = BeautifulSoup(rendered, "html.parser").find_all("table")
+    return [
+        [cell.get_text() for cell in row.find_all(["th", "td"])]
+        for row in table.find_all("tr")
+    ]
 
 
-def check_math_tokens(expected_tokens: list[str], rendered_md: str) -> list[str]:
-    return [tok for tok in expected_tokens if tok not in rendered_md]
+def results(name: str):
+    rows = (PROBES_RESULTS / name).read_text(encoding="utf-8").splitlines()
+    return {
+        row["stage"]: row["result"] for row in map(json.loads, rows) if "result" in row
+    }
 
 
-# --- Scorer self-tests: prove damaged outputs fail the scorer ---
-
-
-def test_scorer_catches_deleted_paragraph_and_math_sign_corruption():
-    ref = "Theorem 1. Let x < y and y <= z. Then x < z by transitivity."
-    ok = "Theorem 1. Let x < y and y <= z. Then x < z by transitivity."
-    damaged_para = "Theorem 1. Let x < y."
-    assert cer(ref, ok) == 0.0
-    assert cer(ref, damaged_para) > 0.40
-    assert wer(ref, ok) == 0.0
-    assert wer(ref, damaged_para) > 0.40
-
-    # Broken HTML math where `<` gets swallowed as a tag loses `< y`
-    layout = Layout(
-        html='<div data-label="Text"><p>Let <math>x < y \\leq z</math>.</p></div>',
-        width=100,
-        height=100,
+def test_error_rates_on_spoken_reference_and_deleted_paragraph():
+    first_sentence = "Please open the blue notebook on page seventeen."
+    reference = (
+        f"{first_sentence} "
+        "Today we will study the motion of a falling object. "
+        "The temperature is twenty degrees. The next lecture starts on Friday morning."
     )
-    rendered_good = markdown(layout.html)
-    assert check_math_tokens(["x < y", "≤", "z"], rendered_good) == []
-    assert check_math_tokens(["x < y", "≤", "z"], "Let $x$.") != []
+    captured = results("l4-speech-baked.jsonl")["cold"]["text"]
+    # WhisperX wrote "17" and "20" for "seventeen" and "twenty".
+    assert wer(reference, captured) == 2 / 30
+    assert cer(reference, captured) == (9 + 6) / len(reference)
+
+    deleted_chars = len(reference) - len(first_sentence)
+    assert wer(reference, first_sentence) == 22 / 30
+    assert cer(reference, first_sentence) == deleted_chars / len(reference)
+
+
+def test_math_sign_corruption_changes_only_the_character_score():
+    html = r'<div data-label="Text"><p>Let <math>x < y \leq z</math>.</p></div>'
+    expected = "Let x < y ≤ z."
+    rendered = markdown(html)
+    assert rendered == expected
+    assert cer(expected, rendered) == wer(expected, rendered) == 0
+    assert cer(expected, "Let x < y ≥ z.") == 1 / len(expected)
+    assert wer(expected, "Let x < y ≥ z.") == 0
+    assert cer(expected, "Let $x$.") > 0
 
 
 def test_scorer_catches_internal_speech_omission_with_intact_final_timestamp():
+    text = results("l4-speech-baked.jsonl")["cold"]["text"]
     healthy = [
-        Segment(
-            start=i * 10.0,
-            end=i * 10.0 + 9.5,
-            text=" ".join(f"word{i}_{j}" for j in range(30)),
-            words=[
-                Word(
-                    word=f"word{i}_{j}",
-                    start=i * 10.0 + j * 0.3,
-                    end=i * 10.0 + j * 0.3 + 0.2,
-                )
-                for j in range(30)
-            ],
-        )
+        {"start": i * 10, "end": i * 10 + 9.5, "text": text, "words": []}
         for i in range(10)
     ]
     assert detect_internal_speech_omissions(101.9, healthy, expected_words=300) == []
 
-    dropped_middle = healthy[:3] + healthy[6:]  # 210/300 words, 30s hole, end=99.5s!
-    findings = detect_internal_speech_omissions(
+    dropped_middle = healthy[:3] + healthy[6:]
+    assert detect_internal_speech_omissions(
         101.9, dropped_middle, expected_words=300
-    )
-    assert any("internal speech gap" in f for f in findings)
-    assert any("word recall 210/300" in f for f in findings)
+    ) == [
+        "internal speech gap of 30.50s between 29.50s and 60.00s",
+        "word recall 210/300 (70.0%) below 85%",
+    ]
 
+
+def test_trailing_speech_omission_without_word_timings():
     clip = [{"start": 0.0, "end": 8.0, "words": [], "text": "the blue notebook"}]
     assert (
         detect_internal_speech_omissions(10, clip, max_gap_s=3, expected_words=3) == []
@@ -183,31 +154,20 @@ def test_scorer_catches_internal_speech_omission_with_intact_final_timestamp():
     ) == ["trailing omission of 4.00s"]
 
 
-def test_scorer_catches_dropped_table_cell():
-    src = "<table><tr><th>Metric</th><th>Value</th></tr><tr><td>Flux</td><td>42</td></tr></table>"
-    good = markdown(
-        Layout(html=f'<div data-label="Table">{src}</div>', width=200, height=200).html
-    )
-    assert check_table_preservation(src, good) == []
-    corrupted = "<table><tr><th>Metric</th><th>Value</th></tr><tr><td></td><td>42</td></tr></table>"
-    assert check_table_preservation(src, corrupted) == [
-        "table 0: missing cell token 'flux'"
-    ]
-
-
-@pytest.mark.parametrize(
-    "rows",
-    [
-        "<tr><td>Flux</td><td>-42</td></tr><tr><td>Size</td><td>12</td></tr>",
-        "<tr><td>42</td><td>Flux</td></tr><tr><td>Size</td><td>12</td></tr>",
-        "<tr><td>Flux 42</td></tr><tr><td>Size</td><td>12</td></tr>",
-        "<tr><td>Size</td><td>12</td></tr><tr><td>Flux</td><td>42</td></tr>",
-    ],
-    ids=["sign", "swapped-cells", "merged-cells", "reordered-rows"],
-)
-def test_table_scorer_rejects_damage_with_all_tokens_present(rows):
-    src = "<table><tr><td>Flux</td><td>42</td></tr><tr><td>Size</td><td>12</td></tr></table>"
-    assert check_table_preservation(src, f"<table>{rows}</table>")
+def test_table_scorer_keeps_cell_contents_and_row_order():
+    flux = "<tr><td>Flux</td><td>42</td></tr>"
+    size = "<tr><td>Size</td><td>12</td></tr>"
+    expected = [["Flux", "42"], ["Size", "12"]]
+    html = f'<div data-label="Table"><table>{flux}{size}</table></div>'
+    assert table_rows(markdown(html)) == expected
+    for damaged in [
+        "<tr><td></td><td>42</td></tr>" + size,
+        "<tr><td>Flux</td><td>-42</td></tr>" + size,
+        "<tr><td>42</td><td>Flux</td></tr>" + size,
+        "<tr><td>Flux 42</td></tr>" + size,
+        size + flux,
+    ]:
+        assert table_rows(f"<table>{damaged}</table>") != expected
 
 
 @pytest.mark.parametrize(
@@ -217,7 +177,9 @@ def test_table_scorer_rejects_damage_with_all_tokens_present(rows):
         ("the notebook", 3, ["word recall 2/3 (66.7%) below 85%"]),
     ],
 )
-def test_speech_omissions_follow_text_even_when_alignment_differs(text, timed, expected):
+def test_speech_omissions_follow_text_even_when_alignment_differs(
+    text, timed, expected
+):
     words = [
         {"word": word, "start": i, "end": i + 1}
         for i, word in enumerate(["the", "blue", "notebook"][:timed])
@@ -226,18 +188,7 @@ def test_speech_omissions_follow_text_even_when_alignment_differs(text, timed, e
     assert detect_internal_speech_omissions(3, clip, expected_words=3) == expected
 
 
-# --- $0 replay of saved real Chandra & WhisperX probe artifacts ---
-
-
-def test_replay_saved_probe_chandra_html_and_whisperx_runs():
-    def results(name: str):
-        rows = (PROBES_RESULTS / name).read_text(encoding="utf-8").splitlines()
-        return {
-            row["stage"]: row["result"]
-            for row in map(json.loads, rows)
-            if "result" in row
-        }
-
+def test_replay_saved_chandra_html():
     ocr = results("l4-ocr-baked.jsonl")
     assert {"cold", "warm", "batch"} <= ocr.keys()
     expected = (
@@ -250,109 +201,88 @@ def test_replay_saved_probe_chandra_html_and_whisperx_runs():
     for html in {row["text"] for row in ocr.values()}:
         assert markdown(html) in {expected, f"{expected}\n\n<mat"}
 
+
+def test_replay_saved_whisperx_runs():
     batch = results("l4-speech-baked.jsonl")["batch"]
     assert batch["words"] == 210 and batch["audio_s"] > 100.0
-    # The probe only saved a text excerpt, but it recorded the full word count.
-    findings = detect_internal_speech_omissions(
-        batch["audio_s"],
-        [
-            Segment(
-                start=0.0,
-                end=batch["last_s"],
-                text=" ".join(["w"] * batch["words"]),
-                words=[],
-            )
-        ],
-        expected_words=300,
-    )
-    assert any("word recall 210/300" in f for f in findings)
+    # Only an excerpt was saved, so use the recorded count for the full batch.
+    counted_batch = {
+        "start": 0.0,
+        "end": batch["last_s"],
+        "text": " ".join(["w"] * batch["words"]),
+        "words": [],
+    }
+    assert detect_internal_speech_omissions(
+        batch["audio_s"], [counted_batch], expected_words=300
+    ) == ["word recall 210/300 (70.0%) below 85%"]
 
     long_batch = results("long-l4-baked.jsonl")["batch"]
     assert long_batch["words"] == long_batch["reference_words"] == 1414
+    assert len(normalize_words(long_batch["text"])) == 1414
+    assert long_batch["timed_words"] == 1414
+    transcript = {
+        "start": 0.0,
+        "end": long_batch["last_s"],
+        "text": long_batch["text"],
+        "words": [],
+    }
     assert (
         detect_internal_speech_omissions(
             long_batch["audio_s"],
-            [
-                Segment(
-                    start=0.0,
-                    end=long_batch["last_s"],
-                    text=long_batch["text"],
-                    words=[],
-                )
-            ],
+            [transcript],
             expected_words=long_batch["reference_words"],
         )
         == []
     )
 
 
-# --- Comprehensive $0 Chandra layout & Markdown torture replay ---
+def test_chandra_preserves_inline_and_display_math_and_bare_siblings():
+    html = (
+        '<div data-label="Section-Header"><h1>1. Order &amp; Continuity</h1></div>'
+        "<p>Bare lead paragraph with &lt;angle&gt; brackets.</p>"
+        '<div data-label="Text"><p>Suppose <math>a < b</math> and '
+        r"<math>0 < x & y \leq \infty</math>.</p></div>"
+        '<div data-label="Equation-Block"><math display="block">'
+        r"\int_0^1 f(x)\,dx \geq \sum_{k=1}^n \frac{1}{k} < 2"
+        "</math></div>"
+    )
+    assert markdown(html) == (
+        "# 1. Order & Continuity\n\n"
+        "Bare lead paragraph with <angle> brackets.\n\n"
+        "Suppose a < b and $0 < x & y \\leq \\infty$.\n\n"
+        r"$$\int_0^1 f(x)\,dx \geq \sum_{k=1}^n \frac{1}{k} < 2$$"
+    )
 
 
-def test_chandra_layout_torture_corpus_preserves_content_math_and_tables():
-    pages = [
-        # Page 1: equations with raw <, >, &, nested wrappers, and bare sibling <p> (D1 + D2)
-        (
-            (
-                '<div data-label="Section-Header"><h1>1. Order &amp; Continuity</h1></div>'
-                "<p>Bare lead paragraph with &lt;angle&gt; brackets.</p>"
-                '<div data-label="Text"><p>Suppose <math>a < b</math> and '
-                "<math>0 < x & y \\leq \\infty</math>.</p></div>"
-                '<div data-label="Equation-Block"><math display="block">'
-                "\\int_0^1 f(x)\\,dx \\geq \\sum_{k=1}^n \\frac{1}{k} < 2"
-                "</math></div>"
-            ),
-            [
-                "Order & Continuity",
-                "Bare lead paragraph",
-                "<angle>",
-                "a < b",
-                r"$0 < x & y \leq \infty$",
-                r"\int_0^1 f(x)\,dx \geq \sum_{k=1}^n \frac{1}{k} < 2",
-            ],
-        ),
-        # Page 2: table with math cells, code block with generics, list, footnote, headers/footers
-        (
-            (
-                '<div data-label="Page-Header">Chapter 2</div>'
-                '<div data-label="Table"><table>'
-                "<tr><th>Case</th><th>Bound</th></tr>"
-                "<tr><td>Small</td><td><math>\\alpha < \\beta</math></td></tr>"
-                "<tr><td>Medium</td><td><math>0 \\leq n \\leq 10</math></td></tr>"
-                "<tr><td>Large</td><td>&lt;100% &amp; safe</td></tr>"
-                "</table></div>"
-                '<div data-label="Code-Block"><pre><code>vec&lt;int&gt; xs;</code></pre></div>'
-                '<div data-label="List-Group"><ul><li>Primer ítem (español)</li><li>Second item αβγ</li></ul></div>'
-                '<div data-label="Footnote"><p>See Appendix A.</p></div>'
-                '<div data-label="Page-Footer">42</div>'
-            ),
-            [
-                "Chapter 2",
-                "Small",
-                "Medium",
-                "Large",
-                r"$\alpha &lt; \beta$",
-                "0 ≤ n ≤ 10",
-                "100%",
-                "safe",
-                "vec<int>",
-                "Primer ítem",
-                "αβγ",
-                "See Appendix A.",
-                "42",
-            ],
-        ),
-        # Page 3: Blank-Page label produces empty Markdown
-        (
-            '<div data-label="Blank-Page">ignored</div><div data-label="Text">   </div>',
-            [],
-        ),
+def test_chandra_preserves_table_math_and_surrounding_blocks():
+    html = (
+        '<div data-label="Page-Header">Chapter 2</div>'
+        '<div data-label="Table"><table>'
+        "<tr><th>Case</th><th>Bound</th></tr>"
+        r"<tr><td>Small</td><td><math>\alpha < \beta</math></td></tr>"
+        r"<tr><td>Medium</td><td><math>0 \leq n \leq 10</math></td></tr>"
+        "<tr><td>Large</td><td>&lt;100% &amp; safe</td></tr>"
+        "</table></div>"
+        '<div data-label="Code-Block"><pre><code>vec&lt;int&gt; xs;</code></pre></div>'
+        '<div data-label="List-Group"><ul><li>Primer ítem (español)</li><li>Second item αβγ</li></ul></div>'
+        '<div data-label="Footnote"><p>See Appendix A.</p></div>'
+        '<div data-label="Page-Footer">42</div>'
+    )
+    rendered = markdown(html)
+    assert table_rows(rendered) == [
+        ["Case", "Bound"],
+        ["Small", r"$\alpha < \beta$"],
+        ["Medium", "0 ≤ n ≤ 10"],
+        ["Large", "<100% & safe"],
     ]
+    assert r"$\alpha &lt; \beta$" in rendered
+    assert rendered.startswith("Chapter 2\n\n<table>")
+    assert rendered.endswith(
+        "</table>\n\n```\nvec<int> xs;\n```\n\n"
+        "- Primer ítem (español)\n- Second item αβγ\n\nSee Appendix A.\n\n42"
+    )
 
-    for raw_html, required_tokens in pages:
-        md = markdown(Layout(html=raw_html, width=1200, height=1600).html)
-        if not required_tokens:
-            assert md == ""
-        assert check_table_preservation(raw_html, md) == []
-        missing = check_math_tokens(required_tokens, md)
-        assert missing == [], f"missing {missing!r} in:\n{md}"
+
+def test_chandra_blank_page():
+    html = '<div data-label="Blank-Page">ignored</div><div data-label="Text">   </div>'
+    assert markdown(html) == ""
