@@ -33,27 +33,30 @@ Read [README.md](README.md) for installation, enrollment, project rules, and exi
 
 ## Heaven for Linux verification
 
-Use the global `heaven` skill and run `scripts/vm --fast` from this checkout.
-Use `scripts/vm --extended` for full offline proof including the mutant gate.
-The wrapper sends committed history and tracked changes. Review the diff
-and stage new source files first. Never include credentials, recordings,
-personal documents or real caches. Keep edits, Git and light inspection local.
-If Heaven is unavailable, report the blocker and continue light work.
+Use the global `heaven` skill. Keep edits, Git and light checks local. If Heaven is unavailable, report the blocker and continue light work.
+Review the history and tracked changes sent by `scripts/vm`. Stage new files first.
+Keep login secrets, recordings, personal documents, real caches and live Modal access off the VM.
 
-Each invocation uses a fresh Medium sandbox with a two-minute idle pause,
-a 45-minute hard stop and deletion on exit. Batch work into one verification
-run. After an interruption, check cleanup by the printed ID or, if creation
-was interrupted, look up the printed name in `hvn sandbox list`. Keep the
-saved Heaven login intact. Full, extended and feature checks download
-proof to `.audit/heaven-*/proof-*/` before cleanup. An isolated guest can
-install tools. It must never use a live Modal workspace.
+For repeated checks, set up a private checkout once. Repeat only the `exec` line after syncing relevant edits.
+
+```sh
+id=$(scripts/vm --dev)
+hvn sandbox exec "$id" --cwd /home/ubuntu/transcribe --execution-timeout 5m -- 'sudo -Hu ubuntu .agents/skills/verify-transcribe/scripts/verify.sh --fast'
+```
+
+Sync with `hvn sandbox upload`, accounting for deletions. Update dependencies with `uv sync --locked --extra host` as `ubuntu` when they change.
+Pause between sessions, resume with limits and delete your VM when done. After an interruption, check the printed
+ID or name. The idle timer is two minutes and the hard limit is 45 minutes.
+
+For a single check or PR proof, use `scripts/vm --fast`, `--feature ID`, `--full` or `--extended`.
+These run in a fresh VM from the same tools snapshot and delete it on exit. Only the last three download evidence.
 
 ## Verification
 
 - Pick the cheapest test that can catch the defect: unit tests for local rules/billing/rendering/contracts, integration tests against real FFmpeg/PDFium/locks and the loopback `modal_proto` gRPC fake (`tests/fakes/modal_grpc.py`), Hypothesis stateful histories + spawned race tests for cache/dedup/crash recovery, installed-wheel system tests (client-only + host venvs) inside `unshare -Urn`, offline quality replay (`tests/eval/`), and the 14-mutant standing gate (`scripts/check_mutants.py`).
 - Separate ephemeral proof from permanent tests. Every PR needs real proof (exact commands, built wheel SHA-256, observed outputs, and `skipped == 0` JUnit counts). Add a permanent test only when it guards a realistic regression in a real invariant.
 - Ordinary development and CI must consume **$0 Modal credits** and pass with outbound network traffic blocked (`unshare --net` / `unshare -Urn` with `lo` up).
-- Run `scripts/vm --fast` during development. Before opening a PR manually, run `--full` / `--extended` (or affected `--feature <id>`). Inside `transcribe-factory`, the author runs `--fast` before opening the PR because the factory immediately runs the independent verifier at `--feature` / `--full` / `--extended` on the pushed `HEAD`. Always report what ran and what remains unverified.
+- Use a fresh VM for PR proof. Run `--full`, `--extended` or the affected `--feature ID` before a manual PR. Factory authors run `--fast` because an independent verifier checks the pushed commit. Report what ran and what remains unverified.
 
 ## Pull requests
 

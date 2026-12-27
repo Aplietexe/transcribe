@@ -11,11 +11,9 @@ Read the [feature map](features/README.md) first and pick every feature affected
 
 ## Run on Heaven
 
-Use `scripts/vm` from the Git root for offline Linux verification. It runs
-this verifier in a disposable guest and copies the evidence back to
-`.audit/heaven-*/`. Stage new source files before syncing. The manual build
-and inspection commands below are for the isolated guest. Do not send
-credentials, live fixtures or personal recordings to Heaven.
+For iteration, [reuse a private checkout](../../../AGENTS.md#heaven-for-linux-verification).
+For proof, run `scripts/vm` from the Git root. It copies evidence from a fresh guest to
+`.audit/heaven-*/` before deletion. The manual commands below are for that isolated environment.
 
 ## Build & Launch
 
@@ -30,23 +28,9 @@ sha256sum dist/transcribe_filter-*.whl
 - Never run automated checks against `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe`, `~/.local/bin/transcribe`, or live Modal deployments unless explicitly authorized by the user with a budget cap.
 - Parallel worktrees are safe because each checkout has its own `.venv/` and `dist/`, and every test creates private `tmp_path` directories and Unix sockets.
 
-## Doctor
-
-To diagnose a setup failure, run the preflight in a separate guest.
-
-```sh
-scripts/vm --doctor
-```
-
-The preflight inspects the following inside the fresh guest.
-- `uv`, `python3`, `git`, `.venv`, and whether `.t3/setup-running` or `.t3/setup-failed` is present.
-- Wheel SHA-256 and `RECORD` cleanliness when a wheel is present. A fresh doctor-only guest has no wheel.
-- Host test dependencies: `ffmpeg`, `ffprobe`, `jq`, `rg`, and unprivileged `unshare -Urn` (with `ip link set lo up`).
-- All three lockfiles (`uv.lock`, `workers/ocr/uv.lock`, `workers/speech/uv.lock`).
-
 ## Drive
 
-Use the helper script for repeatable runs with persisted evidence in `.audit/heaven-*/proof-<slug>/`:
+Run `scripts/vm --doctor` to diagnose missing tools, failed dependency setup or unavailable network isolation.
 
 ```sh
 # Fast gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
@@ -61,14 +45,6 @@ scripts/vm --full
 # Full CI parity: static + wheel audit + full offline suite (coverage + skipped == 0) + 14-mutant gate
 scripts/vm --extended
 ```
-
-Supported `--feature` IDs (see [features/README.md](features/README.md)):
-- `billing-and-policy`
-- `cache-and-dedup`
-- `wire-and-clients`
-- `media-and-rendering`
-- `provider-and-workers`
-- `eval-and-mutants`
 
 For a bug fix or bespoke repro, install the built wheel into a disposable `mktemp -d` venv and drive `transcribe` with isolated `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME`, observing both stdout/stderr/exit code and independent external effects (cache JSON files and permissions on disk, `FakeModalServer.service.accepted` call count, or worker provenance fields).
 
