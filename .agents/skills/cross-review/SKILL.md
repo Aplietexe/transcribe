@@ -53,6 +53,15 @@ Use for architectural proposals, protocol/cache/worker redesigns, or high-conseq
    - Explicit check of Transcribe's core guarantees ($0 spend protection, single-submission/no duplicate GPU billing, provenance + result validation, project scope + wire framing) and hard-stop triggers.
 3. Wait for all reviewers without polling, deduplicate overlapping findings (weight multi-family agreement highest), resolve disagreements against the source code, and report the synthesized verdict with each reviewer's model and score.
 
+## Reviewer Execution Hygiene (Avoiding Wait Traps)
+
+Keep cross-model review turns fast and bounded without sacrificing verification depth:
+
+1. **Never busy-poll long-running verification or CI:** Do not run `until ... sleep` or `for ... sleep` shell loops waiting on background `verify.sh` or CI runs (busy-polling burned `984s–1,051s` in PR #1 Round 3). Rely on reactive background-task / PR notifications or bounded foreground runs (`scripts/vm` / `verify.sh`).
+2. **Never fresh-clone and `uv sync` into `/tmp` to re-run full `--extended` on unchanged code across review rounds:** Inspect the target commit read-only in-place (`git diff origin/main...<sha>`, `git show <sha>:<path>`) and reuse verified CI logs or prior-round proof artifacts for unchanged surfaces (avoiding `~45m` of redundant `/tmp` clones and full `--extended` reruns on docs- or guard-only rounds). Run targeted `--fast` or affected `--feature` checks locally unless `--extended` has not yet run on a code-changing `HEAD`.
+3. **Batch independent read-only shell checks and bound filesystem scans:** Combine independent read-only commands (`git`, `rg`, `ruff`, `ty`, `check-suppressions.py`) into one shell call to avoid serial sibling-command queueing (e.g., `2,148.7s` queued across multi-`Bash` turns in Claude Code). Never run unbounded `rg --hidden --no-ignore` or `du` over `~/.cache/uv` or `~`.
+4. **Keep review rigor 100% intact:** These hygiene rules never relax the independent non-author model-family requirement, `blocker`/`should`/`nit` severity bar, `$0` spend/invariant checks, or independent proof verification on the exact target `<HEAD>` SHA.
+
 ## Output Format
 
 Record the review outcome so it pastes cleanly into `.github/pull_request_template.md`:
