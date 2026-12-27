@@ -257,10 +257,10 @@ def flac(path: Path) -> bytes:
         # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
         with output.open("rb") as audio:
             samples = int.from_bytes(audio.read(26)[21:26]) & ((1 << 36) - 1)
+        if output.stat().st_size > MAX_MEDIA or samples * 2 > MAX_MEDIA:
+            raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
         if not samples:
             raise Failure("the audio track has no samples", 2)
-        if samples * 2 > MAX_MEDIA or output.stat().st_size > MAX_MEDIA:
-            raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
         return output.read_bytes()
 
 
