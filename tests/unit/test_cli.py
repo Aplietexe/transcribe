@@ -1,14 +1,24 @@
+import argparse
 import hashlib
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from transcribe.cli import exchange, helper_command, main, send_to_host, snapshot
+from transcribe.cli import (
+    exchange,
+    helper_command,
+    main,
+    send_to_host,
+    snapshot,
+    transcribe,
+)
 from transcribe.config import Settings
+from transcribe.media import Media, prepare
 from transcribe.model import Failure, Request
 from transcribe.wire import (
     MAGIC,
@@ -55,15 +65,45 @@ def test_payload_only_when_requested_and_ack_after_output(tmp_path, capsysbinary
         {"page": 1, "result": {"width": 12, "height": 20, "html": "<p>á</p>"}},
     )
     output = io.BytesIO()
-    exchange(req, path, False, incoming, output)
+    exchange(Media(req, path), False, incoming, output)
     output.seek(0)
-    assert json.loads(receive(output))["kind"] == "image"
+    request = json.loads(receive(output))
+    assert request["kind"] == "image"
+    assert "audio_format" not in request
     with Image.open(io.BytesIO(receive(output))) as img:
         assert img.size == (12, 20) and img.getpixel((0, 0)) == (255, 0, 0)
     assert receive(output) == b"" and output.read() == b""
     captured = capsysbinary.readouterr()
     assert captured.out == "á\n".encode()
     assert b"preparing" in captured.err
+
+
+def test_picture_only_pdf_checks_cached_and_requested_pages(tmp_path, capsysbinary):
+    path = tmp_path / "book"
+    blank = Image.new("RGB", (32, 24), "white")
+    blue = Image.new("RGB", blank.size, "blue")
+    blank.save(path, "PDF", save_all=True, append_images=[blue])
+    result = {
+        "width": 32,
+        "height": 24,
+        "html": '<div data-label="Image"><img alt="Sketch"/></div>',
+    }
+    incoming = replies(
+        {"kind": "need", "page": 2},
+        {"page": 1, "result": result},
+        {"page": 2, "result": result},
+    )
+    output = io.BytesIO()
+    with prepare(path, "1" * 64, None, None, None) as source:
+        exchange(source, True, incoming, output)
+    records = [json.loads(line) for line in capsysbinary.readouterr().out.splitlines()]
+    assert [record["text"] for record in records] == ["", "> [Picture: Sketch]"]
+    output.seek(0)
+    assert json.loads(receive(output))["pages"] == [1, 2]
+    with Image.open(io.BytesIO(receive(output))) as page:
+        pixel = page.getpixel((10, 10))
+        assert isinstance(pixel, tuple) and pixel[0] < 15 and pixel[2] > 240
+    assert receive(output) == receive(output) == output.read() == b""
 
 
 def test_chunked_unbuffered_reads_reassemble_large_frames():
@@ -116,7 +156,7 @@ def test_unselected_or_mismatched_result_never_leaves_client(
     req = Request(protocol=1, digest="2" * 64, kind="pdf", pages=(1,))
     outgoing = io.BytesIO()
     with pytest.raises(Failure) as err:
-        exchange(req, tmp_path / "absent", True, replies(event), outgoing)
+        exchange(Media(req, tmp_path / "absent"), True, replies(event), outgoing)
     assert err.value.code == event.get("code", 1)
     outgoing.seek(0)
     assert json.loads(receive(outgoing))["pages"] == [1]
@@ -129,7 +169,7 @@ def test_duplicate_need_for_same_page_is_rejected(tmp_path):
     req = Request(protocol=1, digest="2" * 64, kind="image", pages=(1,))
     incoming = replies({"kind": "need", "page": 1}, {"kind": "need", "page": 1})
     with pytest.raises(Failure, match="unexpected request"):
-        exchange(req, path, False, incoming, io.BytesIO())
+        exchange(Media(req, path), False, incoming, io.BytesIO())
 
 
 def test_send_to_host_surfaces_queued_error_over_broken_pipe():
@@ -149,6 +189,27 @@ def test_send_to_host_surfaces_queued_error_over_broken_pipe():
     assert err.value.code == 75
 
 
+def test_exited_helper_preserves_queued_error_on_pipe_close(tmp_path, monkeypatch):
+    path = tmp_path / "input.png"
+    Image.new("RGB", (8, 8), "blue").save(path)
+    cfg = tmp_path / "transcribe"
+    cfg.mkdir()
+    (cfg / "config.toml").write_text('host = "wsl"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    args = argparse.Namespace(file=str(path), pages=None, lang=None, jsonl=False)
+    data = replies({"code": 77, "message": "policy denied"}).getvalue()
+    with subprocess.Popen(
+        [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({data!r})"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as helper:
+        assert helper.wait(timeout=10) == 0
+        monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: helper)
+        with pytest.raises(Failure, match="policy denied") as err:
+            transcribe(args)
+        assert err.value.code == 77
+
+
 def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbinary):
     req = Request(
         protocol=1, digest="3" * 64, kind="speech", audio_format="flac", pages=(1,)
@@ -164,7 +225,7 @@ def test_client_handles_silence_without_contaminating_stdout(tmp_path, capsysbin
         }
     )
     outgoing = io.BytesIO()
-    exchange(req, tmp_path / "absent", True, incoming, outgoing)
+    exchange(Media(req, tmp_path / "absent"), True, incoming, outgoing)
     outgoing.seek(0)
     assert json.loads(receive(outgoing))["audio_format"] == "flac"
     captured = capsysbinary.readouterr()

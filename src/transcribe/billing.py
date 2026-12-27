@@ -98,7 +98,6 @@ class Router:
                 except Failure as error:
                     if error.code == 75:
                         low_reason = str(error)
-                    continue
             if recover:
                 raise Failure(
                     f"workspace {recover} is not authorized or enrolled to recover pending call",

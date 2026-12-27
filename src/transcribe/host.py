@@ -4,9 +4,9 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
-from importlib.metadata import PackageNotFoundError, version
-from typing import IO, Literal, Protocol
+from typing import IO, Protocol
 
+from . import package_version
 from .billing import Account, Router
 from .cache import Cache
 from .config import Workspace, cache_root, config_path, settings
@@ -35,21 +35,7 @@ class Channel:
     async def emit(self, done: Done) -> None:
         async with self.lock:
             send(self.writer, done.model_dump_json().encode())
-            if await asyncio.to_thread(receive, self.reader, 0) != b"":
-                raise Failure("invalid acknowledgement")
-
-
-def _package_version() -> str:
-    try:
-        return version("transcribe-filter")
-    except PackageNotFoundError:
-        return "0.0.0"
-
-
-def _error_code(code: int) -> Literal[1, 2, 75, 77]:
-    if code in (1, 2, 75, 77):
-        return code
-    return 1
+            await asyncio.to_thread(receive, self.reader, 0)
 
 
 async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
@@ -91,7 +77,7 @@ async def serve(
 ) -> None:
     root = cache_root()
     hello = Hello(
-        version=_package_version(),
+        version=package_version(),
         cache_root=str(root),
         config_path=str(config_path()),
     )
@@ -105,7 +91,6 @@ async def serve(
         if request.scope == ():
             raise Failure("project forbids automatic transcription", 77)
         lifetime = AsyncExitStack()
-        await lifetime.__aenter__()
         try:
 
             async def connect(route: Workspace) -> Account:
@@ -144,14 +129,13 @@ async def serve(
     if outcome is None:
         return
     if isinstance(outcome, Failure):
-        error = Error(message=str(outcome), code=_error_code(outcome.code))
+        error = Error(message=str(outcome), code=outcome.code)
     elif isinstance(outcome, Exception):
         error = Error(message=f"helper failure ({type(outcome).__name__})", code=1)
     else:
         raise outcome
-    with suppress(BrokenPipeError, OSError):
-        async with channel.lock:
-            send(writer, error.model_dump_json().encode())
+    with suppress(OSError):
+        send(writer, error.model_dump_json().encode())
 
 
 async def session() -> None:

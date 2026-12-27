@@ -357,8 +357,12 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
     host_cli = installed_envs["host_cli"]
     write_workspace_config(tmp_path / ".config")
     pdf = _make_pdf(tmp_path / "overlap.pdf")
-    page2_sha = hashlib.sha256(media.png(media.render_page(pdf, 2))).hexdigest()
-    page3_sha = hashlib.sha256(media.png(media.render_page(pdf, 3))).hexdigest()
+    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    with media.prepare(pdf, digest, "2-3", None, None) as source:
+        with source.payload(2) as frame:
+            page2_sha = hashlib.sha256(b"".join(frame.chunks)).hexdigest()
+        with source.payload(3) as frame:
+            page3_sha = hashlib.sha256(b"".join(frame.chunks)).hexdigest()
 
     with FakeModalServer(tmp_path) as srv:
         srv.write_modal_toml(tmp_path)

@@ -141,6 +141,11 @@ def decode_audio(data: bytes) -> bytes:
         [
             *decode.split(),
             *source.split(),
+            "-noauto_conversion_filters",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-ac",
+            "1",
             "-f",
             "s16le",
             "-fs",

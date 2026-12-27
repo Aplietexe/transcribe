@@ -419,6 +419,29 @@ def test_speech_rejects_damaged_flac_before_inference(recording):
         assert listener.detected == listener.transcribed == []
 
 
+def test_worker_rejects_frames_that_disagree_with_the_flac_header(tmp_path):
+    output = tmp_path / "wrong-rate.flac"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=mono:d=1",
+            "-sample_fmt",
+            "s16",
+            str(output),
+        ],
+        check=True,
+    )
+    data = output.read_bytes()
+    claimed_mono_16k = data[:18] + (16000 << 4).to_bytes(3) + data[21:]
+    with pytest.raises(workers.Rejected, match="FLAC"):
+        workers.decode_audio(claimed_mono_16k)
+
+
 def test_worker_checks_declared_and_decoded_size(recording, monkeypatch):
     pcm, data = recording
     monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm))
@@ -426,6 +449,8 @@ def test_worker_checks_declared_and_decoded_size(recording, monkeypatch):
     monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm) - 2)
     with pytest.raises(workers.Rejected, match="exceeds"):
         workers.decode_audio(data)
-    understated = data[:22] + (len(pcm) // 2 - 1).to_bytes(4) + data[26:]
-    with pytest.raises(workers.Rejected, match="FLAC"):
-        workers.decode_audio(understated)
+    monkeypatch.setattr(workers, "MAX_PCM_BYTES", len(pcm) + 2)
+    for count in (0, len(pcm) // 2 - 1, len(pcm) // 2 + 1):
+        changed = data[:22] + count.to_bytes(4) + data[26:]
+        with pytest.raises(workers.Rejected, match="FLAC"):
+            workers.decode_audio(changed)

@@ -1,7 +1,7 @@
 import wave
 from pathlib import Path
 
-from transcribe.media import flac
+from transcribe.media import prepare
 
 
 def speech_flac(folder: Path, pcm: bytes) -> bytes:
@@ -11,4 +11,8 @@ def speech_flac(folder: Path, pcm: bytes) -> bytes:
         out.setsampwidth(2)
         out.setframerate(16000)
         out.writeframes(pcm)
-    return flac(path)
+    with (
+        prepare(path, "a" * 64, None, None, None) as source,
+        source.payload(1) as frame,
+    ):
+        return b"".join(frame.chunks)
