@@ -8,7 +8,6 @@ from pydantic import Field, TypeAdapter, ValidationError
 from .model import ExactProtocol, ExitCode, Failure, Record, Result
 
 MAGIC = b"TR01"
-MAX_MEDIA = 1024**3
 
 
 class Hello(Record):
@@ -87,7 +86,7 @@ def receive_hello(stream: IO[bytes]) -> Hello:
         raise Failure(
             f"WSL helper unavailable or emitted unexpected output{detail}", 75
         )
-    raw = receive(stream, 65536)
+    raw = receive(stream)
     try:
         return Hello.model_validate_json(raw)
     except ValidationError as exc:
@@ -103,19 +102,17 @@ class Frame(NamedTuple):
 
 def send(stream: IO[bytes], data: bytes | Frame) -> None:
     frame = Frame(len(data), (data,)) if isinstance(data, bytes) else data
-    stream.write(struct.pack(">I", frame.size))
+    stream.write(struct.pack(">Q", frame.size))
     for chunk in frame.chunks:
         stream.write(chunk)
     stream.flush()
 
 
-def receive(stream: IO[bytes], limit: int = 64 * 1024**2) -> bytes:
-    head = read_exact(stream, 4)
-    if len(head) != 4:
+def receive(stream: IO[bytes]) -> bytes:
+    head = read_exact(stream, 8)
+    if len(head) != 8:
         raise Failure("helper connection closed", 75)
-    (size,) = struct.unpack(">I", head)
-    if size > limit:
-        raise Failure("frame exceeds size limit")
+    (size,) = struct.unpack(">Q", head)
     data = read_exact(stream, size)
     if len(data) != size:
         raise Failure("interrupted transfer", 75)

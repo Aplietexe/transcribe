@@ -111,9 +111,8 @@ def test_replay_only_the_selected_pages_without_config(private):
 @pytest.mark.parametrize(
     "packet,code",
     [
-        (struct.pack(">I", 8192), 75),
-        (struct.pack(">I", 2**31), 1),
-        (b"\x00\x00\x00\x02{}", 1),
+        (struct.pack(">Q", 8192), 75),
+        (struct.pack(">Q", 2) + b"{}", 1),
         (b"\x00\x00", 75),
     ],
 )
@@ -405,7 +404,7 @@ def test_serve_reraises_non_exception_base_exception(private):
     assert out.read() == b""
 
 
-def test_empty_media_and_invalid_ack_rejected_by_channel(private):
+def test_empty_media_rejected_by_channel(private):
     write_workspace_config(private)
     req = Request(protocol=1, kind="image", digest="c" * 64, pages=(1,))
 
@@ -417,18 +416,6 @@ def test_empty_media_and_invalid_ack_rejected_by_channel(private):
     assert len(replies) == 2
     assert replies[0] == {"kind": "need", "page": 1}
     assert replies[1]["code"] == 2
-
-    # Non-empty ack after cache hit -> code 1
-    seed_raw_cache(
-        private / "transcribe",
-        req,
-        1,
-        {"html": "<p>ok</p>", "width": 5, "height": 5},
-    )
-    _, replies2 = _run_serve(req, b"bad-ack")
-    assert len(replies2) == 2
-    assert replies2[0]["page"] == 1
-    assert replies2[1]["code"] == 1
 
 
 def test_real_os_pipe_unbuffered_env_scrub_permissions_and_cache_hit(
@@ -592,7 +579,7 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
         f"os.write(1, {hello_frame()!r})\n"
         "receive(sys.stdin.buffer)\n"
         'send(sys.stdout.buffer, json.dumps({"page": 1, "result": {"html": "<p>ok</p>", "width": 8, "height": 8}}).encode())\n'
-        "receive(sys.stdin.buffer, 0)\n"
+        "receive(sys.stdin.buffer)\n"
         "sys.exit(3)\n"
     )
     transcribe(args, command=[sys.executable, str(nonzero_script)])
@@ -613,7 +600,7 @@ def test_cli_transcribe_lifecycle_stand_in_helpers(tmp_path, monkeypatch, capsys
         "import io\n"
         "px = Image.open(io.BytesIO(data)).convert('RGB').getpixel((4, 4))\n"
         'send(sys.stdout.buffer, json.dumps({"page": 1, "result": {"html": f"<p>{px}</p>", "width": 8, "height": 8}}).encode())\n'
-        "receive(sys.stdin.buffer, 0)\n"
+        "receive(sys.stdin.buffer)\n"
     )
     transcribe(args, command=[sys.executable, str(mutator)])
     assert "(255, 0, 0)" in capsys.readouterr().out

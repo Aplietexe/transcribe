@@ -7,7 +7,6 @@ import os
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,8 +28,6 @@ from transcribe.config import Workspace
 from transcribe.model import Failure, Layout, Request, Speech
 
 pytestmark = pytest.mark.timeout(360)
-
-BASE_DAY = date(2026, 12, 20)
 
 
 class MultiWorkspaceLedger:
@@ -114,8 +111,6 @@ class Histories(RuleBasedStateMachine):
         )
         self.runner = asyncio.Runner()
         self.ledger = MultiWorkspaceLedger()
-        self.mono = 0.0
-        self.owner_verified_day = 0
         # Abstract model state per cache key:
         # "absent" | "unresolved" | ("pending", ws, call_id) | "failed" | ("complete", marker)
         self.model_state: dict[str, str | tuple[str, ...]] = {}
@@ -127,14 +122,12 @@ class Histories(RuleBasedStateMachine):
             Workspace(
                 profile="primary",
                 name="owner",
-                verified_on=BASE_DAY + timedelta(days=self.owner_verified_day),
                 grant=30,
                 spend_limit=0,
             ),
             Workspace(
                 profile="alt",
                 name="alt",
-                verified_on=BASE_DAY,
                 grant=30,
                 spend_limit=0,
             ),
@@ -145,10 +138,8 @@ class Histories(RuleBasedStateMachine):
         router = Router(
             workspaces,
             self.ledger.account_for,
-            today=lambda: BASE_DAY,
-            clock=lambda: self.mono,
         )
-        eligible = {w.name for w in workspaces if w.verified_on == BASE_DAY}
+        eligible = {w.name for w in workspaces}
         return Session(Cache(Path(self.root.name), router), eligible)
 
     def teardown(self) -> None:
@@ -157,7 +148,6 @@ class Histories(RuleBasedStateMachine):
                 return
             self.ledger.fault = "ok"
             self.ledger.credits = dict.fromkeys(self.ledger.credits, Decimal("25.00"))
-            self.owner_verified_day = 0
             for key, (req, raw) in self.requests.items():
                 if self.model_state.get(key) == "unresolved":
                     continue
@@ -297,7 +287,6 @@ class Histories(RuleBasedStateMachine):
                 pages=(1,),
                 lang=lang,
                 scope=scope,
-                duration=10.0,
             )
             unit_page = 1
             marker = f"sp-{version}-{lang}-{scope}"
@@ -320,17 +309,11 @@ class Histories(RuleBasedStateMachine):
     @rule(
         owner_credit=st.sampled_from([Decimal("0.00"), Decimal("25.00")]),
         alt_credit=st.sampled_from([Decimal("0.00"), Decimal("25.00")]),
-        owner_verified=st.sampled_from([0, -35]),
-        advance_sec=st.sampled_from([0.0, 30.0, 65.0]),
         sid=st.sampled_from([0, 1, 2]),
     )
-    def adjust_environment(
-        self, owner_credit, alt_credit, owner_verified, advance_sec, sid
-    ):
+    def adjust_environment(self, owner_credit, alt_credit, sid):
         self.ledger.credits["owner"] = owner_credit
         self.ledger.credits["alt"] = alt_credit
-        self.owner_verified_day = owner_verified
-        self.mono += advance_sec
         self.sessions[sid] = self._fresh_session()
 
     @invariant()

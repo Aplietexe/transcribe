@@ -11,7 +11,7 @@ from .billing import Account, Router
 from .cache import Cache
 from .config import Workspace, cache_root, config_path, settings
 from .model import APP, Failure, Request
-from .wire import MAX_MEDIA, Done, Error, Hello, Need, receive, send, send_hello
+from .wire import Done, Error, Hello, Need, receive, send, send_hello
 
 
 class Endpoint(Protocol):
@@ -27,7 +27,7 @@ class Channel:
 
     async def media(self, page: int) -> bytes:
         send(self.writer, Need(page=page).model_dump_json().encode())
-        data = await asyncio.to_thread(receive, self.reader, MAX_MEDIA)
+        data = await asyncio.to_thread(receive, self.reader)
         if not data:
             raise Failure("missing input media", 2)
         return data
@@ -35,7 +35,7 @@ class Channel:
     async def emit(self, done: Done) -> None:
         async with self.lock:
             send(self.writer, done.model_dump_json().encode())
-            await asyncio.to_thread(receive, self.reader, 0)
+            await asyncio.to_thread(receive, self.reader)
 
 
 async def run(request: Request, cache: Cache, channel: Endpoint) -> None:
@@ -132,7 +132,7 @@ async def serve(
     channel = Channel(reader, writer)
 
     async def handle() -> None:
-        request = Request.model_validate_json(receive(reader, 1024**2))
+        request = Request.model_validate_json(receive(reader))
         for signum in signals:
             asyncio.get_running_loop().add_signal_handler(signum, session.cancel)
         if request.scope == ():
@@ -174,7 +174,6 @@ def main() -> int:
     for variable in tuple(os.environ):
         if variable.startswith("MODAL_"):
             del os.environ[variable]
-    os.environ["MODAL_MAX_THROTTLE_WAIT"] = "10"
     try:
         asyncio.run(
             serve(

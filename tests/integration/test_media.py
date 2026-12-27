@@ -2,7 +2,6 @@ import errno
 import io
 import json
 import math
-import random
 import struct
 import subprocess
 import sys
@@ -17,7 +16,6 @@ from hypothesis import strategies as st
 from PIL import Image
 from PIL.TiffImagePlugin import TiffImageFile
 
-from tests.fakes.audio import speech_flac
 from transcribe import media
 from transcribe.media import PIXELS, Media, prepare
 from transcribe.model import Failure, Request
@@ -72,7 +70,7 @@ def payload(source: Media, page: int = 1) -> bytes:
     with source.payload(page) as frame:
         send(wire, frame)
     wire.seek(0)
-    data = receive(wire, media.MAX_MEDIA)
+    data = receive(wire)
     assert wire.read() == b""
     return data
 
@@ -407,15 +405,6 @@ def test_invalid_bigtiff_strip_offset_is_an_input_error(tmp_path):
     assert err.value.code == 2
 
 
-def test_image_exceeding_pillow_decode_limit_is_refused(inputs, monkeypatch):
-    assert Image.MAX_IMAGE_PIXELS is not None
-    assert 2 * Image.MAX_IMAGE_PIXELS < 20_000**2
-    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 30)
-    with pytest.raises(Failure, match="too large") as err:
-        request_for(inputs / "photo")
-    assert err.value.code == 2
-
-
 @pytest.mark.parametrize(
     ("offset", "second_disposition", "onset"),
     [
@@ -463,19 +452,11 @@ def test_audio_track_selection_and_offset(tmp_path, offset, second_disposition, 
     )
     request, flac_audio = load(path, "es")
     assert (request.kind, request.lang) == ("speech", "es")
-    assert (request.offset, request.duration) == (offset, 3.0)
+    assert request.offset == offset
     pcm = decode_flac(flac_audio)
     assert len(pcm) == 3 * 16000 * 2
     assert len(flac_audio) < len(pcm)
     assert onsets(flac_audio) == [pytest.approx(onset, abs=0.005)]
-
-
-def test_encoded_limit_still_applies_to_incompressible_audio(tmp_path, monkeypatch):
-    pcm = random.Random(1).randbytes(32000)
-    monkeypatch.setattr(media, "MAX_MEDIA", len(pcm))
-    with pytest.raises(Failure, match="exceeds") as err:
-        speech_flac(tmp_path, pcm)
-    assert err.value.code == 2
 
 
 def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
@@ -525,23 +506,6 @@ def test_zero_sample_audio_track_is_refused(tmp_path):
     with pytest.raises(Failure, match="no samples") as err:
         load(empty)
     assert err.value.code == 2
-
-
-def test_audio_limit_is_inclusive_and_checked_before_transfer(tmp_path, monkeypatch):
-    path = tone(tmp_path / "clip", 1.0, rate=16000, channels=1)
-    with wave.open(str(path), "rb") as wav:
-        expected = wav.readframes(wav.getnframes())
-    monkeypatch.setattr(media, "CHUNK", 4096)
-    with prepare(path, DIGEST, None, None, None) as source:
-        monkeypatch.setattr(media, "MAX_MEDIA", len(expected))
-        encoded = payload(source)
-        assert len(encoded) < len(expected)
-        assert decode_flac(encoded) == expected
-        monkeypatch.setattr(media, "MAX_MEDIA", len(expected) - 1)
-        with pytest.raises(Failure, match="exceeds") as err, source.payload(1):
-            pytest.fail("oversized audio became available for transfer")
-        assert err.value.code == 2
-    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_timestamp_gap_stays_on_the_source_timeline(tmp_path):
@@ -717,16 +681,9 @@ def test_damaged_png_opens_but_fails_during_pixel_decode(tmp_path, damage):
 def test_select_and_fit_extreme_boundaries():
     from transcribe.media import fit, select
 
-    for spec, count in [
-        (None, 0),
-        (None, 100_001),
-        ("1-100001", 200_000),
-        ("1-60000,60001-100001", 200_000),
-    ]:
-        with pytest.raises(Failure) as err:
-            select(spec, count)
-        assert err.value.code == 2
-    assert len(select("1-100000", 100_000)) == 100_000
+    with pytest.raises(Failure) as err:
+        select(None, 0)
+    assert err.value.code == 2
 
     for w, h in [(0, 10), (-1, 10), (float("nan"), 10), (float("inf"), 10)]:
         with pytest.raises(Failure) as err:
@@ -738,10 +695,10 @@ def test_probe_na_cover_art_webm_and_missing_ffprobe(tmp_path, monkeypatch):
     from transcribe.media import Probe
 
     parsed = Probe.model_validate_json(
-        '{"format": {"start_time": "N/A", "duration": "N/A"}, '
-        '"streams": [{"index": 0, "codec_type": "audio", "start_time": "N/A", "duration": "N/A"}]}'
+        '{"format": {"start_time": "N/A"}, '
+        '"streams": [{"index": 0, "codec_type": "audio", "start_time": "N/A"}]}'
     )
-    assert parsed.format.duration is None and parsed.streams[0].start_time is None
+    assert parsed.streams[0].start_time is None
 
     wav = tone(tmp_path / "src.wav", 1.0, 44100, 2)
     cover = tmp_path / "cover.png"

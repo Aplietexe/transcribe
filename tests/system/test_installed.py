@@ -476,8 +476,8 @@ def test_installed_spend_policy_and_provenance(installed_envs, invoke, tmp_path)
 
         img2 = tmp_path / "p2.png"
         Image.new("RGB", (20, 20), "yellow").save(img2, format="PNG")
-        srv.set_credit("owner", Decimal("0.10"))
-        srv.set_credit("alt", Decimal("0.10"))
+        srv.set_credit("owner", Decimal(0))
+        srv.set_credit("alt", Decimal(0))
         low = invoke(img2, binary=host_cli)
         assert low.returncode == 75 and low.stdout == b""
         assert len(srv.service.accepted) == 1

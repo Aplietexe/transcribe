@@ -16,8 +16,8 @@ from PIL import ExifTags, Image, ImageMath, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from transcribe import LANGUAGES
-from transcribe.model import MAX_PAGES, Failure, Request
-from transcribe.wire import MAX_MEDIA, Frame
+from transcribe.model import Failure, Request
+from transcribe.wire import Frame
 
 if TYPE_CHECKING:
     import pypdfium2 as pdfium
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 CHUNK = 1024 * 1024
 DPI = 300
 PIXELS = 2**25
+Image.MAX_IMAGE_PIXELS = None  # a large scan is not an attack
 IMAGES = ["PNG", "JPEG", "WEBP", "TIFF"]
 DEMUXERS = "mov,matroska,ogg,mp3,wav,flac,aac,avi,asf,flv,mpegts,mpeg,aiff,caf,amr,w64"
 GUARD = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
@@ -46,13 +47,11 @@ class Stream(BaseModel):
     index: int
     codec_type: str = ""
     start_time: ProbeFloat = None
-    duration: ProbeFloat = None
     disposition: dict[str, int] = Field(default_factory=dict)
 
 
 class Container(BaseModel):
     start_time: ProbeFloat = None
-    duration: ProbeFloat = None
 
 
 class Probe(BaseModel):
@@ -63,7 +62,6 @@ class Probe(BaseModel):
 class Track(NamedTuple):
     index: int
     offset: float
-    duration: float
 
 
 class Media(NamedTuple):
@@ -164,7 +162,6 @@ def prepare(
         lang=LANGUAGES[lang or "auto"],
         scope=scope,
         offset=track.offset,
-        duration=track.duration,
     )
     yield Media(request, path, track=track)
 
@@ -173,12 +170,10 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
     if not count:
         raise Failure("the PDF has no pages", 2)
     if spec is None:
-        if count > MAX_PAGES:
-            raise Failure(f"select at most {MAX_PAGES} pages", 2)
         return tuple(range(1, count + 1))
     chosen: set[int] = set()
     for part in spec.split(","):
-        bounds = re.fullmatch(r"([0-9]{1,12})(?:-([0-9]{1,12}))?", part)
+        bounds = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
         first, last = map(int, bounds.groups(bounds[1])) if bounds else (0, 0)
         if not 1 <= first <= last:
             raise Failure(
@@ -186,11 +181,7 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
             )
         if last > count:
             raise Failure(f"page {last} does not exist: the PDF has {count} pages", 2)
-        if last - first >= MAX_PAGES:
-            raise Failure(f"select at most {MAX_PAGES} pages", 2)
         chosen.update(range(first, last + 1))
-        if len(chosen) > MAX_PAGES:
-            raise Failure(f"select at most {MAX_PAGES} pages", 2)
     return tuple(sorted(chosen))
 
 
@@ -203,8 +194,6 @@ def open_image(path: Path) -> Generator[Image.Image]:
                 yield image
         except UnidentifiedImageError:
             raise
-        except Image.DecompressionBombError:
-            raise Failure("the image is too large to decode safely", 2) from None
         except (KeyError, OSError, SyntaxError, TypeError, ValueError) as error:
             # A malformed TIFF can direct the decoder to seek to an invalid offset.
             if isinstance(error, OSError) and error.errno not in (None, errno.EINVAL):
@@ -296,9 +285,7 @@ def default_track(path: Path) -> Track:
     track = next((s for s in audio if s.disposition.get("default")), audio[0])
     origin = info.format.start_time or 0.0
     start = origin if track.start_time is None else track.start_time
-    end = origin + (info.format.duration or 0.0)
-    duration = end - start if track.duration is None else track.duration
-    return Track(track.index, max(0.0, start - origin), max(0.0, duration))
+    return Track(track.index, max(0.0, start - origin))
 
 
 @contextmanager
@@ -332,16 +319,7 @@ def encode_flac(path: Path, index: int, output: Path) -> int:
     mono = "-af aresample=async=1 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le pipe:1"
     decode = [*GUARD, "-i", f"file:{path}", "-map", f"0:{index}", *mono.split()]
     pcm = "-f s16le -ar 16000 -ac 1 -i pipe:0"
-    encode = [
-        *pcm.split(),
-        "-af",
-        f"atrim=end_sample={MAX_MEDIA // 2 + 1}",
-        "-f",
-        "flac",
-        "-fs",
-        str(MAX_MEDIA + 1),
-        f"file:{output}",
-    ]
+    encode = [*pcm.split(), "-f", "flac", f"file:{output}"]
     with ffmpeg(decode, stdout=subprocess.PIPE) as decoder:
         assert decoder.stdout is not None
         with ffmpeg(encode, stdin=decoder.stdout, stderr=subprocess.PIPE) as encoder:
@@ -361,8 +339,6 @@ def encode_flac(path: Path, index: int, output: Path) -> int:
         if len(header) < 42 or not header.startswith(b"fLaC"):
             raise Failure("invalid FLAC output from ffmpeg")
         samples = int.from_bytes(header[21:26]) & ((1 << 36) - 1)
-        if size > MAX_MEDIA or samples * 2 > MAX_MEDIA:
-            raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
         if decoder.wait():
             raise Failure("cannot decode the audio track", 2)
         if not samples:

@@ -3,7 +3,6 @@
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
@@ -90,22 +89,13 @@ def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
             deploy.main(["primary"])
         assert run.call_args_list == locks[:1]
 
-        run.reset_mock()
-        srv.set_credit("owner", Decimal("1.99"))
-        with pytest.raises(Failure, match="headroom") as err:
-            deploy.main(["primary"])
-        assert err.value.code == 75
-        run.assert_not_called()
-
         lookups = list(srv.service.lookups)
         billing = list(srv.service.billing_reads)
-        expired = datetime.now(UTC).date() - timedelta(days=31)
-        for profile, day in (("unknown", None), ("primary", str(expired))):
-            write_workspace_config(config, verified_on=day)
-            for flags in ([], ["--check"]):
-                with pytest.raises(Failure, match="spend limit") as err:
-                    deploy.main([profile, *flags])
-                assert err.value.code == 77
+        run.reset_mock()
+        for flags in ([], ["--check"]):
+            with pytest.raises(Failure, match="not in the configuration") as err:
+                deploy.main(["unknown", *flags])
+            assert err.value.code == 77
         assert srv.service.lookups == lookups
         assert srv.service.billing_reads == billing
         run.assert_not_called()
@@ -140,7 +130,6 @@ def test_deploy_close_failure(tmp_path, monkeypatch, capsys, verified):
 
 
 def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):
-    today = datetime.now(UTC).date()
     home = tmp_path / "home"
     write_workspace_config(home / ".config")
 
@@ -179,25 +168,12 @@ def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):
         assert "owner has $2.00 in estimated Starter credit" in ok.stdout
         assert ok.stderr == ""
 
-        srv.set_credit("owner", Decimal("1.99"))
-        low = run_cli("primary", "--check")
-        assert low.returncode == 75
-        assert "headroom" in low.stderr
-
         lookups_before = len(srv.service.lookups)
         billing_before = len(srv.service.billing_reads)
         unknown = run_cli("unknown", "--check")
         assert unknown.returncode == 77
-        assert "spend limit" in unknown.stderr
+        assert "not in the configuration" in unknown.stderr
 
-        write_workspace_config(
-            home / ".config", verified_on=str(today - timedelta(days=31))
-        )
-        expired = run_cli("primary", "--check")
-        assert expired.returncode == 77
-        assert "spend limit" in expired.stderr
-
-        write_workspace_config(home / ".config")
         modal_toml.write_text("[primary", encoding="utf-8")
         malformed = run_cli("primary", "--check")
         assert malformed.returncode == 77

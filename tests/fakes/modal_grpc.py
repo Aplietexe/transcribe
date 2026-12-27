@@ -13,6 +13,7 @@ import hashlib
 import io
 import os
 import threading
+import time
 from collections.abc import Callable, Generator
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -77,6 +78,9 @@ class CallRecord:
     generic_result: api_pb2.GenericResult | None = None
     fetch_error: tuple[Status, str] | None = None
     fetches: int = 0
+    expired: bool = False
+    seconds: float = 0
+    accepted_at: float = field(default_factory=time.monotonic)
 
 
 def _provenance(call: CallRecord, settings: str, revision: str) -> dict[str, str]:
@@ -524,10 +528,24 @@ class FakeModalService:
             )
         record.fetches += 1
         gate = self.fetch_gate_events.get(record.call_id)
+        # Like Modal, wait no longer than asked and then say whether the work still runs.
         if gate is not None:
-            await asyncio.to_thread(gate.wait, 30.0)
+            running = not await asyncio.to_thread(gate.wait, req.timeout)
+        else:
+            left = record.accepted_at + record.seconds - time.monotonic()
+            running = left > req.timeout
+            await asyncio.sleep(max(0, min(left, req.timeout)))
+        if running:
+            await stream.send_message(
+                api_pb2.FunctionGetOutputsResponse(num_unfinished_inputs=1)
+            )
+            return
         if record.fetch_error is not None:
             raise GRPCError(*record.fetch_error)
+        if record.expired:
+            await asyncio.sleep(req.timeout)
+            await stream.send_message(api_pb2.FunctionGetOutputsResponse())
+            return
         if record.generic_result is not None:
             result = record.generic_result
         else:

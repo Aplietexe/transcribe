@@ -13,7 +13,6 @@ from .billing import (
     NotSubmitted,
     TerminalFailure,
     balance,
-    submit_timeout,
 )
 from .config import Workspace
 from .model import APP, Failure, Request
@@ -93,10 +92,6 @@ def classify_fetch(call_id: str, exc: BaseException) -> TerminalFailure | None:
     return None
 
 
-CONNECT_TIMEOUT = 90
-BILLING_TIMEOUT = 60
-
-
 class ModalAccount(AccountWithLookup):
     def __init__(self, client: modal.Client, workspace: modal.Workspace, app_name: str):
         self.client = client
@@ -120,11 +115,10 @@ class ModalAccount(AccountWithLookup):
         except Exception as e:
             raise Failure(f"could not read profile {route.profile}", 77) from e
         try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
-                client = await modal.Client.from_credentials.aio(token_id, token_secret)
-                lifetime.push_async_callback(client.close.aio)
-                workspace = modal.Workspace.from_context(client=client)
-                await workspace.hydrate.aio()
+            client = await modal.Client.from_credentials.aio(token_id, token_secret)
+            lifetime.push_async_callback(client.close.aio)
+            workspace = modal.Workspace.from_context(client=client)
+            await workspace.hydrate.aio()
         except Exception as e:
             if _is_transient(e):
                 raise Failure(
@@ -139,8 +133,7 @@ class ModalAccount(AccountWithLookup):
 
     async def remaining(self) -> Decimal:
         try:
-            async with asyncio.timeout(BILLING_TIMEOUT):
-                summary = await self.workspace.billing.summary.aio()
+            summary = await self.workspace.billing.summary.aio()
         except Exception as e:
             if _is_transient(e):
                 raise Failure("Modal billing unreachable", 75) from e
@@ -154,12 +147,11 @@ class ModalAccount(AccountWithLookup):
         self._workers.clear()
 
     async def _lookup(self, name: str) -> modal.Cls:
-        async with asyncio.timeout(CONNECT_TIMEOUT):
-            worker = modal.Cls.from_name(
-                self.app_name, name, environment_name="main", client=self.client
-            )
-            await worker.hydrate.aio()
-            return worker
+        worker = modal.Cls.from_name(
+            self.app_name, name, environment_name="main", client=self.client
+        )
+        await worker.hydrate.aio()
+        return worker
 
     async def submit(self, request: Request, data: bytes) -> str:
         name = "Speech" if request.kind == "speech" else "OCR"
@@ -177,10 +169,9 @@ class ModalAccount(AccountWithLookup):
         if self.admit is not None:
             await self.admit(request)
         try:
-            async with submit_timeout(data):
-                call = await worker().recognize.spawn.aio(
-                    {"data": data, "lang": request.lang}
-                )
+            call = await worker().recognize.spawn.aio(
+                {"data": data, "lang": request.lang}
+            )
         except Exception as e:
             if (
                 isinstance(e, modal.exception.NotFoundError)
@@ -195,10 +186,14 @@ class ModalAccount(AccountWithLookup):
 
     async def fetch(self, call_id: str) -> object:
         call = modal.FunctionCall.from_id(call_id, client=self.client)
-        try:
-            return await call.get.aio(timeout=4500)
-        except (modal.exception.InputCancellation, Exception) as exc:
-            classified = classify_fetch(call_id, exc)
-            if classified is not None:
-                raise classified from exc
-            raise
+        while True:
+            try:
+                # Asked without a time, the library never says that the work is gone.
+                return await call.get.aio(timeout=5)
+            except (modal.exception.InputCancellation, Exception) as exc:
+                classified = classify_fetch(call_id, exc)
+                if classified is not None:
+                    raise classified from exc
+                if not isinstance(exc, TimeoutError):
+                    raise
+                # The work is still running.

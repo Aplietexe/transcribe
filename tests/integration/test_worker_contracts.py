@@ -4,9 +4,8 @@ import tomllib
 from pathlib import Path
 
 import modal
-import modal.config
 
-from transcribe import media, model, provider, wire
+from transcribe import media, model, provider
 from transcribe.billing import TerminalFailure
 from workers import app as workers
 
@@ -27,7 +26,6 @@ def test_settings_strings_match_worker_constants_and_locks():
     assert workers.ASR_ID == model.ASR
     assert workers.OCR_SETTINGS == model.OCR_SETTINGS
     assert workers.SPEECH_SETTINGS == model.SPEECH_SETTINGS
-    assert workers.MAX_PCM_BYTES == wire.MAX_MEDIA
 
     ocr_lock = ROOT / "workers/ocr/uv.lock"
     speech_lock = ROOT / "workers/speech/uv.lock"
@@ -50,9 +48,7 @@ def test_settings_strings_match_worker_constants_and_locks():
     assert model.SPEECH_SETTINGS == expected_speech
 
 
-def test_modal_sdk_tripwires(monkeypatch):
-    monkeypatch.setenv("MODAL_MAX_THROTTLE_WAIT", "10")
-    assert modal.config.config.get("max_throttle_wait") == 10
+def test_modal_sdk_tripwires():
     assert issubclass(modal.exception.InputCancellation, BaseException)
     assert not issubclass(modal.exception.InputCancellation, Exception)
     error = modal.exception.FunctionCallError("worker failed")

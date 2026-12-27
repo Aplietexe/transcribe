@@ -3,7 +3,6 @@ import re
 import sys
 import tomllib
 import unicodedata
-from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -39,7 +38,6 @@ class Rule(Record):
 class Workspace(Record):
     profile: Token
     name: Token
-    verified_on: date
     spend_limit: Annotated[Literal[0], BeforeValidator(exact_int)]
     grant: Annotated[Literal[30], BeforeValidator(exact_int)]
 

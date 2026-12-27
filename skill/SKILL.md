@@ -37,21 +37,21 @@ fi
 
 ## Shared cache and timing
 
-The client needs temporary disk space for a copy of the input. On an audio or video cache miss, it also stores up to 1 GiB of FLAC audio until the transfer finishes.
+The client needs temporary disk space for a copy of the input. On an audio or video cache miss, it also stores about 120 MB of FLAC audio per hour of recording until the transfer finishes.
 
 `transcribe` dispatches work through `~/.local/bin/transcribe-host` on WSL (`wsl.exe` from `pc`, `ssh -T` from `mac`) and stores raw results in `~/.cache/transcribe` on WSL.
 
-Speech requires a FLAC-capable client, WSL helper, and worker. The client sends lossless 16 kHz mono 16-bit FLAC. Both the upload and decoded audio must fit in 1 GiB, about 9 hours. Speech cache entries from the raw PCM version no longer match, so the next run needs credit.
+Speech requires a FLAC-capable client, WSL helper, and worker. The client sends lossless 16 kHz mono 16-bit FLAC. Recordings can have any length. Speech cache entries from the raw PCM version no longer match, so the next run needs credit.
 
 The cache is keyed by file bytes, page number, language, model revision, inference settings, and the workspaces allowed for that folder. Renaming or copying a file reuses the cached result. Requesting `--jsonl` after Markdown, or requesting a subset or superset of pages, skips GPU work for pages already stored. If two agents request overlapping pages at the same time, the second waits on the file lock and receives the first agent's result once the first run finishes.
 
-A full cache hit needs WSL access and makes zero calls to Modal. If the helper cannot look up a worker within 90 seconds, it returns exit 75 before submitting that work.
+A full cache hit needs WSL access and makes zero calls to Modal. If Modal cannot be reached, the helper returns exit 75 before submitting that work.
 
-On a cache miss, Modal can restore the loaded model from a GPU memory snapshot. A full startup can still take several minutes for OCR or about a minute for speech, especially after a deploy. Allow time for a full startup and do not kill and retry a command after a minute.
+On a cache miss, Modal can restore the loaded model from a GPU memory snapshot. A full startup can still take several minutes for OCR or about a minute for speech, especially after a deploy. Allow time for a full startup and do not kill and retry a command after a minute. A long recording or book takes as long as it needs, and the command waits for it.
 
 ## Safety, project rules, and billing
 
-Two Modal workspaces are configured on WSL, each with a `$0` monthly out-of-pocket spend limit and a `$30` monthly Starter credit grant. Before submitting new work, `transcribe-host` checks workspace identity, remaining credit, and that the `$0` spend limit was verified within the past 30 days. It stops if any billed amount appears.
+Two Modal workspaces are configured on WSL, each with a `$0` monthly out-of-pocket spend limit and a `$30` monthly Starter credit grant. Before submitting new work, `transcribe-host` checks workspace identity and remaining credit. It refuses if any billed amount appears, and passes over a workspace without free credit.
 
 For everyday work, only run `transcribe` on files or stdin. Do not edit `~/.config/transcribe/config.toml` or `~/.modal.toml`, and do not deploy Modal workers unless the user asks.
 
@@ -65,4 +65,4 @@ Never delete `.lock` files under `~/.cache/transcribe`. If a submission fails wi
 - `1` means that processing failed or a submission outcome was uncertain. Read stderr. If stderr shows a saved Modal call ID, rerunning the exact command fetches the finished result without submitting a second job.
 - `2` means invalid flags, a missing file, unsupported media, or empty input. Fix the command or input.
 - `75` means that WSL, Modal capacity, network access, or Starter credit is temporarily unavailable. Check WSL reachability or retry later.
-- `77` means that authorization, project rules, workspace identity, or an expired 30-day check on the `$0` spend limit blocked the run. Check the `[[rule]]` entries in `~/.config/transcribe/config.toml` or ask the user to re-verify the `$0` spend limit.
+- `77` means that authorization, project rules, workspace identity, or a billed amount blocked the run. Check the `[[rule]]` entries in `~/.config/transcribe/config.toml` or ask the user to look at the Modal billing page.

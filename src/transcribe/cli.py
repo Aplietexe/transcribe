@@ -51,10 +51,6 @@ def helper_command(cfg: Settings, platform: str = sys.platform) -> list[str]:
         "-T",
         "-o",
         "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "ServerAliveInterval=20",
         "wsl",
         "~/.local/bin/transcribe-host",
     ]
@@ -97,7 +93,7 @@ def send_to_host(writer: IO[bytes], data: bytes | Frame, reader: IO[bytes]) -> N
 def exchange(source: Media, jsonl: bool, reader: IO[bytes], writer: IO[bytes]) -> None:
     from . import render
     from .model import Failure, Speech, validate_result
-    from .wire import MAX_MEDIA, Error, Need, message, receive, receive_hello
+    from .wire import Error, Need, message, receive, receive_hello
 
     request = source.request
     receive_hello(reader)
@@ -119,8 +115,6 @@ def exchange(source: Media, jsonl: bool, reader: IO[bytes], writer: IO[bytes]) -
                     flush=True,
                 )
                 with source.payload(event.page) as data:
-                    if not 0 < data.size <= MAX_MEDIA:
-                        raise Failure("media payload is empty or exceeds 1 GiB", 2)
                     send_to_host(writer, data, reader)
                 del data
                 continue

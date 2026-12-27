@@ -58,7 +58,6 @@ def test_live_worker_provenance_contract(live_settings, tmp_path):
                     audio_format="flac" if kind == "speech" else None,
                     pages=(1,),
                     lang="en" if kind == "speech" else "auto",
-                    duration=1.0 if kind == "speech" else 0.0,
                 )
                 _, account = await router.choose(req)
                 raw = await account.fetch(await account.submit(req, data))
