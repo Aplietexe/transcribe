@@ -152,6 +152,8 @@ def decode_audio(data: bytes) -> bytes:
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
+    if done.returncode < 0:
+        raise RuntimeError(f"FFmpeg terminated by signal {-done.returncode}")
     if done.returncode or len(done.stdout) != declared_pcm_bytes:
         raise Rejected("not a readable FLAC audio stream")
     return done.stdout
