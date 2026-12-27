@@ -26,6 +26,7 @@ UNSUPPORTED = "unsupported input: expected a PDF, a PNG, JPEG, WebP or TIFF imag
 PAGES_ONLY = "--pages applies only to PDF input"
 LANG_ONLY = "--lang applies only to audio and video input"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 _WHITE_CHUNK = b"\xff" * (1 << 20)
 _PNG_BATCH_BYTES = 1 << 20
 
@@ -402,38 +403,12 @@ def is_image(path: Path) -> bool:
     return True
 
 
-def _has_post_idat_exif(raw: bytes) -> bool:
-    """Return True if a verified PNG carries EXIF metadata after the first IDAT."""
-    pos = len(_PNG_SIGNATURE)
-    end = len(raw)
-    seen_idat = False
-    while pos + 12 <= end:
-        (length,) = struct.unpack_from(">I", raw, pos)
-        kind = raw[pos + 4 : pos + 8]
-        if kind == b"IEND":
-            return False
-        if kind == b"IDAT":
-            seen_idat = True
-        elif seen_idat:
-            if kind == b"eXIf":
-                return True
-            if kind in (b"tEXt", b"zTXt", b"iTXt") and raw[
-                pos + 8 : pos + 8 + min(length, 22)
-            ].startswith(b"Raw profile type exif\x00"):
-                return True
-        pos += 12 + length
-    return False
-
-
 def _image_payload(path: Path) -> tuple[bytes, bool | None]:
     try:
         file_size = path.stat().st_size
         with Image.open(path, formats=IMAGES) as image:
             scale = fit(image.width, image.height)
-            pre_exif_ok = "Raw profile type exif" not in image.info and (
-                "exif" not in image.info or image.getexif().get(0x0112) in (None, 1)
-            )
-            can_passthrough = (
+            maybe_passthrough = (
                 image.format == "PNG"
                 and image.mode == "RGB"
                 and scale == 1.0
@@ -441,30 +416,38 @@ def _image_payload(path: Path) -> tuple[bytes, bool | None]:
                 and "transparency" not in image.info
                 and getattr(image, "n_frames", 1) == 1
                 and not getattr(image, "is_animated", False)
-                and pre_exif_ok
                 and 0 < file_size <= MAX_MEDIA
             )
-        if can_passthrough:
+        if maybe_passthrough:
             raw = path.read_bytes()
             with Image.open(io.BytesIO(raw), formats=["PNG"]) as checked:
                 if checked.format != "PNG" or checked.mode != "RGB" or not checked.tile:
                     raise ValueError("corrupt PNG image")
-                checked.verify()
-            if (
-                len(raw) >= 33
-                and raw[24] == 8
-                and raw[25] == 2
-                and not _has_post_idat_exif(raw)
-            ):
-                return raw, None
+                checked.load()
+                if (
+                    checked.getexif().get(0x0112) in (None, 1)
+                    and len(raw) >= 33
+                    and raw[24] == 8
+                    and raw[25] == 2
+                    and raw.endswith(_PNG_IEND)
+                ):
+                    white: bool | None = (
+                        False if checked.getpixel((0, 0)) != (255, 255, 255) else None
+                    )
+                    return raw, white
+                ImageOps.exif_transpose(checked, in_place=True)
+                picture = checked
+            raw_rgb = picture.tobytes()
+            return _encode_rgb_png(
+                picture.width, picture.height, picture.width * 3, memoryview(raw_rgb)
+            )
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as error:
         raise Failure(f"cannot decode the image: {error}", 2) from None
     image = load_image(path)
     raw_rgb = image.tobytes()
-    encoded, white = _encode_rgb_png(
+    return _encode_rgb_png(
         image.width, image.height, image.width * 3, memoryview(raw_rgb)
     )
-    return encoded, white
 
 
 def load_image(path: Path) -> Image.Image:
@@ -568,14 +551,10 @@ def _read_wav_pcm16_16k_mono(path: Path) -> bytes | None:
                 return None
             frames = reader.getnframes()
             expected = frames * 2
-            if expected <= 0:
+            if expected <= 0 or expected > file_size - 44:
                 return None
             if expected > MAX_MEDIA:
-                if file_size > MAX_MEDIA:
-                    raise Failure("media payload is empty or exceeds 1 GiB", 2)
-                return None
-            if expected > file_size:
-                return None
+                raise Failure("media payload is empty or exceeds 1 GiB", 2)
             audio = reader.readframes(frames)
     except (wave.Error, EOFError, OSError):
         return None

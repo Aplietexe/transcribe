@@ -688,22 +688,32 @@ def test_rgb_png_passthrough_and_adversarial_fallbacks(tmp_path, monkeypatch):
         assert src.payload(req_plain, 1) == plain.read_bytes()
         assert src.is_white(req_plain, 1) is False
 
-    # 2. Corrupt PNGs (truncated, missing IEND, bad IDAT CRC, IDAT-less) fail with exit 2
+    # 2. Corrupt PNGs (truncated, bad IDAT CRC, IDAT-less, and valid-CRC corrupt IDATs) fail with exit 2
     good = tmp_path / "good_noise.png"
     Image.effect_noise((64, 64), 40).convert("RGB").save(good, "PNG")
     raw = good.read_bytes()
     bad_crc = bytearray(raw)
     bad_crc[len(bad_crc) // 2] ^= 0xFF
-    no_idat = (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
-        + _png_chunk(b"IEND", b"")
-    )
+    ihdr16 = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
+    iend = _png_chunk(b"IEND", b"")
+    sig = b"\x89PNG\r\n\x1a\n"
     for name, blob in [
         ("trunc.png", raw[: len(raw) // 2]),
-        ("no_iend.png", raw[:-12]),
         ("bad_crc.png", bytes(bad_crc)),
-        ("no_idat.png", no_idat),
+        ("no_idat.png", sig + ihdr16 + iend),
+        ("corrupt_zlib.png", sig + ihdr16 + _png_chunk(b"IDAT", b"not-zlib") + iend),
+        ("empty_idat.png", sig + ihdr16 + _png_chunk(b"IDAT", b"") + iend),
+        (
+            "short_pixels.png",
+            sig + ihdr16 + _png_chunk(b"IDAT", zlib.compress(b"\x00" * 10)) + iend,
+        ),
+        (
+            "bad_filter.png",
+            sig
+            + ihdr16
+            + _png_chunk(b"IDAT", zlib.compress((b"\x99" + b"\x00" * 48) * 16))
+            + iend,
+        ),
     ]:
         p = tmp_path / name
         p.write_bytes(blob)
@@ -711,6 +721,13 @@ def test_rgb_png_passthrough_and_adversarial_fallbacks(tmp_path, monkeypatch):
         with pytest.raises(Failure) as err:
             payload(p, req_b, 1)
         assert err.value.code == 2
+
+    # Missing IEND after valid IDAT does not passthrough raw bytes; emits valid PNG ending in IEND
+    no_iend = tmp_path / "no_iend.png"
+    no_iend.write_bytes(raw[:-12])
+    out_no_iend = payload(no_iend, prepare(no_iend, DIGEST, None, None, None), 1)
+    assert out_no_iend != no_iend.read_bytes() and out_no_iend.endswith(iend)
+    assert decoded(out_no_iend).size == (64, 64)
 
     # 3. RGB PNG with tRNS transparent color key must NOT passthrough; becomes white
     trns = tmp_path / "trns.png"
@@ -758,6 +775,29 @@ def test_rgb_png_passthrough_and_adversarial_fallbacks(tmp_path, monkeypatch):
         upright_post.getpixel((10, 5)) == RED
         and upright_post.getpixel((10, 35)) == BLUE
     )
+
+    # Pre-IDAT and post-IDAT XMP iTXt orientation 6 must also rotate upright (never passthrough)
+    xmp_xml = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/>'
+        b"</rdf:RDF></x:xmpmeta>"
+    )
+    itxt_xmp = _png_chunk(b"iTXt", b"XML:com.adobe.xmp\x00\x00\x00\x00\x00" + xmp_xml)
+    for xmp_name, xmp_blob in [
+        ("pre_xmp.png", plain_bytes[:33] + itxt_xmp + plain_bytes[33:]),
+        ("post_xmp.png", plain_bytes[:-12] + itxt_xmp + plain_bytes[-12:]),
+    ]:
+        xp = tmp_path / xmp_name
+        xp.write_bytes(xmp_blob)
+        out_xmp = payload(xp, prepare(xp, DIGEST, None, None, None), 1)
+        assert out_xmp != xmp_blob
+        upright_xmp = decoded(out_xmp)
+        assert upright_xmp.size == (20, 40)
+        assert (
+            upright_xmp.getpixel((10, 5)) == RED
+            and upright_xmp.getpixel((10, 35)) == BLUE
+        )
 
     # 5. 16-bit RGB PNG must NOT passthrough raw 16-bit bytes; normalizes to 8-bit RGB
     raw16 = b"\x00" + (b"\x80\x00\x40\x00\x20\x00" * 4)
@@ -897,7 +937,8 @@ def test_wav_fast_path_single_probe_cap_and_fallbacks(tmp_path, monkeypatch):
         prepare(corrupt, DIGEST, None, None, None)
     assert err.value.code == 2
 
-    # 6. 1 GiB cap rejects genuinely oversized WAV immediately without invoking ffmpeg
+    # 6. 1 GiB cap rejects genuinely oversized WAV immediately without invoking ffmpeg,
+    #    while a truncated WAV claiming > MAX_MEDIA falls back cleanly to ffmpeg
     commands.clear()
     monkeypatch.setattr(media, "MAX_MEDIA", 1000)
     with media.open_source(wav16) as src:
@@ -906,6 +947,13 @@ def test_wav_fast_path_single_probe_cap_and_fallbacks(tmp_path, monkeypatch):
             src.payload(req_cap, 1)
     assert err.value.code == 2
     assert commands == ["ffprobe"]
+
+    commands.clear()
+    with media.open_source(trunc_wav) as src:
+        req_trunc_cap = src.prepare(DIGEST, None, None, None)
+        pcm_trunc_cap = src.payload(req_trunc_cap, 1)
+    assert commands == ["ffprobe", "ffmpeg"]
+    assert len(pcm_trunc_cap) == 156
 
 
 def test_lossless_pdf_png_encoding_bit_exact_and_stride_padding(tmp_path):
