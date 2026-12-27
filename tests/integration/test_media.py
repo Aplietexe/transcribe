@@ -338,7 +338,11 @@ def test_speech_flac_is_lossless_smaller_and_strips_metadata(tmp_path):
         "artist=SECRET_ARTIST",
         mp3,
     )
-    for source in (wav, mp3):
+    mono_mp3 = tmp_path / "mono.mp3"
+    ffmpeg("-i", wav, "-ac", "1", "-ar", "44100", mono_mp3)
+    joined = tmp_path / "joined.mp3"
+    joined.write_bytes(mp3.read_bytes() + mono_mp3.read_bytes() + mp3.read_bytes())
+    for source in (wav, mp3, joined):
         mono = ["-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"]
         expected = subprocess.check_output(
             [
