@@ -1,5 +1,6 @@
 """Offline installed-wheel system tests (client-only + full host with loopback Modal gRPC)."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import time
 import wave
 import zipfile
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -20,28 +22,35 @@ import pytest
 from PIL import Image
 
 from tests.fakes.modal_grpc import FakeModalServer
-from transcribe.model import APP, OCR, Request
+from transcribe.model import APP, ASR, OCR, SPEECH_SETTINGS, Request
 from transcribe.wire import receive, receive_hello, send
 
 pytestmark = pytest.mark.timeout(240)
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _built_wheel() -> Path:
     from importlib.metadata import version
 
     wheel = (
-        Path("dist")
+        REPO_ROOT
+        / "dist"
         / f"transcribe_filter-{version('transcribe-filter')}-py3-none-any.whl"
     )
     assert wheel.is_file(), "Run uv build --wheel first"
     return wheel.resolve()
 
 
-@pytest.fixture(scope="session")
-def installed_envs(tmp_path_factory):
-    """Build two isolated offline venvs from the wheel: client-only (no modal) and host (with modal)."""
-    wheel = _built_wheel()
+def _xdist_worker_id(config: pytest.Config) -> str:
+    workerinput = getattr(config, "workerinput", None)
+    if isinstance(workerinput, dict):
+        worker_id = workerinput.get("workerid")
+        if isinstance(worker_id, str):
+            return worker_id
+    return os.environ.get("PYTEST_XDIST_WORKER", "master")
 
+
+def _audit_wheel_archive(wheel: Path) -> None:
     # Audit wheel RECORD contents: never ship tests/, probes/, or .audit/
     with zipfile.ZipFile(wheel) as zf:
         names = zf.namelist()
@@ -49,84 +58,130 @@ def installed_envs(tmp_path_factory):
         n.startswith(("tests/", "probes/", ".audit/", "workers/")) for n in names
     ), f"unexpected files in wheel: {names}"
 
-    constraints = tmp_path_factory.mktemp("constraints") / "constraints.txt"
-    subprocess.run(
-        [
-            "uv",
-            "export",
-            "--offline",
-            "--locked",
-            "--no-dev",
-            "--extra",
-            "host",
-            "--no-emit-project",
-            "--no-hashes",
-            "-o",
-            str(constraints),
-        ],
-        check=True,
-    )
 
-    # 1. Client-only venv (matches macOS/Windows installation without modal)
-    client_prefix = tmp_path_factory.mktemp("client-install")
-    subprocess.run(
-        ["uv", "venv", "--no-project", "--python", sys.executable, str(client_prefix)],
-        check=True,
-    )
-    client_py = client_prefix / "bin/python"
+def _build_installed_env(prefix: Path, wheel: Path, *, include_host: bool) -> None:
+    if prefix.exists():
+        shutil.rmtree(prefix)
+    env = os.environ.copy()
+    env["UV_PROJECT_ENVIRONMENT"] = str(prefix)
+    for var in (
+        "VIRTUAL_ENV",
+        "UV_ACTIVE",
+        "UV_NO_SYNC",
+        "UV_FROZEN",
+        "UV_EXTRAS",
+        "UV_ALL_EXTRAS",
+    ):
+        env.pop(var, None)
+
+    sync_cmd = [
+        "uv",
+        "sync",
+        "--offline",
+        "--locked",
+        "--project",
+        str(REPO_ROOT),
+        "--no-dev",
+        "--no-install-project",
+        "--python",
+        sys.executable,
+    ]
+    if include_host:
+        sync_cmd.extend(["--extra", "host"])
+    subprocess.run(sync_cmd, check=True, env=env)
+
+    py = prefix / "bin/python"
     subprocess.run(
         [
             "uv",
             "pip",
             "install",
             "--offline",
-            "-c",
-            str(constraints),
+            "--no-deps",
+            "--compile-bytecode",
             "--python",
-            str(client_py),
+            str(py),
             str(wheel),
         ],
         check=True,
+        env=env,
     )
-    mod = subprocess.check_output(
-        [client_py, "-I", "-c", "import transcribe; print(transcribe.__file__)"],
-        text=True,
-        cwd=client_prefix,
-    )
-    assert Path(mod.strip()).is_relative_to(client_prefix)
-    # Prove modal is genuinely absent from the client-only venv
-    has_modal = subprocess.run(
-        [client_py, "-I", "-c", "import modal"], capture_output=True, check=False
-    )
-    assert has_modal.returncode != 0
+    subprocess.run(["uv", "pip", "check", "--python", str(py)], check=True, env=env)
 
-    # 2. Host venv (matches WSL installation with modal==1.7.1)
-    host_prefix = tmp_path_factory.mktemp("host-install")
-    subprocess.run(
-        ["uv", "venv", "--no-project", "--python", sys.executable, str(host_prefix)],
-        check=True,
-    )
-    host_py = host_prefix / "bin/python"
-    subprocess.run(
-        [
-            "uv",
-            "pip",
-            "install",
-            "--offline",
-            "-c",
-            str(constraints),
-            "--python",
-            str(host_py),
-            f"{wheel}[host]",
-        ],
-        check=True,
-    )
-    host_mod = subprocess.check_output(
-        [host_py, "-I", "-c", "import transcribe, modal; print(transcribe.__file__)"],
-        text=True,
-        cwd=host_prefix,
-    )
-    assert Path(host_mod.strip()).is_relative_to(host_prefix)
+    if include_host:
+        host_mod = subprocess.check_output(
+            [py, "-I", "-c", "import transcribe, modal; print(transcribe.__file__)"],
+            text=True,
+            cwd=prefix,
+        )
+        assert Path(host_mod.strip()).is_relative_to(prefix)
+    else:
+        mod = subprocess.check_output(
+            [py, "-I", "-c", "import transcribe; print(transcribe.__file__)"],
+            text=True,
+            cwd=prefix,
+        )
+        assert Path(mod.strip()).is_relative_to(prefix)
+        # Prove modal is genuinely absent from the client-only venv
+        has_modal = subprocess.run(
+            [py, "-I", "-c", "import modal"], capture_output=True, check=False
+        )
+        assert has_modal.returncode != 0
+
+
+@pytest.fixture(scope="session")
+def installed_envs(
+    tmp_path_factory: pytest.TempPathFactory, pytestconfig: pytest.Config
+) -> dict[str, Path]:
+    """Build two isolated offline venvs from the wheel: client-only (no modal) and host (with modal).
+
+    Under pytest-xdist, workers coordinate via flock on a shared directory under
+    ``tmp_path_factory.getbasetemp().parent`` so the venvs are built once per run.
+    """
+    wheel = _built_wheel()
+    wheel_digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+    if _xdist_worker_id(pytestconfig) != "master":
+        shared_root = tmp_path_factory.getbasetemp().parent / "installed_envs"
+    else:
+        shared_root = tmp_path_factory.mktemp("installed_envs")
+    shared_root.mkdir(parents=True, exist_ok=True)
+
+    client_prefix = shared_root / "client-install"
+    host_prefix = shared_root / "host-install"
+    lock_path = shared_root / ".build.lock"
+    ready_path = shared_root / ".ready"
+
+    with lock_path.open("ab") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            ready = (
+                ready_path.is_file()
+                and (client_prefix / "bin/transcribe").is_file()
+                and (host_prefix / "bin/transcribe").is_file()
+                and (host_prefix / "bin/transcribe-host").is_file()
+                and ready_path.read_text(encoding="utf-8").strip() == wheel_digest
+            )
+            if not ready:
+                ready_path.unlink(missing_ok=True)
+                _audit_wheel_archive(wheel)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    client_fut = pool.submit(
+                        _build_installed_env, client_prefix, wheel, include_host=False
+                    )
+                    host_fut = pool.submit(
+                        _build_installed_env, host_prefix, wheel, include_host=True
+                    )
+                    client_fut.result()
+                    host_fut.result()
+                tmp_ready = shared_root / f".ready.{os.getpid()}.tmp"
+                try:
+                    tmp_ready.write_text(f"{wheel_digest}\n", encoding="utf-8")
+                    os.replace(tmp_ready, ready_path)
+                finally:
+                    tmp_ready.unlink(missing_ok=True)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     return {
         "client": client_prefix / "bin/transcribe",
@@ -277,18 +332,65 @@ def test_version_flag_and_host_entry_point_direct(installed_envs, tmp_path):
     assert proc.wait(timeout=15) == 0
 
 
-def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
-    installed_envs, invoke, tmp_path
-):
-    """Full cold-miss end-to-end journey through the UNMODIFIED installed wheel and
-    UNMODIFIED Modal 1.7.1 SDK talking to our local loopback gRPC server."""
+def test_cold_pdf_and_cache_reuse_via_loopback_modal(installed_envs, invoke, tmp_path):
+    """Cold 3-page PDF through the unmodified wheel & Modal 1.7.1 SDK, then
+    credential-free cache reuse across rename, stdin, and JSONL."""
     host_cli = installed_envs["host_cli"]
     _write_host_config(tmp_path)
     pdf = _make_pdf(tmp_path / "cold.pdf")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+
+        # 1. Cold 3-page PDF -> Markdown
+        md = invoke(pdf, binary=host_cli)
+        assert md.returncode == 0, md.stderr
+        assert len(srv.service.accepted) == 3
+        headers = subprocess.check_output(["rg", "^## Page"], input=md.stdout)
+        assert headers.splitlines() == [b"## Page 1", b"## Page 2", b"## Page 3"]
+        # Verify private permissions on created cache entries
+        cache_files = list((tmp_path / ".cache/transcribe").rglob("*.json"))
+        assert len(cache_files) == 3
+        assert all(stat.S_IMODE(f.stat().st_mode) & 0o077 == 0 for f in cache_files)
+
+        # 2. Rename PDF + stdin + JSONL with ZERO credentials -> 0 new Modal calls, lookups, or billing reads!
+        renamed = tmp_path / "renamed.pdf"
+        shutil.copy2(pdf, renamed)
+        (tmp_path / ".config/transcribe/config.toml").unlink()
+        lookups_before = len(srv.service.lookups)
+        billing_before = len(srv.service.billing_reads)
+        replay = invoke(
+            "--jsonl", "--pages", "1,3", "-", data=renamed.read_bytes(), binary=host_cli
+        )
+        assert replay.returncode == 0, replay.stderr
+        assert len(srv.service.accepted) == 3
+        assert len(srv.service.lookups) == lookups_before
+        assert len(srv.service.billing_reads) == billing_before
+        jq_pages = subprocess.check_output(["jq", "-c", ".page"], input=replay.stdout)
+        assert jq_pages.splitlines() == [b"1", b"3"]
+
+
+def test_cold_image_journey_via_loopback_modal(installed_envs, invoke, tmp_path):
+    """Cold image journey through the unmodified installed wheel & Modal 1.7.1 SDK."""
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
     photo = tmp_path / "photo.png"
     Image.new("RGB", (32, 24), "blue").save(photo, format="PNG")
 
-    # Build a delayed-audio MKV (+2.0s offset) and a silent WAV
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
+        im_res = invoke(photo, binary=host_cli)
+        assert im_res.returncode == 0, im_res.stderr
+        assert b"## Page" not in im_res.stdout and b"page " in im_res.stdout
+        assert len(srv.service.accepted) == 1
+
+
+def test_cold_delayed_video_journey_via_loopback_modal(
+    installed_envs, invoke, tmp_path
+):
+    """Cold delayed-offset MKV (+2.0s) journey through the unmodified wheel & Modal SDK."""
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
     wav = _make_wav(tmp_path / "voice.wav", seconds=2)
     mkv = tmp_path / "delayed.mkv"
     subprocess.run(
@@ -321,55 +423,30 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
 
     with FakeModalServer(tmp_path) as srv:
         srv.write_modal_toml(tmp_path)
-
-        # 1. Cold 3-page PDF -> Markdown
-        md = invoke(pdf, binary=host_cli)
-        assert md.returncode == 0, md.stderr
-        assert len(srv.service.accepted) == 3
-        headers = subprocess.check_output(["rg", "^## Page"], input=md.stdout)
-        assert headers.splitlines() == [b"## Page 1", b"## Page 2", b"## Page 3"]
-        # Verify private permissions on created cache entries
-        cache_files = list((tmp_path / ".cache/transcribe").rglob("*.json"))
-        assert len(cache_files) == 3
-        assert all(stat.S_IMODE(f.stat().st_mode) & 0o077 == 0 for f in cache_files)
-
-        # 2. Rename PDF + stdin + JSONL with ZERO credentials -> 0 new Modal calls, lookups, or billing reads!
-        renamed = tmp_path / "renamed.pdf"
-        shutil.copy2(pdf, renamed)
-        (tmp_path / ".config/transcribe/config.toml").unlink()
-        lookups_before = len(srv.service.lookups)
-        billing_before = len(srv.service.billing_reads)
-        replay = invoke(
-            "--jsonl", "--pages", "1,3", "-", data=renamed.read_bytes(), binary=host_cli
-        )
-        assert replay.returncode == 0, replay.stderr
-        assert len(srv.service.accepted) == 3
-        assert len(srv.service.lookups) == lookups_before
-        assert len(srv.service.billing_reads) == billing_before
-        jq_pages = subprocess.check_output(["jq", "-c", ".page"], input=replay.stdout)
-        assert jq_pages.splitlines() == [b"1", b"3"]
-
-        # 3. Cold image + cold delayed-offset video (+2.0s shifted timestamps!)
-        _write_host_config(tmp_path)
-        im_res = invoke(photo, binary=host_cli)
-        assert im_res.returncode == 0, im_res.stderr
-        assert b"## Page" not in im_res.stdout and b"page " in im_res.stdout
-
         vid_res = invoke("--jsonl", "--lang", "es", mkv, binary=host_cli)
         assert vid_res.returncode == 0, vid_res.stderr
         rec = json.loads(vid_res.stdout)
         assert rec["language"] == "es"
         assert rec["start"] == pytest.approx(2.0, abs=0.01)
         assert rec["words"][0]["start"] == pytest.approx(2.0, abs=0.01)
-        assert len(srv.service.accepted) == 5
+        assert len(srv.service.accepted) == 1
 
-        # 4. Silent recording returns exit 0, empty stdout, warning on stderr
-        silent_wav = tmp_path / "silent.wav"
-        with wave.open(str(silent_wav), "wb") as out:
-            out.setnchannels(1)
-            out.setsampwidth(2)
-            out.setframerate(16000)
-            out.writeframes(bytes(16000 * 2))
+
+def test_cold_silent_audio_returns_empty_stdout_with_warning_via_loopback_modal(
+    installed_envs, invoke, tmp_path
+):
+    """Silent recording returns exit 0, empty stdout, and warning on stderr."""
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
+    silent_wav = tmp_path / "silent.wav"
+    with wave.open(str(silent_wav), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(bytes(16000 * 2))
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
 
         def silent_handler(call):
             return {
@@ -378,8 +455,8 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
                 "warnings": ["no speech detected"],
                 "provenance": {
                     "app": APP,
-                    "settings": "pcm16/16k/mono/whisperx3.8.6/large-v3/fp16/16/align-en-7a889657-es-272a92b1",
-                    "revision": "Systran/faster-whisper-large-v3@edaa852ec7e145841d8ffdb056a99866b5f0a478",
+                    "settings": SPEECH_SETTINGS,
+                    "revision": ASR,
                     "sha256": call.sha256,
                 },
             }
@@ -388,6 +465,7 @@ def test_cold_pdf_image_and_delayed_video_journeys_via_loopback_modal(
         sil = invoke(silent_wav, binary=host_cli)
         assert sil.returncode == 0 and sil.stdout == b""
         assert b"no speech detected" in sil.stderr
+        assert len(srv.service.accepted) == 1
 
 
 def test_concurrent_installed_clients_deduplicate_overlapping_page(
@@ -403,33 +481,64 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
         release = threading.Event()
 
         def on_submit(rec):
-            # Gate the second submitted call (page 2) so the second client contends on it
-            if rec.call_id == "fc-2":
+            # Gate both calls from p1 so page 2 stays locked regardless of task order
+            if rec.call_id in ("fc-1", "fc-2"):
                 srv.service.fetch_gate_events[rec.call_id] = release
-                gate_hit.set()
+                if len(srv.service.accepted) >= 2:
+                    gate_hit.set()
 
         srv.service.on_submit = on_submit
         env = {"HOME": str(tmp_path), "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
 
-        p1 = subprocess.Popen(
-            [host_cli, "--jsonl", "--pages", "1-2", str(pdf)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        assert gate_hit.wait(timeout=20), "page 2 was never submitted"
-        p2 = subprocess.Popen(
-            [host_cli, "--jsonl", "--pages", "2-3", str(pdf)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        time.sleep(0.5)
-        release.set()
-        out1, err1 = p1.communicate(timeout=45)
-        out2, err2 = p2.communicate(timeout=45)
+        err2_path = tmp_path / "p2.stderr"
+        with err2_path.open("wb") as err2_file:
+            p1 = subprocess.Popen(
+                [host_cli, "--jsonl", "--pages", "1-2", str(pdf)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            p2: subprocess.Popen[bytes] | None = None
+            try:
+                try:
+                    assert gate_hit.wait(timeout=20), "page 2 was never submitted"
+                    p2 = subprocess.Popen(
+                        [host_cli, "--jsonl", "--pages", "2-3", str(pdf)],
+                        stdout=subprocess.PIPE,
+                        stderr=err2_file,
+                        env=env,
+                    )
+                    deadline = time.monotonic() + 20.0
+                    while time.monotonic() < deadline:
+                        if b"waiting for another caller" in err2_path.read_bytes():
+                            break
+                        if p1.poll() is not None or p2.poll() is not None:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        pytest.fail(
+                            "second client never contended on page 2 lock; "
+                            f"stderr={err2_path.read_text(errors='replace')!r}"
+                        )
+                finally:
+                    release.set()
+                out1, err1 = p1.communicate(timeout=45)
+                out2, _ = p2.communicate(timeout=45)
+            except BaseException:
+                for proc in (p1, p2):
+                    if proc is not None and proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                raise
+
+        err2 = err2_path.read_bytes()
         assert p1.returncode == 0, err1
         assert p2.returncode == 0, err2
+        assert b"waiting for another caller" in err2
         assert len(srv.service.accepted) == 3
         recs1 = [json.loads(line) for line in out1.splitlines()]
         recs2 = [json.loads(line) for line in out2.splitlines()]
@@ -438,7 +547,7 @@ def test_concurrent_installed_clients_deduplicate_overlapping_page(
         assert recs1[1] == recs2[0]
 
 
-def test_installed_spend_policy_provenance_and_lost_reply_recovery(
+def test_installed_project_policy_denial_and_workspace_routing(
     installed_envs, invoke, tmp_path
 ):
     host_cli = installed_envs["host_cli"]
@@ -461,7 +570,7 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
     with FakeModalServer(tmp_path) as srv:
         srv.write_modal_toml(tmp_path)
 
-        # 0. Forbidden folder (allow = []) -> exit 77 with zero Modal lookups, billing reads, or uploads
+        # Forbidden folder (allow = []) -> exit 77 with zero Modal lookups, billing reads, or uploads
         denied = invoke(denied_img, binary=host_cli)
         assert denied.returncode == 77 and denied.stdout == b""
         assert b"policy" in denied.stderr
@@ -469,24 +578,35 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
         assert len(srv.service.billing_reads) == 0
         assert len(srv.service.accepted) == 0
 
-        # 1. Restricted folder routes exclusively to 'alt' workspace (even though 'owner' is first!)
+        # Restricted folder routes exclusively to 'alt' workspace (even though 'owner' is first!)
         ok = invoke(img, binary=host_cli)
         assert ok.returncode == 0, ok.stderr
         assert [c.workspace for c in srv.service.accepted] == ["alt"]
 
-        # 2. Depleted credit on both workspaces -> exit 75 with zero uploads
-        img2 = tmp_path / "p2.png"
-        Image.new("RGB", (20, 20), "yellow").save(img2, format="PNG")
+
+def test_installed_depleted_credit_refuses_upload(installed_envs, invoke, tmp_path):
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
+    img = tmp_path / "p2.png"
+    Image.new("RGB", (20, 20), "yellow").save(img, format="PNG")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
         srv.set_credit("owner", Decimal("0.10"))
         srv.set_credit("alt", Decimal("0.10"))
-        low = invoke(img2, binary=host_cli)
+        low = invoke(img, binary=host_cli)
         assert low.returncode == 75 and low.stdout == b""
-        assert len(srv.service.accepted) == 1
-        srv.set_credit("owner", Decimal("25.00"))
-        srv.set_credit("alt", Decimal("25.00"))
+        assert len(srv.service.accepted) == 0
 
-        # 3. Bad worker provenance -> exit 75 and no Complete entry persisted
-        orig_handler = srv.service.handler
+
+def test_installed_provenance_mismatch_rejected(installed_envs, invoke, tmp_path):
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
+    img = tmp_path / "p2.png"
+    Image.new("RGB", (20, 20), "yellow").save(img, format="PNG")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
         srv.service.handler = lambda call: {
             "html": "<p>stale</p>",
             "width": 20,
@@ -499,24 +619,40 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
                 "sha256": call.sha256,
             },
         }
-        mismatch = invoke(img2, binary=host_cli)
+        mismatch = invoke(img, binary=host_cli)
         assert mismatch.returncode == 75 and b"redeploy" in mismatch.stderr
-        srv.service.handler = orig_handler
+        req = Request(
+            protocol=1,
+            digest=hashlib.sha256(img.read_bytes()).hexdigest(),
+            kind="image",
+            pages=(1,),
+        )
+        key = req.key(1)
+        cache_file = tmp_path / ".cache/transcribe" / key[:2] / f"{key}.json"
+        assert "result" not in json.loads(cache_file.read_text(encoding="utf-8"))
 
-        # 4. Accept-then-drop-reply -> exit 1 "uncertain", rerun "unresolved" (0 extra calls),
-        #    then README manual recovery (move .json out, keep .lock) -> succeeds!
-        img3 = tmp_path / "p3.png"
-        Image.new("RGB", (20, 20), "purple").save(img3, format="PNG")
+
+def test_installed_lost_reply_blocks_unresolved_until_manual_recovery(
+    installed_envs, invoke, tmp_path
+):
+    """Accept-then-drop-reply -> exit 1 'uncertain', rerun 'unresolved' (0 extra calls),
+    then README manual recovery (move .json out, keep .lock) -> succeeds."""
+    host_cli = installed_envs["host_cli"]
+    _write_host_config(tmp_path)
+    img3 = tmp_path / "p3.png"
+    Image.new("RGB", (20, 20), "purple").save(img3, format="PNG")
+
+    with FakeModalServer(tmp_path) as srv:
+        srv.write_modal_toml(tmp_path)
         srv.service.workspaces["owner"].accept_then_drop = True
-        before = len(srv.service.accepted)
         lost = invoke(img3, binary=host_cli)
         assert lost.returncode == 1 and b"uncertain" in lost.stderr
-        assert len(srv.service.accepted) == before + 1
+        assert len(srv.service.accepted) == 1
 
         srv.service.workspaces["owner"].accept_then_drop = False
         blocked = invoke(img3, binary=host_cli)
         assert blocked.returncode == 1 and b"unresolved" in blocked.stderr
-        assert len(srv.service.accepted) == before + 1
+        assert len(srv.service.accepted) == 1
 
         # README manual recovery step: move only the .json file out, keep .lock
         req3 = Request(
@@ -532,7 +668,7 @@ def test_installed_spend_policy_provenance_and_lost_reply_recovery(
         json_file.unlink()
         recovered = invoke(img3, binary=host_cli)
         assert recovered.returncode == 0, recovered.stderr
-        assert len(srv.service.accepted) == before + 2
+        assert len(srv.service.accepted) == 2
 
 
 def test_simulated_remote_ssh_host_and_banner_error(installed_envs, invoke, tmp_path):
