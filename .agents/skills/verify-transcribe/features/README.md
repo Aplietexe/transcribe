@@ -19,7 +19,7 @@ This directory is the maintained source for verifying the user-facing guarantees
 
 ## Proof and skip reporting
 
-- Record commit SHA, `sha256sum` of `dist/transcribe_filter-*.whl`, exact commands, exit codes, and observed outputs.
+- Take the commit SHA and wheel digest from the same run's `run.log`. Record the exact commands, exit codes and observed outputs.
 - Every `--full`, `--extended`, and `--feature` run asserts `tests > 0 and skipped == 0 and failures == 0 and errors == 0` in JUnit XML. Use `junit.xml` to identify the cases that ran. Read the test assertions for values that pytest captures on success.
 - Live GPU tests (`tests/live/`) are opt-in and never run during automated offline verification; report that explicitly under limits.
 

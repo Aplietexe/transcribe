@@ -60,7 +60,7 @@ Find `run.log` and `junit.xml` in the run's `.audit/heaven-*/proof-<slug>/` dire
 
 For a proof run, include the following in the report.
 
-1. **Commit SHA, clean tree, & wheel digest:** `git rev-parse HEAD`, `tree: clean` from `verify.sh` (never attribute dirty-tree proof to a commit SHA), plus `sha256sum dist/transcribe_filter-*.whl`.
+1. **Commit and wheel.** Read the commit SHA, `tree: clean` and the wheel's SHA-256 from the same `run.log`. The VM runner downloads reports and deletes the guest wheel. A local wheel can have the same name and different contents. Never attribute dirty-tree results to a commit.
 2. **Feature IDs & exact commands run:** literal commands and exit codes.
 3. **Observed results.** Record `OUTBOUND_BLOCKED_OK`, nonempty JUnit counts with zero skips, failures and errors, and coverage for `--extended`. Match JUnit cases to their assertions. Passing tests usually capture CLI output and check fake-server counters without printing them. Quote raw output only if you observed it.
 4. **Limits & unverified paths:** explicitly report any unmet host precondition (e.g., missing `unshare -Urn`, `ffmpeg`, `jq`, or `rg`) and note that live Modal GPU tests (`tests/live/`) were not run during offline verification. Never report a skipped test as verified.

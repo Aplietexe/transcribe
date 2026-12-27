@@ -19,7 +19,7 @@ Options:
   --no-build                Reuse a wheel for --feature diagnostics only (no commit proof)
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
   --evidence-dir <path>     Save reports outside src/ and dist/ (relative to your working directory)
-                            Defaults to .audit/proof-<mode>-<ts> or .audit/diagnostic-<id>-<ts> with --no-build
+                            Defaults to .audit/proof-<full|extended|id>-<ts> or .audit/diagnostic-<id>-<ts> with --no-build
   -h, --help                Show this help
 
 Feature IDs:
