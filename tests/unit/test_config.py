@@ -13,18 +13,22 @@ from transcribe.model import Failure
 
 
 def test_restrict_cwd_and_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     owner = tmp_path / "owner"
     manual = tmp_path / "manual"
     for p in (owner, manual):
         p.mkdir()
     alias = tmp_path / "alias"
     alias.symlink_to(owner, target_is_directory=True)
+    (tmp_path / "book").touch()
+    (owner / "external").symlink_to(tmp_path / "book")
     inbound = tmp_path / "inbound"
     outbound = manual / "outbound"
     inbound.symlink_to(manual, target_is_directory=True)
     outbound.symlink_to(owner, target_is_directory=True)
     cfg = Settings(
-        rule=[Rule(path=str(alias), allow=["owner"]), Rule(path=str(manual), allow=[])]
+        rule=[Rule(path="~/alias", allow=["owner"]), Rule(path=str(manual), allow=[])]
     )
     monkeypatch.chdir(owner)
     assert cfg.scope(None) == ("owner",)
@@ -37,6 +41,7 @@ def test_restrict_cwd_and_source(tmp_path, monkeypatch):
     assert cfg.scope(tmp_path / "book") is None
     assert cfg.scope(owner / "book") == ("owner",)
     assert cfg.scope(alias / "book") == ("owner",)
+    assert cfg.scope(Path("alias/external")) == ("owner",)
     for folder in (manual, inbound, outbound):
         with pytest.raises(Failure) as err:
             cfg.scope(folder / "book")
@@ -44,14 +49,20 @@ def test_restrict_cwd_and_source(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "path", ["relative/folder", "~no-such-transcribe-user/notes", "~/bad\0path"]
+    ("path", "message"),
+    [
+        ("relative/folder", "absolute"),
+        ("~no-such-transcribe-user/notes", "cannot resolve"),
+        ("~/bad\0path", "NUL"),
+    ],
 )
-def test_invalid_rule_path_fails_closed(monkeypatch, path):
+def test_invalid_rule_path_fails_closed(monkeypatch, path, message):
     # Windows can guess a sibling profile for an unknown user if USERNAME is set.
     monkeypatch.delenv("USERNAME", raising=False)
     cfg = Settings(rule=[Rule(path=path, allow=["owner"])])
-    with pytest.raises(Failure, match="policy") as err:
+    with pytest.raises(Failure, match=message) as err:
         cfg.scope(None)
+    assert "policy" in str(err.value)
     assert err.value.code == 77
 
 
