@@ -1,5 +1,4 @@
 import json
-from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -9,7 +8,6 @@ from transcribe.model import (
     Failure,
     Interval,
     Layout,
-    Provenance,
     Request,
     Segment,
     Speech,
@@ -65,74 +63,53 @@ def test_cache_key_sensitivity_and_invariance(monkeypatch):
     assert sp.key(1) != sp.model_copy(update={"lang": "en"}).key(1)
     assert sp.key(1) != base.key(1)
 
-    orig_pdf = base.key(1)
-    orig_sp = sp.key(1)
-    with monkeypatch.context() as m:
-        m.setattr(model, "OCR", model.OCR + "-next")
-        assert base.key(1) != orig_pdf
-    with monkeypatch.context() as m:
-        m.setattr(model, "OCR_SETTINGS", model.OCR_SETTINGS + "/next")
-        assert base.key(1) != orig_pdf
-    with monkeypatch.context() as m:
-        m.setattr(model, "ASR", model.ASR + "-next")
-        assert sp.key(1) != orig_sp
-    with monkeypatch.context() as m:
-        m.setattr(model, "SPEECH_SETTINGS", model.SPEECH_SETTINGS + "/next")
-        assert sp.key(1) != orig_sp
-    with monkeypatch.context() as m:
-        m.setattr(model, "APP", "transcribe-v2")
-        assert base.key(1) != orig_pdf
+    for request, name in (
+        (base, "OCR"),
+        (base, "OCR_SETTINGS"),
+        (sp, "ASR"),
+        (sp, "SPEECH_SETTINGS"),
+        (base, "APP"),
+    ):
+        original = request.key(1)
+        with monkeypatch.context() as patch:
+            patch.setattr(model, name, getattr(model, name) + "-next")
+            assert request.key(1) != original, name
+
+
+IMAGE = {"protocol": 1, "digest": "a" * 64, "kind": "image", "pages": [1]}
+PDF = IMAGE | {"kind": "pdf"}
+SPEECH = IMAGE | {"kind": "speech", "audio_format": "flac"}
 
 
 @pytest.mark.parametrize(
-    "payload",
+    "valid, change",
     [
-        {"protocol": 1, "digest": "a" * 64, "kind": "speech", "pages": [1]},
-        {
-            "protocol": 1,
-            "digest": "a" * 64,
-            "kind": "pdf",
-            "audio_format": "flac",
-            "pages": [1],
-        },
-        {"protocol": True, "digest": "a" * 64, "kind": "image", "pages": [1]},
-        {"protocol": 1.0, "digest": "a" * 64, "kind": "image", "pages": [1]},
-        {"protocol": 2, "digest": "a" * 64, "kind": "image", "pages": [1]},
-        {"protocol": 1, "digest": "short", "kind": "image", "pages": [1]},
-        {"protocol": 1, "digest": "a" * 64, "kind": "pdf", "pages": []},
-        {"protocol": 1, "digest": "a" * 64, "kind": "pdf", "pages": [2, 1]},
-        {"protocol": 1, "digest": "a" * 64, "kind": "pdf", "pages": [1, 1]},
-        {"protocol": 1, "digest": "a" * 64, "kind": "image", "pages": [2]},
-        {"protocol": 1, "digest": "a" * 64, "kind": "pdf", "pages": [1], "lang": "es"},
-        {
-            "protocol": 1,
-            "digest": "a" * 64,
-            "kind": "pdf",
-            "pages": [1],
-            "offset": 1.0,
-        },
-        {
-            "protocol": 1,
-            "digest": "a" * 64,
-            "kind": "image",
-            "pages": [1],
-            "duration": 2.0,
-        },
-        {
-            "protocol": 1,
-            "digest": "a" * 64,
-            "kind": "image",
-            "pages": [1],
-            "extra": "nope",
-        },
+        (IMAGE, {"kind": "speech"}),
+        (SPEECH, {"audio_format": "pcm"}),
+        (PDF, {"audio_format": "flac"}),
+        (IMAGE, {"protocol": True}),
+        (IMAGE, {"protocol": 1.0}),
+        (IMAGE, {"protocol": 2}),
+        (IMAGE, {"digest": "short"}),
+        (PDF, {"pages": []}),
+        (PDF, {"pages": [2, 1]}),
+        (PDF, {"pages": [1, 1]}),
+        (IMAGE, {"pages": [2]}),
+        (PDF, {"lang": "es"}),
+        (PDF, {"offset": 1.0}),
+        (IMAGE, {"duration": 2.0}),
+        (IMAGE, {"extra": "nope"}),
     ],
 )
-def test_request_rejects_invalid_payloads(payload: dict[str, Any]):
+def test_request_rejects_invalid_payloads(
+    valid: dict[str, object], change: dict[str, object]
+):
+    Request.model_validate_json(json.dumps(valid))
     with pytest.raises(ValidationError):
-        Request.model_validate_json(json.dumps(payload))
+        Request.model_validate_json(json.dumps(valid | change))
 
 
-def test_interval_speech_and_provenance_validation():
+def test_interval_and_speech_validation():
     with pytest.raises(ValidationError):
         Interval(start=2.0, end=1.0)
     with pytest.raises(ValidationError):
@@ -144,18 +121,11 @@ def test_interval_speech_and_provenance_validation():
             language=None,
             segments=[Segment(start=0.0, end=1.0, text="hi", words=[])],
         )
-    prov = Provenance(
-        app=model.APP,
-        settings=model.OCR_SETTINGS,
-        revision=model.OCR,
-        sha256="f" * 64,
-    )
-    assert prov.input_id == ""
 
 
-def test_validate_result_checks_kind_language_order_and_duration():
-    pdf_req = Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1,))
-    sp_req = Request(
+@pytest.fixture
+def sp_req() -> Request:
+    return Request(
         protocol=1,
         digest="a" * 64,
         kind="speech",
@@ -164,6 +134,10 @@ def test_validate_result_checks_kind_language_order_and_duration():
         lang="es",
         duration=9.0,
     )
+
+
+def test_validate_result_checks_kind_language_and_order(sp_req: Request):
+    pdf_req = Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1,))
     layout = Layout(html="<p>ok</p>", width=10, height=10)
     good_speech = Speech(
         language="es",
@@ -216,16 +190,15 @@ def test_validate_result_checks_kind_language_order_and_duration():
     with pytest.raises(Failure, match="words are out of order"):
         validate_result(sp_req, bad_word_order)
 
-    past_duration = Speech(
-        language="es",
-        segments=[
-            Segment(
-                start=0.0,
-                end=81.0,
-                text="late",
-                words=[Word(word="late", start=80.0, end=81.0)],
-            )
-        ],
-    )
+
+@pytest.mark.parametrize(
+    "segment_end, word_end", [(81.0, 2.0), (2.0, 81.0)], ids=["segment", "word"]
+)
+def test_validate_result_rejects_timestamps_past_duration(
+    sp_req: Request, segment_end: float, word_end: float
+):
+    word = Word(word="late", start=1.0, end=word_end)
+    segment = Segment(start=0.0, end=segment_end, text="late", words=[word])
+    speech = Speech(language="es", segments=[segment])
     with pytest.raises(Failure, match="exceed recording duration"):
-        validate_result(sp_req, past_duration)
+        validate_result(sp_req, speech)

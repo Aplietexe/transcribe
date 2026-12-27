@@ -148,6 +148,7 @@ run_static() {
     .venv/bin/ruff format --check .
     .venv/bin/ruff check .
     .venv/bin/ty check --error-on-warning
+    .venv/bin/ty check --error-on-warning --python-platform all
     .venv/bin/python scripts/check-suppressions.py
 }
 

@@ -27,6 +27,7 @@ jobs:
       - run: .venv/bin/ruff format --check .
       - run: .venv/bin/ruff check .
       - run: .venv/bin/ty check --error-on-warning
+      - run: .venv/bin/ty check --error-on-warning --python-platform all
       - run: .venv/bin/python scripts/check-suppressions.py
 
   wheel:
