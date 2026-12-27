@@ -149,15 +149,18 @@ async def claim(
 
 
 async def submit(
-    path: Path, pending: Pending, router: Router, request: Request, data: bytes
+    path: Path,
+    pending: Pending,
+    router: Router,
+    request: Request,
+    page: int,
+    data: bytes,
 ) -> Pending:
     publish(path, pending)
     try:
-        async with asyncio.timeout(300 + len(data) / 262144):
-            call = await router.submit(request, data)
+        call = await router.submit(request, data)
     except NotSubmitted as exc:
-        if router.stopped is None:
-            router.stopped = Failure(str(exc), exc.code)
+        router.stop(page, exc)
         record_failure(path, pending.key, exc)
         raise
     except Exception as exc:
@@ -264,7 +267,7 @@ class Cache:
                         payload=hashlib.sha256(data).hexdigest(),
                     )
                     saving = asyncio.create_task(
-                        submit(path, pending, self.router, request, data)
+                        submit(path, pending, self.router, request, page, data)
                     )
                     del data
                     try:
@@ -276,10 +279,7 @@ class Cache:
                                 await asyncio.shield(drain)
                         raise
                 except Failure as exc:
-                    if self.router.stopped is None:
-                        self.router.stopped = Failure(
-                            f"submission stopped by unit {page}: {exc}", exc.code
-                        )
+                    self.router.stop(page, exc)
                     raise
             else:
                 await turn.aclose()

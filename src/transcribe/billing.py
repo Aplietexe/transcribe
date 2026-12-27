@@ -25,6 +25,10 @@ class AccountWithLookup:
     admit: Callable[[Request], Awaitable[None]] | None = None
 
 
+def submit_timeout(data: bytes) -> asyncio.Timeout:
+    return asyncio.timeout(300 + len(data) / 262144)
+
+
 def balance(billed: Decimal, adjustments: Mapping[str, Decimal]) -> Decimal:
     used = adjustments.get("Credits")
     if (
@@ -75,14 +79,24 @@ class Router:
             self.accounts[workspace.name] = account
         return self.accounts[workspace.name]
 
-    async def _check(self, w: Workspace, account: Account, request: Request) -> None:
+    def stop(self, page: int, cause: Failure) -> None:
+        if self.stopped is None:
+            self.stopped = Failure(
+                f"submission stopped by unit {page}: {cause}", cause.code
+            )
+
+    def _check_enrollment(self, w: Workspace) -> None:
+        if self.stopped:
+            raise self.stopped
         if not verified(w.verified_on, self._today()):
             raise Failure("workspace verification expired", 77)
+
+    async def _check(self, w: Workspace, account: Account, request: Request) -> None:
+        self._check_enrollment(w)
         now = self._clock()
         if not self.left or now - self.checked >= 60:
             credit = await account.remaining()
-            if not verified(w.verified_on, self._today()):
-                raise Failure("workspace verification expired", 77)
+            self._check_enrollment(w)
             if self._clock() - now >= 60:
                 raise Failure("billing check timed out", 75)
             if credit < required(request):
@@ -103,17 +117,17 @@ class Router:
                 await self._check(w, account, request)
             except Failure as exc:
                 raise NotSubmitted(str(exc), exc.code) from exc
-            if self.stopped:
-                raise NotSubmitted(str(self.stopped), self.stopped.code)
             self.left -= 1
 
     async def submit(self, request: Request, data: bytes) -> str:
         if self.pinned is None:
             raise NotSubmitted("no verified workspace for submission", 77)
         account = self.accounts[self.pinned.name]
-        if not isinstance(account, AccountWithLookup):
-            await self.admit(account, request)
-        return await account.submit(request, data)
+        if isinstance(account, AccountWithLookup):
+            return await account.submit(request, data)
+        await self.admit(account, request)
+        async with submit_timeout(data):
+            return await account.submit(request, data)
 
     async def choose(
         self, request: Request, recover: str | None = None
@@ -129,9 +143,8 @@ class Router:
                     continue
                 if self.pinned and w != self.pinned:
                     continue
-                if not verified(w.verified_on, self._today()):
-                    continue
                 try:
+                    self._check_enrollment(w)
                     account = await self.account(w)
                     await self._check(w, account, request)
                     self.pinned = w

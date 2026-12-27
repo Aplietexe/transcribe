@@ -8,7 +8,13 @@ from pathlib import Path
 import modal
 from grpclib.exceptions import StreamTerminatedError
 
-from .billing import AccountWithLookup, NotSubmitted, TerminalFailure, balance
+from .billing import (
+    AccountWithLookup,
+    NotSubmitted,
+    TerminalFailure,
+    balance,
+    submit_timeout,
+)
 from .config import Workspace
 from .model import APP, Failure, Request
 
@@ -171,9 +177,10 @@ class ModalAccount(AccountWithLookup):
         if self.admit is not None:
             await self.admit(request)
         try:
-            call = await worker().recognize.spawn.aio(
-                {"data": data, "lang": request.lang}
-            )
+            async with submit_timeout(data):
+                call = await worker().recognize.spawn.aio(
+                    {"data": data, "lang": request.lang}
+                )
         except Exception as e:
             if (
                 isinstance(e, modal.exception.NotFoundError)
