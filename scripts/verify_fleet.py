@@ -1,11 +1,9 @@
-"""Opt-in cross-machine fleet verification for wsl, pc, and mac ($0 Modal credits).
+"""Opt-in fleet check for wsl, pc, and mac.
 
-Checks installed `transcribe --version` parity, `transcribe-host` hello-frame
-`version` and `cache_root` agreement over real `ssh`/`wsl.exe`, fast exit-77
-policy refusal without hitting Modal, and an end-to-end >160 KiB `Done` frame
-returned through the real `transcribe` CLI on `wsl`, `pc`, and `mac` (using an
-ephemeral random-nonce cache entry cleaned up in `finally`). Never skips an
-offline host.
+Only a project refusal request reaches the installed helper. Each installed
+client reads a synthetic >160 KiB Done frame from WSL and renders JSONL.
+Versions must agree within each role. The optional wheel digest identifies
+the reference file only.
 """
 
 from __future__ import annotations
@@ -14,211 +12,157 @@ import argparse
 import base64
 import hashlib
 import inspect
-import io
 import json
-import os
+import secrets
 import shlex
 import subprocess
-import sys
+import tempfile
 from pathlib import Path
 
-from PIL import Image
-from PIL.PngImagePlugin import PngInfo
-
-from transcribe.cache import Complete, publish
-from transcribe.cli import helper_command
-from transcribe.config import Settings
-from transcribe.model import Failure, Layout, Request
-from transcribe.wire import Error, receive, receive_hello, send
+from transcribe.model import Layout
+from transcribe.wire import Done, Hello, send, send_hello
 
 
-def _run(cmd: list[str], *, input_bytes: bytes | None = None, timeout: int = 45):
-    return subprocess.run(
-        cmd,
-        input=input_bytes,
-        capture_output=True,
-        timeout=timeout,
+def _probe(frame: str) -> None:
+    """Run inside each uv tool environment, including Windows before wsl.exe."""
+    import io
+    import os
+    import shlex
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from transcribe import package_version
+    from transcribe.cli import exchange, helper_command
+    from transcribe.config import settings
+    from transcribe.media import Media
+    from transcribe.model import Request
+    from transcribe.wire import Error, receive, receive_hello, send
+
+    cli = (
+        Path.home() / ".local/bin/transcribe"
+        if sys.platform == "darwin"
+        else "transcribe"
+    )
+    version = subprocess.check_output([cli, "--version"], text=True, timeout=10).strip()
+    if version != f"transcribe {package_version()}":
+        raise RuntimeError(
+            f"CLI and uv tool versions disagree: {version!r}, {package_version()}"
+        )
+    cfg = settings()
+    command = helper_command(cfg)
+    request = Request(protocol=1, digest="0" * 64, kind="image", pages=(1,), scope=())
+    packet = io.BytesIO()
+    send(packet, request.model_dump_json(exclude_none=True).encode())
+    host = subprocess.run(
+        command,
+        input=packet.getvalue(),
+        stdout=subprocess.PIPE,
+        timeout=15,
         check=False,
     )
-
-
-def _check_host_hello(label: str, cmd: list[str]) -> tuple[str, str]:
-    request = Request(
-        protocol=1,
-        digest=hashlib.sha256(b"fleet-probe").hexdigest(),
-        kind="image",
-        pages=(1,),
-        scope=(),
-    )
-    packet = io.BytesIO()
-    send(packet, request.model_dump_json().encode())
-    proc = subprocess.run(
-        cmd, input=packet.getvalue(), capture_output=True, timeout=15, check=False
-    )
-    stream = io.BytesIO(proc.stdout)
-    try:
-        hello = receive_hello(stream)
-        proc.check_returncode()
-    except (Failure, subprocess.CalledProcessError) as exc:
-        detail = proc.stderr.decode(errors="replace").strip()
-        raise RuntimeError(
-            f"{label} handshake failed (exit {proc.returncode}): {exc} (stderr={detail!r})"
-        ) from exc
+    stream = io.BytesIO(host.stdout)
+    hello = receive_hello(stream)
+    host.check_returncode()
     reply = Error.model_validate_json(receive(stream))
     if reply.code != 77:
-        raise RuntimeError(f"{label}: expected exit-77 error frame, got {reply}")
-    return hello.version, hello.cache_root
+        raise RuntimeError(f"expected exit-77 error frame, got {reply}")
+    sys.stdout.buffer.write(f"{version}\n{hello.model_dump_json()}\n".encode())
+
+    replay = ["/bin/cat", frame]
+    if cfg.host == "wsl":
+        # wsl.exe passes argv directly. SSH takes one remote shell command.
+        remote = replay if sys.platform == "win32" else [shlex.join(replay)]
+        replay = [*command[:-1], *remote]
+    data = subprocess.check_output(replay, stdin=subprocess.DEVNULL, timeout=15)
+    exchange(Media(request, Path(os.devnull)), True, io.BytesIO(data), io.BytesIO())
 
 
-def _check_pc_hello() -> tuple[str, str]:
-    """Run the handshake + exit-77 check directly from Windows to wsl.exe (bypassing Windows sshd binary pipes)."""
-    probe = "\n".join(
-        [
-            "import hashlib, io, json, subprocess",
-            "from transcribe.cli import helper_command",
-            "from transcribe.config import settings",
-            "from transcribe.model import Failure, Request",
-            "from transcribe.wire import Error, receive, receive_hello, send",
-            inspect.getsource(_check_host_hello),
-            'version, cache_root = _check_host_hello("pc->wsl", helper_command(settings()))',
-            'print(json.dumps({"version": version, "cache_root": cache_root}))',
-        ]
-    )
-    b64 = base64.b64encode(probe.encode("utf-8")).decode("ascii")
-    ps = (
-        '$py = Join-Path (uv tool dir) "transcribe-filter\\Scripts\\python.exe"; '
-        f'& $py -c "import base64; exec(base64.b64decode({b64!r}).decode())"'
-    )
-    res = _run(["ssh", "pc", ps])
-    assert res.returncode == 0, (
-        f"pc->wsl handshake failed ({res.returncode}): {res.stderr.decode(errors='replace')}"
-    )
-    data = json.loads(res.stdout.decode("utf-8").strip().splitlines()[-1])
-    return str(data["version"]), str(data["cache_root"])
-
-
-def _check_large_frame_cli(hosts: list[str], cache_root: Path) -> dict[str, int]:
-    """Verify >160 KiB binary frame transfer end-to-end through real transcribe CLIs."""
-    nonce = os.urandom(16).hex()
-    large_text = f"fleet-ok-{nonce} " + ("x" * (170 * 1024))
-    info = PngInfo()
-    info.add_text("fleet", nonce)
-    buf = io.BytesIO()
-    Image.new("RGB", (16, 16), "white").save(buf, format="PNG", pnginfo=info)
-    raw = buf.getvalue()
-    digest = hashlib.sha256(raw).hexdigest()
-    req = Request(protocol=1, digest=digest, kind="image", pages=(1,))
-    key = req.key(1)
-    entry_path = cache_root / key[:2] / f"{key}.json"
-    cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    entry_path.parent.mkdir(exist_ok=True, mode=0o700)
-    publish(
-        entry_path,
-        Complete(
-            key=key,
-            result=Layout(
-                html=f"<div data-label='Text'><p>{large_text}</p></div>",
-                width=16,
-                height=16,
-            ),
-        ),
-    )
-    sizes: dict[str, int] = {}
-    try:
-        for host in hosts:
-            if host == "wsl":
-                proc = _run(["transcribe", "--jsonl", "-"], input_bytes=raw)
-            elif host == "pc":
-                win_tmp = (
-                    Path("/mnt/c/Users/pietr/AppData/Local/Temp") / f"fleet-{nonce}.png"
-                )
-                win_tmp.write_bytes(raw)
-                try:
-                    proc = _run(
-                        [
-                            "ssh",
-                            "pc",
-                            f"transcribe --jsonl C:\\Users\\pietr\\AppData\\Local\\Temp\\fleet-{nonce}.png",
-                        ]
-                    )
-                finally:
-                    win_tmp.unlink(missing_ok=True)
-            else:
-                proc = _run(
-                    ["ssh", "mac", "~/.local/bin/transcribe --jsonl -"],
-                    input_bytes=raw,
-                )
-            assert proc.returncode == 0, (
-                f"{host} CLI large-frame check failed ({proc.returncode}): "
-                f"{proc.stderr.decode(errors='replace')}"
-            )
-            rec = json.loads(proc.stdout.decode("utf-8"))
-            assert f"fleet-ok-{nonce}" in rec["text"]
-            assert len(rec["text"]) > 160 * 1024
-            sizes[host] = len(proc.stdout)
-    finally:
-        entry_path.unlink(missing_ok=True)
-    return sizes
+def _client_command(host: str, frame: Path) -> list[str]:
+    source = f"{inspect.getsource(_probe)}\n_probe({str(frame)!r})"
+    encoded = base64.b64encode(source.encode()).decode()
+    run = f"import base64; exec(base64.b64decode('{encoded}'))"
+    if host == "pc":
+        command = (
+            "$tools = uv tool dir; if (-not $?) { exit 1 }; "
+            '$py = Join-Path $tools "transcribe-filter\\Scripts\\python.exe"; '
+            f'& $py -I -c "{run}"'
+        )
+        return ["ssh", "pc", command]
+    if host == "mac":
+        command = (
+            'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; '
+            "tools=$(uv tool dir) && "
+            f'"$tools/transcribe-filter/bin/python" -I -c {shlex.quote(run)}'
+        )
+        return ["ssh", "mac", command]
+    tools = subprocess.check_output(["uv", "tool", "dir"], text=True, timeout=15)
+    return [str(Path(tools.strip()) / "transcribe-filter/bin/python"), "-I", "-c", run]
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify transcribe fleet parity ($0)")
+    parser = argparse.ArgumentParser(
+        description="Verify client and helper parity separately without submitting work."
+    )
     parser.add_argument(
         "--hosts",
         nargs="+",
         default=["wsl", "pc", "mac"],
         choices=["wsl", "pc", "mac"],
     )
-    parser.add_argument("--wheel", type=Path, default=None)
+    parser.add_argument("--wheel", type=Path, help="Hash a reference file only.")
     args = parser.parse_args(argv)
-
-    version_cmds: dict[str, list[str]] = {
-        "wsl": ["transcribe", "--version"],
-        "pc": ["ssh", "pc", "transcribe --version"],
-        "mac": ["ssh", "mac", "~/.local/bin/transcribe --version"],
-    }
-    hello_cmds: dict[str, tuple[str, list[str]]] = {
-        "wsl": ("wsl", ["transcribe-host"]),
-        "mac": (
-            "mac->wsl",
-            ["ssh", "mac", shlex.join(helper_command(Settings(host="wsl"), "darwin"))],
-        ),
-    }
 
     versions: dict[str, str] = {}
     hello_versions: dict[str, str] = {}
     cache_roots: dict[str, str] = {}
+    sizes: dict[str, int] = {}
 
-    for host in args.hosts:
-        ver = _run(version_cmds[host])
-        assert ver.returncode == 0, (
-            f"{host} unreachable or missing transcribe: "
-            f"{ver.stderr.decode(errors='replace')}"
-        )
-        versions[host] = ver.stdout.decode(errors="replace").strip()
-        hello_versions[host], cache_roots[host] = (
-            _check_pc_hello() if host == "pc" else _check_host_hello(*hello_cmds[host])
-        )
+    text = f"fleet-ok-{secrets.token_hex(16)} " + "x" * (170 * 1024)
+    result = Layout(html=f"<p>{text}</p>", width=16, height=16)
+    with tempfile.TemporaryDirectory(prefix="fleet-", dir="/tmp") as folder:
+        frame = Path(folder) / "reply"
+        with frame.open("wb") as stream:
+            send_hello(stream, Hello(version="fixture", cache_root="", config_path=""))
+            send(stream, Done(page=1, result=result).model_dump_json().encode())
+        for host in args.hosts:
+            proc = subprocess.run(
+                _client_command(host, frame),
+                capture_output=True,
+                timeout=45,
+                check=False,
+            )
+            if proc.returncode:
+                raise RuntimeError(
+                    f"{host} probe failed ({proc.returncode}): "
+                    f"{proc.stderr.decode(errors='replace')}"
+                )
+            version, header, output = proc.stdout.split(b"\n", 2)
+            versions[host] = version.decode().strip()
+            hello = Hello.model_validate_json(header)
+            hello_versions[host] = hello.version
+            cache_roots[host] = hello.cache_root
+            if json.loads(output)["text"] != text:
+                raise RuntimeError(f"{host} large-frame output mismatch")
+            sizes[host] = len(output)
 
-    assert len(set(versions.values())) == 1, f"version skew: {versions}"
-    assert len(set(hello_versions.values())) == 1, (
-        f"hello version skew: {hello_versions}"
-    )
-    assert len(set(cache_roots.values())) == 1, f"cache root skew: {cache_roots}"
-
-    shared_root = Path(next(iter(cache_roots.values())))
-    sizes = _check_large_frame_cli(args.hosts, shared_root)
+    if len(set(versions.values())) != 1:
+        raise RuntimeError(f"client version skew: {versions}")
+    if len(set(hello_versions.values())) != 1:
+        raise RuntimeError(f"helper version skew: {hello_versions}")
+    if len(set(cache_roots.values())) != 1:
+        raise RuntimeError(f"cache root skew: {cache_roots}")
 
     print("Versions:", json.dumps(versions, indent=2))
     print("Hello versions:", json.dumps(hello_versions, indent=2))
     print("Cache roots:", json.dumps(cache_roots, indent=2))
-    print("Large-frame CLI bytes:", json.dumps(sizes, indent=2))
+    print("Large-frame client bytes:", json.dumps(sizes, indent=2))
     if args.wheel:
         digest = hashlib.sha256(args.wheel.read_bytes()).hexdigest()
-        print(f"Reference wheel SHA-256: {digest}")
-    print("Fleet parity verification passed ($0 spent).")
+        print(f"Reference wheel SHA-256: {digest} (installed files were not compared)")
+    print("Fleet parity passed within each role. No transcription was submitted.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(main())
