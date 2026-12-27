@@ -68,17 +68,18 @@ jobs:
         run: scripts/warm-wheel
       - name: Run full offline suite and 14-mutant gate inside unshare --net
         run: |
+          offline_cmd='
+            .venv/bin/python scripts/verify_gates.py offline
+            .venv/bin/pytest -n 4 --dist loadfile --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml
+            .venv/bin/python scripts/verify_gates.py junit junit-linux.xml
+            .venv/bin/python scripts/check_mutants.py
+          '
           sudo unshare --net -- bash -euo pipefail -c '
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --init-groups \
               env HOME="$3" PATH="$4" UV_CACHE_DIR="$5" USER="$6" LOGNAME="$6" UV_OFFLINE=1 \
-              bash -seuo pipefail
-          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)" <<'EOF'
-          .venv/bin/python scripts/verify_gates.py offline
-          .venv/bin/pytest -n 4 --dist loadfile --cov=transcribe --cov-report=term-missing --junitxml=junit-linux.xml
-          .venv/bin/python scripts/verify_gates.py junit junit-linux.xml
-          .venv/bin/python scripts/check_mutants.py
-          EOF
+              bash -euo pipefail -c "$7"
+          ' _ "$(id -u)" "$(id -g)" "$HOME" "$PATH" "$(uv cache dir)" "$(id -un)" "$offline_cmd"
 
   offline-client-matrix:
     name: Client-only (${{ matrix.os }})

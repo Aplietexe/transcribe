@@ -12,6 +12,16 @@ from scripts import check_mutants
         "",
         "raise ImportError('collection failed')",
         "def test_broken(missing_fixture): pass",
+        "def test_fail(): assert False\ndef teardown_function(): raise RuntimeError",
+        "import pytest\ndef test_skip(): pytest.skip()\ndef test_fail(): assert False",
+    ],
+    ids=[
+        "missing",
+        "empty",
+        "collection",
+        "fixture",
+        "failure-and-error",
+        "failure-and-skip",
     ],
 )
 def test_pytest_errors_do_not_kill_mutants(tmp_path, monkeypatch, capsys, source):

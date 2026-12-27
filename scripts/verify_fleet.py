@@ -53,8 +53,11 @@ def _check_host_hello(label: str, cmd: list[str]) -> tuple[str, str]:
     packet = io.BytesIO()
     send(packet, request.model_dump_json().encode())
     proc = subprocess.run(
-        cmd, input=packet.getvalue(), capture_output=True, timeout=15, check=True
+        cmd, input=packet.getvalue(), capture_output=True, timeout=15, check=False
     )
+    if proc.returncode:
+        detail = proc.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"{label}: helper exited {proc.returncode}: {detail}")
     stream = io.BytesIO(proc.stdout)
     hello = receive_hello(stream)
     reply = Error.model_validate_json(receive(stream))
