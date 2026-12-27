@@ -4,15 +4,15 @@ Nothing here imports a GPU library or contacts Modal.
 """
 
 import hashlib
-import importlib.util
 import json
+import runpy
 import subprocess
 import sys
 from io import BytesIO
-from pathlib import Path
+from unittest.mock import Mock
 
+import modal
 import pytest
-from modal._utils.async_utils import synchronizer
 from PIL import Image
 
 from transcribe.model import (
@@ -27,20 +27,10 @@ from transcribe.model import (
     Speech,
     validate_result,
 )
+from workers import app as workers
 
-APP_FILE = Path(__file__).resolve().parents[2] / "workers" / "app.py"
+APP_FILE = workers.__file__
 GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "nltk", "chandra", "transformers"}
-
-
-def load_workers():
-    spec = importlib.util.spec_from_file_location("transcribe_workers", APP_FILE)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-workers = load_workers()
 
 
 class Scalar(float):
@@ -69,28 +59,53 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def test_app_deploys_two_l4_classes_with_one_recognize_method():
-    assert workers.app.name == APP
-    assert workers.WORKER["min_containers"] == 0
-    assert workers.WORKER["max_containers"] == 1
-    assert workers.WORKER["retries"] == 0
-    assert workers.WORKER["scaledown_window"] == 60
-    assert not workers.WORKER.get("block_network", False)
-    assert workers.OFFLINE["HF_HUB_OFFLINE"] == "1"
-    assert workers.OFFLINE["TRANSFORMERS_OFFLINE"] == "1"
-    for cls in (workers.OCR, workers.Speech):
-        assert list(cls._get_method_names()) == ["recognize"]
-        assert cls._get_class_service_function()._spec_.gpus == "L4"
-    method = workers.OCR._get_partial_functions()["recognize"]
-    params = synchronizer._translate_in(method).params
-    assert (params.batch_max_size, params.batch_wait_ms) == (4, 100)
+def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
+    # Modal 1.7.1 omits the autoscaler settings from FunctionInfo.
+    register = modal.App.cls
+    scaling = {}
+
+    def record_scaling(app, **options):
+        decorate = register(app, **options)
+
+        def wrap(cls):
+            scaling[cls.__name__] = (
+                options["min_containers"],
+                options["max_containers"],
+                options["scaledown_window"],
+            )
+            return decorate(cls)
+
+        return wrap
+
+    monkeypatch.setattr(modal.App, "cls", record_scaling)
+    module = runpy.run_path(APP_FILE)
+    assert module["app"].name == APP
+    assert scaling == {"OCR": (0, 1, 180), "Speech": (0, 1, 60)}
+    assert module["OFFLINE"]["HF_HUB_OFFLINE"] == "1"
+    assert module["OFFLINE"]["TRANSFORMERS_OFFLINE"] == "1"
+
+    ocr_info = module["OCR"]._get_class_service_function().info()
+    speech_info = module["Speech"]._get_class_service_function().info()
+    for info in (ocr_info, speech_info):
+        assert info.method_names == ["recognize"]
+        assert info.gpus == [("L4", 1)]
+        assert info.block_network is False
+        assert info.max_retries == 0
+
+    assert (ocr_info.timeout, ocr_info.startup_timeout) == (1500, 900)
+    assert ocr_info.batching_info is not None
+    assert (
+        ocr_info.batching_info.max_batch_size,
+        ocr_info.batching_info.wait_ms,
+    ) == (4, 1500)
+    assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
+    assert speech_info.batching_info is None
 
 
 def test_app_imports_without_gpu_libraries():
     probe = (
-        "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('w', {str(APP_FILE)!r})\n"
-        "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n"
+        "import runpy, sys\n"
+        f"runpy.run_path({APP_FILE!r})\n"
         f"print(sorted(set(sys.modules) & {GPU_MODULES!r}))\n"
     )
     run = subprocess.run(
@@ -99,12 +114,19 @@ def test_app_imports_without_gpu_libraries():
     assert run.stdout.strip() == "[]"
 
 
-def test_ocr_revision_matches_client_cache_key():
-    assert workers.OCR_ID == OCR
-
-
-def test_asr_revision_matches_client_cache_key():
-    assert workers.ASR_ID == ASR
+@pytest.mark.parametrize(
+    ("mode", "color", "expected"),
+    [("RGB", (12, 34, 56), (12, 34, 56)), ("L", 120, (120, 120, 120))],
+)
+def test_decode_png_returns_readable_rgb_pixels(mode, color, expected):
+    buf = BytesIO()
+    Image.new(mode, (8, 6), color).save(buf, "PNG")
+    data = buf.getvalue()
+    decoded = workers.decode_png(data)
+    assert decoded.mode == "RGB"
+    assert decoded.getpixel((7, 5)) == expected
+    with pytest.raises(workers.Rejected, match="PNG"):
+        workers.decode_png(data[: len(data) // 2])
 
 
 class Pages:
@@ -185,21 +207,173 @@ def test_ocr_rejects_units_that_are_not_data_and_lang():
     assert engine.calls == []
 
 
-def test_ocr_regenerates_only_repeating_pages():
-    engine = Pages(loops={(30, 40): 1})
+def test_ocr_regenerates_only_repeating_pages(capsys):
+    engine = Pages(loops={(50, 60): 1})
+    first, second = png(30, 40), png(50, 60)
     replies = engine.read(
-        [{"data": png(30, 40), "lang": "auto"}, {"data": png(50, 60), "lang": "auto"}]
+        [{"data": first, "lang": "auto"}, {"data": second, "lang": "auto"}]
     )
     assert [r["html"] for r in replies] == ["<p>30x40</p>", "<p>50x60</p>"]
+    assert replies[1]["provenance"]["sha256"] == hashlib.sha256(second).hexdigest()
     assert all(r["warnings"] == [] for r in replies)
     assert engine.calls == [(2, 0), (1, 1)]
+    [event] = logged(capsys)
+    assert [unit["retries"] for unit in event["units"]] == [0, 1]
 
 
-def test_incomplete_output_is_never_published():
-    engine = Pages(loops={(30, 40): 99}, finish="length")
+REPEATS = "output still repeats after retry"
+LIMIT = "output stopped at the 12384-token limit"
+
+
+@pytest.mark.parametrize(
+    ("repeats", "finish", "error"),
+    [
+        (True, "stop", REPEATS),
+        (False, "length", LIMIT),
+        (False, "abort", "incomplete OCR output"),
+        (False, None, "incomplete OCR output"),
+        (True, "length", f"{REPEATS}; {LIMIT}"),
+    ],
+)
+def test_incomplete_output_is_never_published(repeats, finish, error):
+    engine = Pages(loops={(30, 40): 2} if repeats else {}, finish=finish)
     [reply] = engine.read([{"data": png(30, 40), "lang": "auto"}])
-    assert "repeats" in reply["error"] and "token limit" in reply["error"]
-    assert len(engine.calls) == 2
+    assert reply == {"error": error}
+    assert len(engine.calls) == (2 if repeats else 1)
+
+
+@pytest.mark.parametrize(
+    ("intro", "noise_edges"),
+    [
+        (1, ()),
+        (25, ()),
+        (25.5, (21,)),
+        (59, ()),
+        (59.5, ()),
+        (90, ()),
+        (294, ()),
+        (598, ()),
+        (None, ()),
+        (None, (60,)),
+        (89, (60,)),
+        (95, (60,)),
+        (None, (21, 56)),
+        (95, (21, 56)),
+        (225, (221,)),
+        (225.5, (221,)),
+        (598, (60, 260, 460)),
+    ],
+)
+def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatch):
+    monkeypatch.setattr(workers, "SAMPLE_RATE", 16)
+    second = 2 * workers.SAMPLE_RATE
+    pcm = bytearray(600 * second)
+    for edge in noise_edges:
+        pcm[(edge - 2) * second : edge * second] = b"\x02" * (2 * second)
+    speech = b"\x01\x01" * (2 * workers.SAMPLE_RATE)
+    if intro is not None:
+        start = int(intro * second)
+        pcm[start : start + len(speech)] = speech
+    windows = []
+
+    class FrameScores:
+        def __init__(self, frames):
+            self.frames = bytearray(frames)
+
+        def __setitem__(self, region, value):
+            self.frames[region] = bytes([value]) * len(self.frames[region])
+
+    def voice_activity(payload):
+        assert payload["sample_rate"] == 16
+        data = payload["waveform"].tobytes()
+        windows.append(len(data) / second)
+        scores = Mock(data=FrameScores(data.replace(b"\x02", b"\x00")))
+        scores.sliding_window.closest_frame.side_effect = lambda t: int(t * second)
+        if data.startswith(b"\x02"):
+            scores.data.frames[:second] = b"\x01" * second
+        if data.endswith(b"\x02"):
+            scores.data.frames[-second:] = b"\x01" * second
+        return scores
+
+    def merge_chunks(scores, size, *, onset, offset):
+        assert (size, onset, offset) == (30, 0.5, 0.363)
+        data = scores.data.frames
+        start = data.find(b"\x01")
+        if start == -1 or len(data) - start < second:
+            return []
+        return [{"start": start / second, "end": (data.rindex(b"\x01") + 1) / second}]
+
+    vad = Mock(side_effect=voice_activity)
+    vad.preprocess_audio.side_effect = lambda audio: audio
+    vad.merge_chunks.side_effect = merge_chunks
+    asr = Mock(vad_model=vad, _vad_params={"vad_onset": 0.5, "vad_offset": 0.363})
+    asr.detect_language.return_value = "es"
+    asr.transcribe.return_value = {"segments": []}
+    handlers = workers.speech_handlers(asr, Mock(), memoryview)
+    unit = {"data": bytes(pcm), "lang": "auto"}
+    reply = workers.hear(unit, *handlers, {})
+    assert max(windows) <= 240
+    if intro is None:
+        assert reply["language"] is None
+        asr.detect_language.assert_not_called()
+        asr.transcribe.assert_not_called()
+    else:
+        assert reply["language"] == "es"
+        asr.detect_language.assert_called_once()
+        assert asr.detect_language.call_args.args[0].tobytes() == speech
+        asr.transcribe.assert_called_once_with(pcm, batch_size=16, language="es")
+    if intro == 1:
+        assert windows == [60]
+
+
+def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language(
+    monkeypatch,
+):
+    asr = Mock()
+    whisperx = Mock()
+    whisperx.load_align_model.side_effect = lambda lang, device, **kw: (
+        kw["model_name"],
+        {"language": lang, "dictionary": {"h": 1}},
+    )
+    align = Mock(return_value=([1, 2, 3, 4, 5, 6], 8))
+    monkeypatch.setattr(workers, "align_waveform", align)
+    splitter = Mock()
+    splitter.span_tokenize.return_value = [(0, 5)]
+    load_splitter = Mock(return_value=splitter)
+    monkeypatch.setattr(workers, "sentence_splitter", load_splitter)
+
+    def samples(pcm):
+        return memoryview(pcm).cast("h")
+
+    _, transcribe = workers.speech_handlers(asr, whisperx, samples)
+    asr.transcribe.return_value = {"segments": []}
+    assert transcribe(b"\0\0", "en") == []
+    whisperx.load_align_model.assert_not_called()
+    load_splitter.assert_not_called()
+
+    segments = [{"text": " hello", "start": 0.5, "end": 1.5}]
+    asr.transcribe.return_value = {"segments": segments}
+    speech = b"X" * 32000
+    pcm = bytes(16000) + speech + bytes(16000)
+    for lang in ("es", "en", "es"):
+        assert transcribe(pcm, lang) == [
+            {
+                "text": "hello",
+                "start": 0.625,
+                "end": 1.25,
+                "words": [{"word": "hello", "start": 0.625, "end": 1.25}],
+            }
+        ]
+        load_splitter.assert_called_with(lang)
+        align.assert_called_with(
+            samples(speech), "hello", workers.ALIGNERS[lang].bundle, {"h": 1}
+        )
+    align.return_value = ([], 1)
+    assert transcribe(pcm, "es") == segments
+    assert [call.args[0] for call in whisperx.load_align_model.call_args_list] == [
+        "es",
+        "en",
+    ]
 
 
 class Listener:
@@ -294,21 +468,24 @@ def test_speech_refuses_an_unsupported_detected_language():
 
 
 @pytest.mark.parametrize(
-    ("unit", "language"),
+    ("unit", "stub_language", "expected_language"),
     [
-        ({"data": b"\x00\x00" * 4, "lang": "auto"}, None),
-        ({"data": b"", "lang": "auto"}, None),
-        ({"data": b"", "lang": "es"}, "es"),
+        ({"data": b"\x00\x00" * 4, "lang": "auto"}, None, None),
+        ({"data": b"", "lang": "auto"}, "es", None),
+        ({"data": b"", "lang": "es"}, "en", "es"),
     ],
 )
-def test_speech_without_speech_is_an_empty_result(unit, language):
-    listener = Listener(None, SPANISH)
+def test_speech_without_speech_is_an_empty_result(
+    unit, stub_language, expected_language
+):
+    listener = Listener(stub_language, SPANISH)
     reply = listener.hear(unit)
-    assert "provenance" in reply
-    reply.pop("provenance")
+    prov = Provenance.model_validate(reply.pop("provenance"))
+    assert prov.sha256 == hashlib.sha256(unit["data"]).hexdigest()
     assert Speech.model_validate(reply) == Speech(
-        language=language, segments=[], warnings=["no speech detected"]
+        language=expected_language, segments=[], warnings=["no speech detected"]
     )
+    assert listener.detected == ([unit["data"]] if unit["data"] else [])
     assert listener.transcribed == []
 
 
@@ -339,6 +516,20 @@ def test_ocr_prepare_error_is_isolated_to_single_unit():
     assert engine.calls == [(2, 0)]
 
 
+def test_backtrack_keeps_the_earlier_token_on_a_tie_and_excludes_trailing_blank():
+    scores = [(0, -7, -7), (-1, -1, -7), (-1, -1, -7), (-7, -7, 0), (0, -7, -7)]
+    impossible = -float("inf")
+    trellis = [
+        (0, impossible, impossible),
+        (0, -7, impossible),
+        (-1, -1, -14),
+        (-2, -2, -8),
+        (-9, -9, -2),
+        (-9, -9, -2),
+    ]
+    assert workers.backtrack(trellis, scores, [1, 2]) == [1, 3, 4]
+
+
 def test_alignment_keeps_punctuation_and_excludes_pauses_from_word_times():
     text = "¡Sí!  A-B  17."
     times = [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 2.0, 2.1, 2.2, 2.3, 2.4, 2.7, 2.8, 2.9, 3.0]
@@ -367,6 +558,14 @@ def test_newline_after_sentence_counts_toward_the_last_word_like_whisperx():
     first, second = workers.timed_sentences("Sí.\n¡No!", [(0, 3), (4, 8)], times)
     assert first["words"] == [{"word": "Sí.", "start": 0.0, "end": 0.8}]
     assert first["end"] == second["start"] == 0.8
+
+
+def test_adjacent_punctuation_uses_inclusive_word_and_exclusive_text_bounds():
+    times = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+    first, second = workers.timed_sentences("abc?!def", [(0, 4), (4, 8)], times)
+    assert first["text"] == "abc?"
+    assert first["words"] == [{"word": "abc?!", "start": 0.0, "end": 0.5}]
+    assert second["text"] == "!def"
 
 
 def test_speech_reply_clamps_negative_sorts_and_drops_nonfinite_segments():
