@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import stat
 import struct
 import subprocess
@@ -490,7 +491,8 @@ def test_malformed_modal_config_keeps_policy_frame_clean(tmp_path, bad_config):
         assert not srv.service.accepted
 
 
-def test_disconnected_client_does_not_change_host_exit_during_flush(tmp_path):
+@pytest.mark.parametrize("shutdown", ["disconnect", "interrupt"])
+def test_host_shutdown_while_waiting_for_request(tmp_path, shutdown):
     with subprocess.Popen(
         [sys.executable, "-m", "transcribe.host"],
         env={"HOME": str(tmp_path)},
@@ -500,8 +502,13 @@ def test_disconnected_client_does_not_change_host_exit_during_flush(tmp_path):
     ) as proc:
         assert proc.stdout is not None
         receive_hello(proc.stdout)
-        proc.stdout.close()
-        _, err = proc.communicate(input=b"", timeout=10)
+        if shutdown == "interrupt":
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=5)
+            assert proc.stdout.read() == b""
+        else:
+            proc.stdout.close()
+        _, err = proc.communicate(timeout=10)
         assert proc.returncode == 1
         assert err == b""
 
