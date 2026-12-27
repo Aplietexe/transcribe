@@ -1,6 +1,5 @@
 import asyncio
 import fcntl
-import hashlib
 import signal
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -10,11 +9,12 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.reply_helpers import make_ocr_reply
 from transcribe.billing import Router, TerminalFailure
 from transcribe.cache import Cache, Pending, read
 from transcribe.config import Workspace
 from transcribe.host import run
-from transcribe.model import APP, OCR, OCR_SETTINGS, Failure, Request
+from transcribe.model import Failure, Request
 
 pytestmark = pytest.mark.timeout(120)
 
@@ -53,18 +53,7 @@ def actor(root, pages, stop, pipe, fail_mode=None):
             await pause("fetch", n)
             if fail_mode == "terminal" and n == 2:
                 raise TerminalFailure("worker died")
-            raw = str(n).encode()
-            return {
-                "width": 16,
-                "height": 16,
-                "html": str(n),
-                "provenance": {
-                    "app": APP,
-                    "settings": OCR_SETTINGS,
-                    "revision": OCR,
-                    "sha256": hashlib.sha256(raw).hexdigest(),
-                },
-            }
+            return make_ocr_reply(data=str(n).encode())
 
     async def connect(workspace):
         return Provider()

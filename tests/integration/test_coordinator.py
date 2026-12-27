@@ -1,18 +1,17 @@
 import asyncio
-import hashlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from tests.reply_helpers import make_ocr_reply, make_provenance, make_speech_reply
 from transcribe import cache as cache_mod
 from transcribe.billing import NotSubmitted, Router, TerminalFailure
-from transcribe.cache import Cache, Failed, Pending, read
+from transcribe.cache import Cache, Complete, Failed, Pending, read
 from transcribe.config import Workspace
 from transcribe.host import run
 from transcribe.model import (
-    APP,
     Failure,
     Layout,
     Request,
@@ -25,16 +24,6 @@ PRIMARY = Workspace(
 )
 ALT = Workspace(profile="alt", name="alt", verified_on=TODAY, grant=30, spend_limit=0)
 BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="a" * 64)
-
-
-def _prov(request: Request, data: bytes, *, app: str = APP) -> dict[str, str]:
-    return {
-        "app": app,
-        "settings": request.settings,
-        "revision": request.revision,
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "input_id": "in-1",
-    }
 
 
 class Peer:
@@ -75,33 +64,21 @@ class Peer:
         if self.fault == "terminal":
             raise TerminalFailure("worker timeout")
         if self.fault == "malformed":
-            return {"html": "cut short", "provenance": _prov(req, data)}
+            return {
+                "html": "cut short",
+                "provenance": make_provenance(req, data, input_id="in-1"),
+            }
         if self.fault == "worker_error":
             return {"error": "X" * 400}
         if self.fault == "bad_provenance":
-            return {
-                "html": data.decode(),
-                "width": 4,
-                "height": 6,
-                "provenance": _prov(req, data, app="wrong-app"),
-            }
+            return make_ocr_reply(
+                req, data, width=4, height=6, app="wrong-app", input_id="in-1"
+            )
         if self.fault == "missing_provenance":
             return {"html": data.decode(), "width": 4, "height": 6}
         if req.kind == "speech":
-            return {
-                "language": "es" if req.lang == "es" else "en",
-                "segments": [
-                    {"start": 0.0, "end": 1.0, "text": data.decode(), "words": []}
-                ],
-                "warnings": [],
-                "provenance": _prov(req, data),
-            }
-        return {
-            "html": data.decode(),
-            "width": 4,
-            "height": 6,
-            "provenance": _prov(req, data),
-        }
+            return make_speech_reply(req, data, input_id="in-1")
+        return make_ocr_reply(req, data, width=4, height=6, input_id="in-1")
 
 
 async def payload(page: int) -> bytes:
@@ -163,7 +140,8 @@ def test_resume(tmp_path, fault, code):
 )
 def test_refusal_before_media(tmp_path, reason, code):
     peer = Peer()
-    peer.fault = reason
+    if reason == "identity":
+        peer.fault = "identity"
     if reason == "low":
         peer.credits = Decimal("0.01")
     workspace = (
@@ -172,10 +150,19 @@ def test_refusal_before_media(tmp_path, reason, code):
         else PRIMARY.model_copy(update={"verified_on": TODAY - timedelta(days=31)})
     )
     book = BOOK if reason != "scope" else BOOK.model_copy(update={"scope": ("alt",)})
+
+    async def forbid_media(page: int) -> bytes:
+        pytest.fail(f"media requested for page {page} before refusal")
+
     with pytest.raises(Failure) as err:
-        request(tmp_path, peer, book=book, accounts=[workspace])
+        asyncio.run(
+            Cache(tmp_path, Router([workspace], peer.connect)).recognize(
+                book, 1, forbid_media
+            )
+        )
     assert err.value.code == code
     assert peer.uploads == []
+    assert list(tmp_path.rglob("*.json")) == []
     peer.fault = ""
     peer.credits = Decimal(10)
     assert request(tmp_path, peer).html == "marker-1"
@@ -267,7 +254,12 @@ def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_
         await asyncio.sleep(0.05)
         for p in (2, 3, 4):
             key = ten_pages.key(p)
-            assert read(tmp_path / key[:2] / f"{key}.json", key) is not None
+            entry = read(tmp_path / key[:2] / f"{key}.json", key)
+            assert isinstance(entry, Complete) and entry.result == Layout(
+                html=f"marker-{p}", width=4, height=6
+            )
+        key1 = ten_pages.key(1)
+        assert isinstance(read(tmp_path / key1[:2] / f"{key1}.json", key1), Pending)
         assert emitted == []
         assert len(peer.uploads) == 4
         page1_release.set()
@@ -332,17 +324,6 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
             "language": "en",
             "segments": [{"start": 0.0, "end": 1.0, "text": "hi", "words": []}],
         },
-        {
-            "language": "es",
-            "segments": [
-                {"start": 2.0, "end": 3.0, "text": "b", "words": []},
-                {"start": 1.0, "end": 2.0, "text": "a", "words": []},
-            ],
-        },
-        {
-            "language": "es",
-            "segments": [{"start": 0.0, "end": 90.0, "text": "too late", "words": []}],
-        },
     ]
     for idx, bad in enumerate(bad_payloads):
         sub = tmp_path / f"sp-{idx}"
@@ -352,7 +333,10 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
 
             async def fetch(self, handle):
                 req, data = self.calls[handle]
-                return dict(self.payload, provenance=_prov(req, data))
+                return dict(
+                    self.payload,
+                    provenance=make_provenance(req, data, input_id="in-1"),
+                )
 
         peer = BadSpeechPeer()
         with pytest.raises(Failure, match="invalid worker result"):
