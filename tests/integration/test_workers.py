@@ -64,9 +64,19 @@ def sha(data: bytes) -> str:
 def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
     # Modal 1.7.1 omits autoscaling and snapshot settings from FunctionInfo.
     register = modal.App.cls
+    env = modal.Image.env
+    environments = {}
     scaling = {}
 
+    def record_env(image, variables):
+        configured = env(image, variables)
+        environments[configured] = variables.copy()
+        return configured
+
     def check_registration(app, **options):
+        variables = environments.pop(options["image"])
+        assert variables["HF_HUB_OFFLINE"] == "1"
+        assert variables["TRANSFORMERS_OFFLINE"] == "1"
         assert options["enable_memory_snapshot"] is True
         assert options["experimental_options"]["enable_gpu_snapshot"] is True
         decorate = register(app, **options)
@@ -81,12 +91,11 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method(monkeypatch):
 
         return wrap
 
+    monkeypatch.setattr(modal.Image, "env", record_env)
     monkeypatch.setattr(modal.App, "cls", check_registration)
     module = runpy.run_path(APP_FILE)
     assert module["app"].name == APP
     assert scaling == {"OCR": (0, 1, 180), "Speech": (0, 1, 60)}
-    assert module["OFFLINE"]["HF_HUB_OFFLINE"] == "1"
-    assert module["OFFLINE"]["TRANSFORMERS_OFFLINE"] == "1"
 
     ocr_info = module["OCR"]._get_class_service_function().info()
     speech_info = module["Speech"]._get_class_service_function().info()
@@ -151,6 +160,48 @@ def test_decode_png_returns_readable_rgb_pixels(mode, color, expected):
         workers.decode_png(data[: len(data) // 2])
 
 
+def test_ocr_bounds_resizes_before_chandra_fits_the_page(monkeypatch):
+    resize = Image.Image.resize
+
+    def bounded_resize(image, size, *args, **kwargs):
+        assert size[0] * size[1] <= 3072 * 2048, size
+        return resize(image, size, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "resize", bounded_resize)
+    fit = Mock(side_effect=lambda image: image)
+    output = Mock(outputs=[Mock(text="ok", token_ids=[1], finish_reason="stop")])
+    generate = Mock(side_effect=lambda requests, *a, **kw: [output] * len(requests))
+    modules = {
+        "torch": Mock(**{"cuda.get_device_name.return_value": "L4"}),
+        "transformers": Mock(),
+        "vllm": Mock(LLM=Mock(return_value=Mock(generate=generate))),
+        "chandra.prompts": Mock(PROMPT_MAPPING={"ocr_layout": ""}),
+        "chandra.settings": Mock(settings=Mock(MIN_IMAGE_DIM=1536)),
+        "chandra.model.util": Mock(
+            scale_to_fit=fit, detect_repeat_token=lambda text: False
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    worker = runpy.run_path(APP_FILE)["OCR"]()
+    sizes = [(640, 480), (1024, 8), (8, 1024), (1024, 1)]
+    replies = worker.recognize.local(
+        [{"data": png(*size), "lang": "auto"} for size in sizes]
+    )
+    assert [r["html"] for r in replies[:3]] == ["ok"] * 3
+    assert "aspect ratio" in replies[3]["error"]
+    images = [r["multi_modal_data"]["image"] for r in generate.call_args.args[0]]
+    assert images[0].size == (2048, 1536)
+    for size, fitted in zip(sizes[1:3], images[1:], strict=True):
+        assert fitted.width * fitted.height == pytest.approx(3072 * 2048, rel=0.01)
+        ratio = size[0] / size[1]
+        assert fitted.width / fitted.height == pytest.approx(ratio, rel=0.01)
+
+    fit.side_effect = lambda image: Image.new("RGB", (34580, 168))
+    [reply] = worker.recognize.local([{"data": png(190, 1), "lang": "auto"}])
+    assert "aspect ratio" in reply["error"]
+
+
 class Pages:
     """A stub vLLM engine that writes each page's own size into its text."""
 
@@ -174,7 +225,7 @@ class Pages:
         return text.endswith("loop")
 
     def read(self, units):
-        context = {"worker": "w1", "batch": 3}
+        context = {"worker": "w1", "batch": 3, "first_input": "in-first"}
         return workers.read_pages(
             units, lambda image: image, self.generate, self.looping, context
         )
@@ -204,11 +255,13 @@ def test_ocr_batch_replies_per_unit_in_order_with_one_engine_call(capsys):
     assert replies[2] == {"error": "lang must be one of: auto"}
     prov3 = Provenance.model_validate(replies[3].pop("provenance"))
     assert prov3.sha256 == hashlib.sha256(second).hexdigest()
+    assert prov3.input_id == ""
     assert Layout.model_validate(replies[3]).html == "<p>50x60</p>"
     assert engine.calls == [(2, 0)]
     assert all(builtin_only(reply) for reply in replies)
     [event] = logged(capsys)
     assert event["event"] == "ocr_batch" and event["size"] == 4
+    assert event["first_input"] == "in-first"
     assert [unit["sha256"] for unit in event["units"]] == [
         sha(data) for data in (first, b"%PDF-1.7", second, second)
     ]
@@ -225,7 +278,7 @@ def test_ocr_rejects_units_that_are_not_data_and_lang():
             [png(8, 8), "auto"],
         ]
     )
-    assert all(set(reply) == {"error"} for reply in replies)
+    assert [set(reply) for reply in replies] == [{"error"}] * 4
     assert engine.calls == []
 
 
