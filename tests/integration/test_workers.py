@@ -286,7 +286,8 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
         (598, (60, 260, 460)),
     ],
 )
-def test_language_uses_the_first_confirmed_speech(intro, noise_edges, tmp_path):
+def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatch):
+    monkeypatch.setattr(workers, "SAMPLE_RATE", 16)
     second = 2 * workers.SAMPLE_RATE
     pcm = bytearray(600 * second)
     for edge in noise_edges:
@@ -305,7 +306,7 @@ def test_language_uses_the_first_confirmed_speech(intro, noise_edges, tmp_path):
             self.frames[region] = bytes([value]) * len(self.frames[region])
 
     def voice_activity(payload):
-        assert payload["sample_rate"] == 16000
+        assert payload["sample_rate"] == 16
         data = payload["waveform"].tobytes()
         windows.append(len(data) / second)
         scores = Mock(data=FrameScores(data.replace(b"\x02", b"\x00")))
@@ -331,7 +332,8 @@ def test_language_uses_the_first_confirmed_speech(intro, noise_edges, tmp_path):
     asr.detect_language.return_value = "es"
     asr.transcribe.return_value = {"segments": []}
     handlers = workers.speech_handlers(asr, Mock(), memoryview)
-    unit = {"data": speech_flac(tmp_path, bytes(pcm)), "lang": "auto"}
+    monkeypatch.setattr(workers, "decode_audio", Mock(return_value=bytes(pcm)))
+    unit = {"data": b"recording", "lang": "auto"}
     reply = workers.hear(unit, *handlers, {})
     assert max(windows) <= 240
     if intro is None:
@@ -468,6 +470,12 @@ def test_speech_with_explicit_language_skips_detection(recording):
     assert listener.detected == []
 
 
+def test_speech_refuses_an_unsupported_requested_language(recording):
+    listener = Listener()
+    assert set(listener.hear({"data": recording[1], "lang": "de"})) == {"error"}
+    assert listener.detected == listener.transcribed == []
+
+
 def test_speech_refuses_an_unsupported_detected_language(recording):
     listener = Listener("fr", SPANISH)
     assert listener.hear({"data": recording[1], "lang": "auto"}) == {
@@ -571,7 +579,6 @@ def test_fetch_verifies_sha256(tmp_path):
         {"data": b"", "lang": "auto"},
         {"data": b"\x00\x00\x00", "lang": "auto"},
         {"data": b"\x00\x00", "lang": "auto"},
-        {"data": b"\x00\x00", "lang": "de"},
         {"data": bytearray(2), "lang": "en"},
         {"data": b"\x00\x00"},
         None,
