@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -240,11 +240,10 @@ class Cache:
                     try:
                         entry = await asyncio.shield(saving)
                     except asyncio.CancelledError:
-                        while not saving.done():
-                            try:
-                                await asyncio.gather(saving, return_exceptions=True)
-                            except asyncio.CancelledError:
-                                pass
+                        drain = asyncio.gather(saving, return_exceptions=True)
+                        while not drain.done():
+                            with suppress(asyncio.CancelledError):
+                                await asyncio.shield(drain)
                         raise
                 except Failure as exc:
                     if self.stopped is None:

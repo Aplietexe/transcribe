@@ -1,4 +1,5 @@
 import asyncio
+import errno
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -356,24 +357,25 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
 
 
 def test_publish_enospc_preserves_state_and_logs_call_id(tmp_path, monkeypatch, capsys):
-    # Failure at second publish (after Modal accepted call) logs call ID to stderr
     peer = Peer()
     real_publish = cache_mod.publish
-    calls = 0
 
-    def fail_on_second(path, entry):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise OSError(28, "No space left on device")
-        return real_publish(path, entry)
+    def fail_receipt(path, entry):
+        if isinstance(entry, Pending) and entry.call is not None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_publish(path, entry)
 
-    monkeypatch.setattr(cache_mod, "publish", fail_on_second)
+    monkeypatch.setattr(cache_mod, "publish", fail_receipt)
     with pytest.raises(Failure, match="unable to save receipt fc-1"):
         request(tmp_path, peer)
     assert "accepted call fc-1 on owner could not be saved" in capsys.readouterr().err
     key = BOOK.key(1)
-    assert isinstance(read(tmp_path / key[:2] / f"{key}.json", key), Pending)
+    entry = read(tmp_path / key[:2] / f"{key}.json", key)
+    assert isinstance(entry, Pending) and entry.call is None
+    with pytest.raises(Failure, match="unresolved"):
+        request(tmp_path, peer)
+    assert peer.uploads == [b"marker-1"]
+    assert peer.fetched == []
 
 
 def test_waiter_cancel_does_not_cancel_owner(tmp_path):
@@ -432,53 +434,41 @@ def test_no_submission_after_concurrent_limit(tmp_path):
     assert peer.uploads == [b"marker-1"] and peer.lookups == ["owner"]
 
 
-def test_sibling_failure_and_double_cancel_preserve_accepted_call(tmp_path):
+def test_double_cancel_preserves_accepted_call_and_first_cancellation(tmp_path):
+    accepted = asyncio.Event()
+    respond = asyncio.Event()
+
+    class PausingPeer(Peer):
+        async def submit(self, request, data):
+            handle = await super().submit(request, data)
+            accepted.set()
+            await respond.wait()
+            return handle
+
+    peer = PausingPeer()
+
     async def scenario():
-        accepted = asyncio.Event()
-        respond = asyncio.Event()
-        failed = asyncio.Event()
-
-        class PausingPeer(Peer):
-            async def submit(self, request, data):
-                handle = await super().submit(request, data)
-                if data == b"marker-2":
-                    accepted.set()
-                    await respond.wait()
-                return handle
-
-            async def fetch(self, handle):
-                if handle == "fc-1":
-                    await accepted.wait()
-                    failed.set()
-                    raise ConnectionError
-                return await super().fetch(handle)
-
-        class Caller:
-            async def media(self, page):
-                return await payload(page)
-
-            async def emit(self, done):
-                pytest.fail("first page should fail")
-
-        peer = PausingPeer()
-        work = asyncio.create_task(
-            run(BOOK, Cache(tmp_path, Router([PRIMARY], peer.connect)), Caller())
-        )
-        await failed.wait()
-        await asyncio.sleep(0)
-        # Trigger a second cancel (like SIGTERM arriving while shield is draining)
-        work.cancel()
-        await asyncio.sleep(0)
-        respond.set()
-        with pytest.raises((Failure, asyncio.CancelledError)):
+        cache = Cache(tmp_path, Router([PRIMARY], peer.connect))
+        work = asyncio.create_task(cache.recognize(BOOK, 1, payload))
+        try:
+            await asyncio.wait_for(accepted.wait(), 5)
+            assert work.cancel("first")
+            await asyncio.sleep(0)
+            assert work.cancel("second")
+            await asyncio.sleep(0)
+            assert not work.done()
+        finally:
+            respond.set()
+        with pytest.raises(asyncio.CancelledError, match="first"):
             await work
-        result = await Cache(tmp_path, Router([PRIMARY], peer.connect)).recognize(
-            BOOK, 2, payload
-        )
-        assert result == Layout(html="marker-2", width=4, height=6)
-        assert peer.uploads == [b"marker-1", b"marker-2"]
 
     asyncio.run(scenario())
+    key = BOOK.key(1)
+    entry = read(tmp_path / key[:2] / f"{key}.json", key)
+    assert isinstance(entry, Pending) and entry.call == "fc-1"
+    assert request(tmp_path, peer) == Layout(html="marker-1", width=4, height=6)
+    assert peer.uploads == [b"marker-1"]
+    assert peer.fetched == ["fc-1"]
 
 
 def test_output_backpressure_does_not_block_another_caller(tmp_path):
