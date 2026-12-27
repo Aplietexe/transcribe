@@ -34,7 +34,7 @@ python3 scripts/verify_gates.py wheel
 
 Run `scripts/vm --doctor` to diagnose missing tools, failed dependency setup or unavailable network isolation.
 
-When run directly, `.agents/skills/verify-transcribe/scripts/verify.sh` waits for active worktree setup before using `uv`. If setup failed, inspect `.t3/setup-failed`, fix the cause and rerun `scripts/setup-worktree.sh`.
+When run directly, `.agents/skills/verify-transcribe/scripts/verify.sh` waits up to 180 seconds for active worktree setup before using `uv`. If setup failed, inspect `.t3/setup-failed`, fix the cause and rerun `scripts/setup-worktree.sh`.
 
 Direct `--doctor --require-wheel` checks an existing archive. Direct `--feature <id> --no-build` records diagnostics for a reused wheel. Neither establishes which revision built it. Extended runs always build a fresh wheel and run the full suite.
 
@@ -56,7 +56,7 @@ For a bug fix or bespoke repro, install the built wheel into a disposable `mktem
 
 ## Evidence
 
-Find `run.log` and `junit.xml` in the run's `.audit/heaven-*/proof-<slug>/` directory. Direct runs write under `.audit/` in the guest. For a custom destination use `--evidence-dir <path>` relative to your working directory or supply an absolute path. Choose a directory with no previous log or JUnit report. Keep evidence outside `src/` and `dist/` because the build packages the source tree and replaces `dist/`.
+Find `run.log` and `junit.xml` in the run's `.audit/heaven-*/proof-<slug>/` directory. Direct runs write under `.audit/` in the guest. Only direct `verify.sh` runs accept `--evidence-dir <path>`. Supply an absolute path or one relative to your working directory. Choose a directory with no previous log or JUnit report. Keep evidence outside `src/` and `dist/` because the build packages the source tree and replaces `dist/`.
 
 For a proof run, include the following in the report.
 
