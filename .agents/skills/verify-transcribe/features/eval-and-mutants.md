@@ -19,7 +19,7 @@ Preconditions:
 
 - `.venv` synced and `unshare -Urn` available.
 
-- **Run eval replay and all 14 critical mutants.** Execute `scripts/vm --feature eval-and-mutants`. All 5 eval tests pass (`skipped == 0`) and `scripts/check_mutants.py` prints `KILLED:` for every mutant followed by `All 14 critical mutants killed.`.
+- **Run eval replay and all 14 critical mutants.** Execute `scripts/vm --feature eval-and-mutants`. The eval replay and `tests/integration/test_verification.py` must pass with zero skips. A kill requires pytest exit 1 and a JUnit test failure with no errors or skips. Look for `KILLED:` for each mutant followed by `All 14 critical mutants killed.`.
 - **Inspect surviving mutants immediately.** If a refactor changes a target line in `src/`, update the corresponding `Mutant` pattern in `scripts/check_mutants.py` rather than deleting or weakening the mutant.
 
 ## Gotchas
