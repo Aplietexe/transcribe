@@ -1,17 +1,18 @@
 """Deterministic multi-caller async schedule tests for Cache + host.run."""
 
 import asyncio
-import hashlib
+import fcntl
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 
+from tests.reply_helpers import worker_reply
 from transcribe.billing import Router, TerminalFailure
-from transcribe.cache import Cache, Failed, read
+from transcribe.cache import Cache, Failed, Pending, read
 from transcribe.config import Workspace
 from transcribe.host import run
-from transcribe.model import APP, Failure, Layout, Request
+from transcribe.model import Failure, Layout, Request
 
 TODAY = datetime.now(UTC).date()
 PRIMARY = Workspace(
@@ -20,34 +21,34 @@ PRIMARY = Workspace(
 BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="d" * 64)
 
 
-def _ok(request: Request, data: bytes) -> dict[str, object]:
-    return {
-        "html": data.decode(),
-        "width": 16,
-        "height": 16,
-        "provenance": {
-            "app": APP,
-            "settings": request.settings,
-            "revision": request.revision,
-            "sha256": hashlib.sha256(data).hexdigest(),
-        },
-    }
+@pytest.fixture
+def contended(monkeypatch):
+    blocked = asyncio.Event()
+    flock = fcntl.flock
+
+    def observed(fd, flags):
+        try:
+            return flock(fd, flags)
+        except BlockingIOError:
+            blocked.set()
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", observed)
+    return blocked
 
 
-def test_second_wave_waiters_after_failed_entry_share_second_failure(tmp_path):
-    """Wave 1 writes Failed(attempt1). Wave 2 starts C and D simultaneously;
-    C retries and fails with Failed(attempt2). D must share Failed(attempt2)
-    instead of triggering a 3rd upload."""
+def test_second_wave_waiters_after_failed_entry_share_second_failure(
+    tmp_path, contended
+):
 
     async def scenario():
         uploads: list[bytes] = []
-        wave2_entered = asyncio.Event()
-        wave2_release = asyncio.Event()
+        preparing = asyncio.Event()
+        release = asyncio.Event()
+        key = BOOK.key(1)
+        path = tmp_path / key[:2] / f"{key}.json"
 
         class Peer:
-            def __init__(self, gate: bool = False):
-                self.gate = gate
-
             async def remaining(self):
                 return Decimal(10)
 
@@ -56,68 +57,64 @@ def test_second_wave_waiters_after_failed_entry_share_second_failure(tmp_path):
                 return f"fc-{len(uploads)}"
 
             async def fetch(self, call_id):
-                if self.gate:
-                    wave2_entered.set()
-                    await wave2_release.wait()
-                raise TerminalFailure(f"fail-{call_id}")
-
-        async def media(p: int) -> bytes:
-            return f"page-{p}".encode()
-
-        # Wave 1: A fails and writes Failed(attempt1)
-        p1 = Peer(gate=False)
-        with pytest.raises(Failure, match="fail-fc-1"):
-            await Cache(
-                tmp_path, Router([PRIMARY], lambda _w: asyncio.sleep(0, p1))
-            ).recognize(BOOK, 1, media)
-        key = BOOK.key(1)
-        attempt1 = read(tmp_path / key[:2] / f"{key}.json", key)
-        assert isinstance(attempt1, Failed)
-
-        # Wave 2: C and D both read hit == attempt1, then C wins flock and fails again
-        p2 = Peer(gate=True)
+                raise TerminalFailure("worker timeout")
 
         async def connect(_w):
-            return p2
+            return Peer()
 
-        c = asyncio.create_task(
-            Cache(tmp_path, Router([PRIMARY], connect)).recognize(BOOK, 1, media)
-        )
-        await wave2_entered.wait()
-        d = asyncio.create_task(
-            Cache(tmp_path, Router([PRIMARY], connect)).recognize(BOOK, 1, media)
-        )
-        await asyncio.sleep(0.15)
-        wave2_release.set()
-        res_c, res_d = await asyncio.gather(c, d, return_exceptions=True)
-        assert isinstance(res_c, Failure) and "fail-fc-2" in str(res_c)
-        assert isinstance(res_d, Failure) and "fail-fc-2" in str(res_d)
-        assert len(uploads) == 2
+        async def invoke(*, pause=False):
+            async def media(page):
+                if pause:
+                    preparing.set()
+                    await release.wait()
+                return f"page-{page}".encode()
+
+            cache = Cache(tmp_path, Router([PRIMARY], connect))
+            with pytest.raises(Failure, match="worker timeout") as err:
+                await cache.recognize(BOOK, 1, media)
+            assert err.value.code == 1
+
+        await invoke()
+        first = read(path, key)
+        assert isinstance(first, Failed)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(invoke(pause=True))
+            await asyncio.wait_for(preparing.wait(), 5)
+            group.create_task(invoke())
+            await asyncio.wait_for(contended.wait(), 5)
+            assert read(path, key) == first
+            release.set()
+
+        second = read(path, key)
+        assert isinstance(second, Failed)
+        assert second.attempt != first.attempt
+        assert first.message == second.message == "worker timeout"
+        assert uploads == [b"page-1", b"page-1"]
 
     asyncio.run(scenario())
 
 
 def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubmit(
-    tmp_path,
+    tmp_path, contended
 ):
-    """Caller A submits page 2 while Caller B waits for page 2.
-    Page 1 fails in Caller A, cancelling page 2 mid-submit.
-    Caller A shields the submit to persist Pending(call=fc-2), releases flock,
-    and Caller B recovers fc-2 with zero duplicate upload."""
-
     async def scenario():
-        uploads: list[bytes] = []
+        uploads: list[tuple[str, bytes]] = []
+        fetches: list[tuple[str, str]] = []
         p2_submitting = asyncio.Event()
         p2_finish_submit = asyncio.Event()
         p1_failed = asyncio.Event()
         calls: dict[str, tuple[Request, bytes]] = {}
 
         class Peer:
+            def __init__(self, caller: str):
+                self.caller = caller
+
             async def remaining(self):
                 return Decimal(10)
 
             async def submit(self, req, data):
-                uploads.append(data)
+                uploads.append((self.caller, data))
                 cid = f"fc-{len(uploads)}"
                 calls[cid] = (req, data)
                 if data == b"p-2":
@@ -126,42 +123,57 @@ def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubm
                 return cid
 
             async def fetch(self, call_id):
+                fetches.append((self.caller, call_id))
                 req, data = calls[call_id]
                 if data == b"p-1":
                     await p2_submitting.wait()
                     p1_failed.set()
                     raise TerminalFailure("p1 boom")
-                return _ok(req, data)
+                return worker_reply(req, data)
 
-        peer = Peer()
+        async def connect_a(_w):
+            return Peer("A")
 
-        async def connect(_w):
-            return peer
+        async def connect_b(_w):
+            return Peer("B")
 
         class CallerA:
+            page_two: asyncio.Task[object] | None = None
+
             async def media(self, page):
+                if page == 2:
+                    self.page_two = asyncio.current_task()
                 return f"p-{page}".encode()
 
             async def emit(self, done):
                 pytest.fail("A should fail on page 1")
 
+        async def forbid_media_b(page: int) -> bytes:
+            pytest.fail(f"Caller B unexpectedly requested media for page {page}")
+
+        a = CallerA()
         task_a = asyncio.create_task(
-            run(BOOK, Cache(tmp_path, Router([PRIMARY], connect)), CallerA())
+            run(BOOK, Cache(tmp_path, Router([PRIMARY], connect_a)), a)
         )
-        await p1_failed.wait()
-        # Start Caller B contending for page 2 while A is shielded mid-submit
-        task_b = asyncio.create_task(
-            Cache(tmp_path, Router([PRIMARY], connect)).recognize(
-                BOOK, 2, lambda p: asyncio.sleep(0, f"p-{p}".encode())
+        try:
+            await asyncio.wait_for(p1_failed.wait(), 5)
+            task_b = asyncio.create_task(
+                Cache(tmp_path, Router([PRIMARY], connect_b)).recognize(
+                    BOOK, 2, forbid_media_b
+                )
             )
-        )
-        await asyncio.sleep(0.15)
-        p2_finish_submit.set()
+            await asyncio.wait_for(contended.wait(), 5)
+            assert a.page_two is not None and a.page_two.cancelling()
+            key = BOOK.key(2)
+            entry = read(tmp_path / key[:2] / f"{key}.json", key)
+            assert isinstance(entry, Pending) and entry.call is None
+        finally:
+            p2_finish_submit.set()
 
         with pytest.raises(Failure, match="unit 1"):
             await task_a
-        result_b = await task_b
-        assert result_b == Layout(html="p-2", width=16, height=16)
-        assert uploads == [b"p-1", b"p-2"]
+        assert await task_b == Layout(html="p-2", width=4, height=6)
+        assert uploads == [("A", b"p-1"), ("A", b"p-2")]
+        assert fetches == [("A", "fc-1"), ("B", "fc-2")]
 
     asyncio.run(scenario())

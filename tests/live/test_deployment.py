@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import subprocess
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from decimal import Decimal
@@ -12,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.eval.test_quality_replay import detect_internal_speech_omissions
-from transcribe.config import Settings, settings
+from transcribe.config import Settings
 from transcribe.provider import ModalAccount
 
 
@@ -26,18 +27,13 @@ async def _snapshot_credits(cfg: Settings) -> dict[str, Decimal]:
 
 
 @pytest.mark.timeout(2000)
-def test_deployed_workers(tmp_path):
-    if os.environ.get("TRANSCRIBE_LIVE") != "synthetic-l4":
-        pytest.fail(
-            "live suite requires TRANSCRIBE_LIVE=synthetic-l4 and synthetic fixtures"
-        )
+def test_deployed_workers(tmp_path, live_settings):
     fixtures = Path(os.environ["TRANSCRIBE_FIXTURES"]).resolve()
     binary = Path(os.environ["TRANSCRIBE_BIN"]).resolve(strict=True)
     budget = Decimal(os.environ.get("TRANSCRIBE_LIVE_BUDGET", "2.00"))
     assert all((fixtures / name).is_file() for name in ["book.pdf", "en.wav", "es.wav"])
 
-    cfg = settings()
-    before = asyncio.run(_snapshot_credits(cfg))
+    before = asyncio.run(_snapshot_credits(live_settings))
 
     env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path / "cache"))
 
@@ -67,9 +63,9 @@ def test_deployed_workers(tmp_path):
         es = speech.result()
         en = invoke(fixtures / "en.wav")
         a, b = left.result(), right.result()
-    for transcript, lang, words in [
-        (en, "en", ("book", "page", "friday")),
-        (es, "es", ("libro", "página", "ciudad")),
+    for transcript, lang, words, expected_words in [
+        (en, "en", ("book", "page", "friday"), 30),
+        (es, "es", ("libro", "página", "ciudad"), 32),
     ]:
         assert transcript and all(
             s["language"] == lang and s["start"] <= s["end"] for s in transcript
@@ -77,9 +73,14 @@ def test_deployed_workers(tmp_path):
         text = " ".join(s["text"] for s in transcript).lower()
         assert all(word in text for word in words)
         assert sum(len(s["words"]) for s in transcript) > 10
+        with wave.open(str(fixtures / f"{lang}.wav")) as source:
+            duration_s = source.getnframes() / source.getframerate()
         assert (
             detect_internal_speech_omissions(
-                max(s["end"] for s in transcript), transcript
+                duration_s,
+                transcript,
+                max_gap_s=3.0,
+                expected_words=expected_words,
             )
             == []
         )
@@ -90,7 +91,7 @@ def test_deployed_workers(tmp_path):
     assert a[1] == b[0]
 
     # Budget guard: credit delta stays strictly inside approved allowance
-    after = asyncio.run(_snapshot_credits(cfg))
+    after = asyncio.run(_snapshot_credits(live_settings))
     for name, start_credit in before.items():
         spent = start_credit - after[name]
         assert spent <= budget, f"workspace {name} spent ${spent} > budget ${budget}"

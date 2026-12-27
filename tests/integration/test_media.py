@@ -18,7 +18,7 @@ from PIL import Image
 
 from tests.fakes.audio import speech_flac
 from transcribe import media
-from transcribe.media import PIXELS, payload, prepare
+from transcribe.media import PIXELS, Track, payload, prepare
 from transcribe.model import Failure, Request
 
 DIGEST = "f" * 64
@@ -61,9 +61,10 @@ def onsets(audio: bytes) -> list[float]:
 
 
 def decoded(data: bytes) -> Image.Image:
-    image = Image.open(io.BytesIO(data))
-    assert image.format == "PNG"
-    return image.convert("RGB")
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.format == "PNG"
+        assert image.mode == "RGB"
+        return image.copy()
 
 
 def png_header(width: int, height: int) -> bytes:
@@ -455,7 +456,7 @@ def playlist_media(tmp_path_factory) -> Path:
         ),
     ],
 )
-def test_ffmpeg_does_not_follow_playlists(playlist_media, name, text):
+def test_ffmpeg_does_not_follow_playlists(playlist_media, monkeypatch, name, text):
     playlist = playlist_media / name
     playlist.write_text(text)
     unguarded = subprocess.run(
@@ -463,17 +464,23 @@ def test_ffmpeg_does_not_follow_playlists(playlist_media, name, text):
         capture_output=True,
         check=True,
     )
-    assert [s["codec_type"] for s in json.loads(unguarded.stdout)["streams"]] == [
-        "audio"
-    ]
+    streams = json.loads(unguarded.stdout)["streams"]
+    assert [s["codec_type"] for s in streams] == ["audio"]
     with pytest.raises(Failure) as refused:
         prepare(playlist, DIGEST, None, None, None)
     assert refused.value.code == 2
+    monkeypatch.setattr(
+        "transcribe.media.default_track",
+        lambda _path: Track(streams[0]["index"], 0.0, 3.0),
+    )
     forged = Request(
         protocol=1, digest=DIGEST, kind="speech", audio_format="flac", pages=(1,)
     )
-    with pytest.raises(Failure):
+    with pytest.raises(
+        Failure, match="cannot decode the audio track"
+    ) as decode_refused:
         payload(playlist, forged, 1)
+    assert decode_refused.value.code == 2
 
 
 def test_path_that_looks_like_a_url_is_read_as_a_local_file(tmp_path, monkeypatch):
@@ -499,12 +506,13 @@ def test_png_with_embedded_pdf_magic_is_detected_as_image(tmp_path):
     assert near(decoded(payload(path, req, 1)), (8, 8), RED)
 
 
-def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path):
+def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path, monkeypatch):
     # CMYK JPEG
     cmyk = tmp_path / "cmyk.jpg"
     Image.new("CMYK", (20, 20), (0, 255, 255, 0)).save(cmyk, format="JPEG")
     req = prepare(cmyk, DIGEST, None, None, None)
-    assert decoded(payload(cmyk, req, 1)).size == (20, 20)
+    cmyk_out = decoded(payload(cmyk, req, 1))
+    assert cmyk_out.size == (20, 20) and near(cmyk_out, (10, 10), RED)
 
     # Palette P with tRNS transparency
     pal = tmp_path / "pal.png"
@@ -555,6 +563,12 @@ def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path):
         payload(trunc, req_t, 1)
     assert err.value.code == 2
 
+    strip = tmp_path / "strip.png"
+    Image.new("RGB", (500, 1), RED).save(strip, format="PNG")
+    monkeypatch.setattr("transcribe.media.PIXELS", 100)
+    req_strip = prepare(strip, DIGEST, None, None, None)
+    assert decoded(payload(strip, req_strip, 1)).size == (224, 1)
+
 
 def test_select_and_fit_extreme_boundaries():
     from transcribe.media import fit, select
@@ -589,7 +603,6 @@ def test_probe_na_values_containers_cover_art_and_missing_ffmpeg(tmp_path, monke
     )
     assert parsed.format.duration is None and parsed.streams[0].start_time is None
 
-    # MP3 with embedded cover art (stream 0 video, stream 1 audio) & WebM/Opus & MP4/AAC
     wav = tone(tmp_path / "src.wav", 1.0, 44100, 2)
     cover = tmp_path / "cover.png"
     Image.new("RGB", (16, 16), RED).save(cover, format="PNG")

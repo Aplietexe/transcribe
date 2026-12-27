@@ -1,23 +1,17 @@
 import asyncio
-import hashlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
+from tests.reply_helpers import provenance, worker_reply
 from transcribe import cache as cache_mod
 from transcribe.billing import NotSubmitted, Router, TerminalFailure
-from transcribe.cache import Cache, Failed, Pending, read
+from transcribe.cache import Cache, Complete, Failed, Pending, read
 from transcribe.config import Workspace
 from transcribe.host import run
-from transcribe.model import (
-    APP,
-    Failure,
-    Layout,
-    Request,
-    Speech,
-)
+from transcribe.model import Failure, Layout, Request, Speech
 
 TODAY = datetime.now(UTC).date()
 PRIMARY = Workspace(
@@ -25,16 +19,6 @@ PRIMARY = Workspace(
 )
 ALT = Workspace(profile="alt", name="alt", verified_on=TODAY, grant=30, spend_limit=0)
 BOOK = Request(protocol=1, kind="pdf", pages=(1, 2), digest="a" * 64)
-
-
-def _prov(request: Request, data: bytes, *, app: str = APP) -> dict[str, str]:
-    return {
-        "app": app,
-        "settings": request.settings,
-        "revision": request.revision,
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "input_id": "in-1",
-    }
 
 
 class Peer:
@@ -75,33 +59,16 @@ class Peer:
         if self.fault == "terminal":
             raise TerminalFailure("worker timeout")
         if self.fault == "malformed":
-            return {"html": "cut short", "provenance": _prov(req, data)}
+            return {"html": "cut short", "provenance": provenance(req, data)}
         if self.fault == "worker_error":
             return {"error": "X" * 400}
-        if self.fault == "bad_provenance":
-            return {
-                "html": data.decode(),
-                "width": 4,
-                "height": 6,
-                "provenance": _prov(req, data, app="wrong-app"),
-            }
+        reply = worker_reply(req, data)
+        if self.fault in ("app", "settings", "revision", "sha256"):
+            wrong = "0" * 64 if self.fault == "sha256" else "wrong"
+            reply["provenance"] = {**provenance(req, data), self.fault: wrong}
         if self.fault == "missing_provenance":
-            return {"html": data.decode(), "width": 4, "height": 6}
-        if req.kind == "speech":
-            return {
-                "language": "es" if req.lang == "es" else "en",
-                "segments": [
-                    {"start": 0.0, "end": 1.0, "text": data.decode(), "words": []}
-                ],
-                "warnings": [],
-                "provenance": _prov(req, data),
-            }
-        return {
-            "html": data.decode(),
-            "width": 4,
-            "height": 6,
-            "provenance": _prov(req, data),
-        }
+            del reply["provenance"]
+        return reply
 
 
 async def payload(page: int) -> bytes:
@@ -124,7 +91,10 @@ def request(root: Path, peer: Peer, page=1, book=BOOK, accounts=None):
         ("malformed", 1),
         ("terminal", 1),
         ("worker_error", 1),
-        ("bad_provenance", 75),
+        ("app", 75),
+        ("settings", 75),
+        ("revision", 75),
+        ("sha256", 75),
         ("missing_provenance", 75),
     ],
 )
@@ -144,15 +114,7 @@ def test_resume(tmp_path, fault, code):
         assert request(tmp_path, peer, page=2).html == "marker-2"
     else:
         assert request(tmp_path, peer).html == "marker-1"
-        retryable = {
-            "reject",
-            "terminal",
-            "malformed",
-            "worker_error",
-            "bad_provenance",
-            "missing_provenance",
-        }
-        assert len(peer.uploads) == (2 if fault in retryable else 1)
+        assert len(peer.uploads) == (1 if fault == "fetch" else 2)
         assert request(tmp_path, peer, accounts=[]).html == "marker-1"
         if fault == "fetch":
             assert peer.fetched == ["fc-1", "fc-1"]
@@ -163,7 +125,8 @@ def test_resume(tmp_path, fault, code):
 )
 def test_refusal_before_media(tmp_path, reason, code):
     peer = Peer()
-    peer.fault = reason
+    if reason == "identity":
+        peer.fault = "identity"
     if reason == "low":
         peer.credits = Decimal("0.01")
     workspace = (
@@ -172,10 +135,19 @@ def test_refusal_before_media(tmp_path, reason, code):
         else PRIMARY.model_copy(update={"verified_on": TODAY - timedelta(days=31)})
     )
     book = BOOK if reason != "scope" else BOOK.model_copy(update={"scope": ("alt",)})
+
+    async def forbid_media(page: int) -> bytes:
+        pytest.fail(f"media requested for page {page} before refusal")
+
     with pytest.raises(Failure) as err:
-        request(tmp_path, peer, book=book, accounts=[workspace])
+        asyncio.run(
+            Cache(tmp_path, Router([workspace], peer.connect)).recognize(
+                book, 1, forbid_media
+            )
+        )
     assert err.value.code == code
     assert peer.uploads == []
+    assert list(tmp_path.rglob("*.json")) == []
     peer.fault = ""
     peer.credits = Decimal(10)
     assert request(tmp_path, peer).html == "marker-1"
@@ -237,9 +209,13 @@ def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_
                         await page1_release.wait()
                     elif page in (2, 3, 4):
                         await release_2_to_4.wait()
-                    res = await super().fetch(handle)
+                    return await super().fetch(handle)
                 finally:
                     active -= 1
+
+        class ObservedCache(Cache):
+            async def recognize(self, request, page, media):
+                res = await super().recognize(request, page, media)
                 if page in (2, 3, 4):
                     finished_2_to_4.add(page)
                     if finished_2_to_4 == {2, 3, 4}:
@@ -248,6 +224,7 @@ def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_
 
         class Collector:
             async def media(self, page):
+                assert page <= len(emitted) + 4
                 return await payload(page)
 
             async def emit(self, done):
@@ -256,18 +233,23 @@ def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_
         peer = GatedPeer()
         task = asyncio.create_task(
             run(
-                ten_pages, Cache(tmp_path, Router([PRIMARY], peer.connect)), Collector()
+                ten_pages,
+                ObservedCache(tmp_path, Router([PRIMARY], peer.connect)),
+                Collector(),
             )
         )
         await asyncio.wait_for(four_active.wait(), 5)
         assert len(peer.uploads) == 4
         release_2_to_4.set()
         await asyncio.wait_for(pages_2_to_4_done.wait(), 5)
-        # Pages 2-4 are already committed on disk before page 1 emits!
-        await asyncio.sleep(0.05)
         for p in (2, 3, 4):
             key = ten_pages.key(p)
-            assert read(tmp_path / key[:2] / f"{key}.json", key) is not None
+            entry = read(tmp_path / key[:2] / f"{key}.json", key)
+            assert isinstance(entry, Complete) and entry.result == Layout(
+                html=f"marker-{p}", width=4, height=6
+            )
+        key1 = ten_pages.key(1)
+        assert isinstance(read(tmp_path / key1[:2] / f"{key1}.json", key1), Pending)
         assert emitted == []
         assert len(peer.uploads) == 4
         page1_release.set()
@@ -358,7 +340,7 @@ def test_speech_validation_rejects_bad_worker_results_in_cache(tmp_path):
 
             async def fetch(self, handle):
                 req, data = self.calls[handle]
-                return dict(self.payload, provenance=_prov(req, data))
+                return dict(self.payload, provenance=provenance(req, data))
 
         peer = BadSpeechPeer()
         with pytest.raises(Failure, match="invalid worker result"):
