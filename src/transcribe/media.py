@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Annotated, NamedTuple
 
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageMath, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
 
 from transcribe import LANGUAGES
@@ -130,6 +130,8 @@ def prepare(
         return
     with path.open("rb") as source:
         head = source.read(1024)
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise Failure("cannot decode the PNG image header", 2)
     if b"%PDF-" in head:
         if lang is not None:
             raise Failure(LANG_ONLY, 2)
@@ -191,44 +193,64 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
     return tuple(sorted(chosen))
 
 
-def is_image(path: Path) -> bool:
+@contextmanager
+def open_image(path: Path) -> Generator[Image.Image]:
     try:
         with Image.open(path, formats=IMAGES) as image:
+            yield image
+    except UnidentifiedImageError:
+        raise
+    except Image.DecompressionBombError:
+        raise Failure("the image is too large to decode safely", 2) from None
+    except (OSError, ValueError) as error:
+        if isinstance(error, OSError) and error.errno is not None:
+            raise
+        raise Failure(f"cannot decode the image: {error}", 2) from None
+
+
+def is_image(path: Path) -> bool:
+    try:
+        with open_image(path) as image:
             frames = 1 if image.format == "MPO" else getattr(image, "n_frames", 1)
     except UnidentifiedImageError:
         return False
-    except Image.DecompressionBombError:
-        raise Failure("the image is too large to decode safely", 2) from None
     if frames > 1:
         raise Failure(f"the image has {frames} frames: convert it to PDF first", 2)
     return True
 
 
 def load_image(path: Path) -> Image.Image:
-    try:
-        with Image.open(path, formats=IMAGES) as image:
-            scale = fit(image.width, image.height)
-            image.thumbnail(
-                (
-                    max(1, round(image.width * scale)),
-                    max(1, round(image.height * scale)),
-                )
+    with open_image(path) as image:
+        picture = image
+        unsigned = (
+            image.mode == "I"
+            and image.format == "TIFF"
+            and image.getexif().get(ExifTags.Base.SampleFormat, 1) == 1
+        )
+        if unsigned:
+            # Pillow stores uint32 as signed. Flip the sign bit before interpolation.
+            picture = ImageMath.lambda_eval(
+                lambda args: args["scan"] ^ -(2**31), scan=image
             )
-            ImageOps.exif_transpose(image, in_place=True)
-            picture: Image.Image = image
-    except (OSError, ValueError, Image.DecompressionBombError) as error:
-        raise Failure(f"cannot decode the image: {error}", 2) from None
-    if picture.mode == "F":
+        scale = fit(*picture.size)
+        width, height = (max(1, round(side * scale)) for side in picture.size)
+        if width >= height:
+            width = min(width, PIXELS // height)
+        else:
+            height = min(height, PIXELS // width)
+        picture.thumbnail((width, height))
+        ImageOps.exif_transpose(picture, in_place=True)
+    if picture.mode in ("F", "I"):
         lo, hi = picture.getextrema()
         if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
-            if hi <= 1.0 and lo >= 0.0:
-                picture = picture.point(lambda v: v * 255.0).convert("L")
-            elif hi > lo:
+            if picture.mode == "F" and 0 <= lo <= hi <= 1:
+                lo, hi = 0, 1
+            elif unsigned and lo == hi:
+                lo, hi = -(2**31), 2**31 - 1
+            if hi > lo:
                 span = hi - lo
                 picture = picture.point(lambda v: (v - lo) * 255.0 / span).convert("L")
-            else:
-                picture = picture.convert("L")
-    elif picture.mode.startswith("I"):
+    if picture.mode.startswith("I"):
         picture = picture.convert("I").point(lambda v: v * (1 / 256)).convert("L")
     if picture.has_transparency_data:
         white = Image.new("RGBA", picture.size, "white")
