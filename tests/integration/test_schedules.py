@@ -138,6 +138,8 @@ def test_sibling_cancel_during_submit_lets_waiting_caller_recover_without_resubm
             return Peer("B")
 
         class CallerA:
+            page_two: asyncio.Task[object] | None = None
+
             async def media(self, page):
                 if page == 2:
                     self.page_two = asyncio.current_task()

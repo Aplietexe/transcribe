@@ -102,15 +102,13 @@ def installed_envs(tmp_path_factory):
     client = install_venv("client-install", str(wheel))
     host = install_venv("host-install", f"{wheel}[host]")
     subprocess.run([host / "bin/python", "-I", "-c", "import modal"], check=True)
-    subprocess.run(
-        [
-            client / "bin/python",
-            "-I",
-            "-c",
-            "import importlib.util; assert importlib.util.find_spec('modal') is None",
-        ],
-        check=True,
+    missing = subprocess.run(
+        [client / "bin/python", "-I", "-c", "import modal"],
+        capture_output=True,
+        check=False,
     )
+    assert missing.returncode != 0
+    assert b"ModuleNotFoundError: No module named 'modal'" in missing.stderr
     return {
         "client": client / "bin/transcribe",
         "host_cli": host / "bin/transcribe",

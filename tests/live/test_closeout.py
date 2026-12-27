@@ -84,6 +84,7 @@ def test_live_worker_provenance_contract(live_settings):
             async def connect(route):
                 return await ModalAccount.connect(route, stack)
 
+            router = Router([workspace], connect)
             for data, kind, revision, expected_settings in (
                 (png, "image", OCR, OCR_SETTINGS),
                 (pcm, "speech", ASR, SPEECH_SETTINGS),
@@ -97,7 +98,7 @@ def test_live_worker_provenance_contract(live_settings):
                     lang="en" if kind == "speech" else "auto",
                     duration=1.0 if kind == "speech" else 0.0,
                 )
-                _, account = await Router([workspace], connect).choose(req)
+                _, account = await router.choose(req)
                 raw = await account.fetch(await account.submit(req, data))
                 assert isinstance(raw, dict)
                 provenance = Provenance.model_validate(raw["provenance"])

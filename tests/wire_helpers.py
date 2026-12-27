@@ -54,6 +54,7 @@ def host_wire_session(
 ) -> Generator[tuple[IO[bytes], IO[bytes]]]:
     with subprocess.Popen(
         cmd,
+        bufsize=0,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

@@ -224,6 +224,7 @@ def test_sliding_window_cap_out_of_order_commit_and_stop_on_sibling_failure(tmp_
 
         class Collector:
             async def media(self, page):
+                assert page <= len(emitted) + 4
                 return await payload(page)
 
             async def emit(self, done):
