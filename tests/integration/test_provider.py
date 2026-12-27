@@ -421,14 +421,21 @@ def test_local_deserialization_execution_error_is_not_terminal():
 
 
 @pytest.mark.parametrize(
-    "change,code", [("expired", 77), ("depleted", 75), ("charged", 77), ("funded", 0)]
+    "change,code,reads",
+    [
+        ("expired", 77, 1),
+        ("depleted", 75, 2),
+        ("charged", 77, 2),
+        ("funded", 0, 2),
+        ("fast", 0, 1),
+    ],
 )
-def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
+def test_dispatch_after_worker_lookup(tmp_path, monkeypatch, change, code, reads):
     with FakeModalServer(tmp_path) as srv:
         srv.configure_in_process(monkeypatch, tmp_path)
         route = _route().model_copy(update={"verified_on": TODAY - timedelta(days=30)})
-        req = Request(protocol=1, digest="b" * 64, kind="pdf", pages=(1, 2, 3, 4))
-        prepared = asyncio.Barrier(len(req.pages))
+        req = Request(protocol=1, digest="b" * 64, kind="pdf", pages=(1, 2, 3, 4, 5))
+        prepared = asyncio.Barrier(4)
 
         def today():
             if change == "expired" and srv.service.class_lookups:
@@ -436,11 +443,13 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
             return TODAY
 
         def clock():
-            if change != "expired" and srv.service.class_lookups:
+            if change not in ("expired", "fast") and srv.service.class_lookups:
                 return 60.0
             return 0.0
 
         async def media(page):
+            if page == 5:
+                return bytes([page])
             assert srv.service.billing_reads == ["owner"]
             if change == "depleted":
                 srv.service.workspaces["owner"].adjustments["Credits"] = "-30"
@@ -458,14 +467,19 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
                     clock=clock,
                 )
                 cache = Cache(tmp_path, router)
-                return await asyncio.gather(
-                    *(cache.recognize(req, page, media) for page in req.pages),
+                results = await asyncio.gather(
+                    *(cache.recognize(req, page, media) for page in req.pages[:4]),
                     return_exceptions=True,
                 )
+                assert srv.service.billing_reads == ["owner"] * reads
+                if not code:
+                    assert srv.service.submit_attempts == len(srv.service.accepted) == 4
+                    await cache.recognize(req, 5, media)
+                return results
 
         results = asyncio.run(recognize())
         if code:
-            for page, result in zip(req.pages, results, strict=True):
+            for page, result in zip(req.pages[:4], results, strict=True):
                 assert isinstance(result, Failure) and result.code == code
                 key = req.key(page)
                 entry = json.loads((tmp_path / key[:2] / f"{key}.json").read_bytes())
@@ -473,10 +487,9 @@ def test_dispatch_after_slow_worker_lookup(tmp_path, monkeypatch, change, code):
             assert not srv.service.submit_attempts and not srv.service.accepted
         else:
             assert not any(isinstance(result, BaseException) for result in results)
-            assert srv.service.submit_attempts == len(srv.service.accepted) == 4
+            assert srv.service.submit_attempts == len(srv.service.accepted) == 5
+            assert srv.service.billing_reads == ["owner"] * (reads + 1)
         assert srv.service.class_lookups == ["OCR"]
-        if change != "expired":
-            assert srv.service.billing_reads == ["owner", "owner"]
 
 
 def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retries):

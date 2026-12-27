@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from transcribe.billing import Router, balance, required, verified
+from transcribe.billing import NotSubmitted, Router, balance, required, verified
 from transcribe.config import Workspace
 from transcribe.model import Failure, Request
 
@@ -162,22 +162,39 @@ def test_router_failover_pinning_and_clock():
 
         accounts["alt"].credit = Decimal("1.55")
         assert (await router.choose(req))[0] == "alt"
+        narrow = req.model_copy(update={"scope": ("owner",)})
+        with pytest.raises(NotSubmitted) as err:
+            await router.submit(narrow, b"out-of-scope")
+        assert err.value.code == 77
+
+        accounts["alt"].credit = Decimal("1.54")
+        now[0] += 60
+        with pytest.raises(NotSubmitted) as err:
+            await router.submit(req, b"late")
+        assert err.value.code == 75
+        assert accounts["owner"].checks == 1
 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("delay,code", [("midnight", 77), ("timeout", 75)])
-def test_approval_can_expire_during_billing(delay, code):
+@pytest.mark.parametrize(
+    "change,code", [("midnight", 77), ("timeout", 75), ("stopped", 1)]
+)
+def test_refusal_during_billing_refresh(change, code):
     today = TODAY
     now = 0.0
 
     class SlowAccount(StubAccount):
         async def remaining(self):
             nonlocal now, today
-            if delay == "midnight":
+            if not self.checks:
+                return await super().remaining()
+            if change == "midnight":
                 today += timedelta(days=1)
-            else:
+            elif change == "timeout":
                 now += 60
+            else:
+                router.stop(2, Failure("rejected request", 1))
             return await super().remaining()
 
     async def connect(w):
@@ -186,10 +203,17 @@ def test_approval_can_expire_during_billing(delay, code):
     router = Router(
         [_ws("owner", days_old=30)], connect, today=lambda: today, clock=lambda: now
     )
-    req = Request(protocol=1, digest="a" * 64, kind="image", pages=(1,))
-    with pytest.raises(Failure) as err:
-        asyncio.run(router.choose(req))
-    assert err.value.code == code
+    req = Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1, 2))
+
+    async def scenario():
+        nonlocal now
+        await router.choose(req)
+        now += 60
+        with pytest.raises(Failure) as err:
+            await router.choose(req)
+        assert err.value.code == code
+
+    asyncio.run(scenario())
 
 
 def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
@@ -233,6 +257,9 @@ def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
         )
         name, acct = await r2.choose(req, recover="second")
         assert name == "second" and acct is accounts["second"]
+        with pytest.raises(NotSubmitted) as err:
+            await r2.submit(req, b"unauthorized")
+        assert err.value.code == 77
         assert accounts["second"].checks == 0
 
         # Recovery refused cleanly if scope excludes or workspace removed
