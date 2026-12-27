@@ -175,6 +175,14 @@ def test_image_markdown_has_no_page_heading():
     assert render(PHOTO, 1, layout(BLANK, [TRUNCATED]), False) == f"> [{TRUNCATED}]\n"
 
 
+def test_table_preserves_less_than_signs_in_unspaced_math():
+    table = r"<table><tr><td><math>\alpha<b</math></td></tr></table>"
+    assert (
+        markdown(f'<div data-label="Table">{table}</div>')
+        == r"<table><tr><td>$\alpha&lt;b$</td></tr></table>"
+    )
+
+
 @settings(deadline=None)
 @given(
     st.lists(
@@ -293,19 +301,22 @@ def test_both_modes_place_each_segment_and_word_at_offset_plus_start(parts, offs
         json.loads(line) for line in render(request, 1, result, True).splitlines()
     ]
     assert len(lines) == len(records) == len(parts)
-    for line, record, (start, _, words) in zip(lines, records, parts):
-        assert abs(record["start"] - (start + offset)) <= 0.0005
-        assert len(record["words"]) == len(words)
-        for w in record["words"]:
-            assert w["start"] <= w["end"]
-            assert w["start"] >= record["start"] - 0.001
+    for line, record, segment in zip(lines, records, built, strict=True):
+        assert record["start"] == round(segment.start + offset, 3)
+        assert record["end"] == round(segment.end + offset, 3)
+        for w, orig in zip(record["words"], segment.words, strict=True):
+            assert w["word"] == orig.word
+            assert w["start"] == round(orig.start + offset, 3)
+            assert w["end"] == round(orig.end + offset, 3)
+            assert record["start"] <= w["start"] <= w["end"]
         stamp = re.fullmatch(r"\[(\d{2,}):(\d{2}):(\d{2})\] (.*)", line)
-        assert stamp is not None and stamp[4] == record["text"] == " ".join(words)
+        assert stamp is not None and stamp[4] == record["text"] == segment.text
         seconds = int(stamp[1]) * 3600 + int(stamp[2]) * 60 + int(stamp[3])
         assert seconds <= record["start"] < seconds + 1
 
 
 def test_silent_auto_recording_has_no_invented_language_or_segment():
     silence = Speech(language=None, segments=[], warnings=["no speech detected"])
+    assert silence.segments == []
     for structured in (True, False):
         assert render(LECTURE, 1, silence, structured) == ""

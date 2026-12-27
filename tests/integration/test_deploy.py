@@ -1,95 +1,179 @@
 """Offline integration tests for scripts/deploy.py against the loopback Modal gRPC fake."""
 
-import importlib.util
+import os
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 
+from scripts import deploy
 from tests.fakes.modal_grpc import FakeModalServer
-from transcribe.model import Failure
+from tests.wire_helpers import write_workspace_config
+from transcribe.model import APP, Failure
 
 DEPLOY_SCRIPT = Path(__file__).resolve().parents[2] / "scripts/deploy.py"
+REPO_ROOT = DEPLOY_SCRIPT.parents[1]
 
 
-def _load_deploy():
-    spec = importlib.util.spec_from_file_location("transcribe_deploy", DEPLOY_SCRIPT)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _write_config(home: Path, *, verified_on: str, name: str = "owner") -> None:
-    cfg = home / ".config/transcribe"
-    cfg.mkdir(parents=True, exist_ok=True)
-    (cfg / "config.toml").write_text(
-        f'[[workspace]]\nprofile = "primary"\nname = "{name}"\n'
-        f"verified_on = {verified_on}\ngrant = 30\nspend_limit = 0\n"
-    )
+def poisoned_env(tmp_path: Path) -> dict[str, str]:
+    return {
+        "MODAL_TOKEN_ID": "ak-poison",
+        "MODAL_TOKEN_SECRET": "as-poison",
+        "MODAL_SERVER_URL": "http://127.0.0.1:1",
+        "MODAL_PROFILE": "wrong",
+        "MODAL_CONFIG_PATH": str(tmp_path / "missing.modal.toml"),
+    }
 
 
 def test_deploy_check_and_deploy_commands(tmp_path, monkeypatch):
-    deploy = _load_deploy()
-    today = datetime.now(UTC).date()
+    import modal.config
+
     home = tmp_path / "home"
-    home.mkdir()
-    _write_config(home, verified_on=str(today))
+    config = home / ".config"
+    write_workspace_config(config)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    poison = poisoned_env(tmp_path)
 
-    ran: list[list[str]] = []
+    def check_environment(*args, **kwargs):
+        assert os.environ["MODAL_PROFILE"] == "primary"
+        assert not (poison.keys() - {"MODAL_PROFILE"}) & os.environ.keys()
 
-    def fake_run(cmd, **kwargs):
-        ran.append([str(c) for c in cmd])
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-
+    run = Mock(side_effect=check_environment)
+    monkeypatch.setattr(subprocess, "run", run)
     with FakeModalServer(tmp_path) as srv:
-        srv.write_modal_toml(home)
-        monkeypatch.setenv("HOME", str(home))
-        # Note: deploy.main() strips MODAL_* env vars, so modal reads server_url from $HOME/.modal.toml;
-        # reset modal's cached user config so in-process test uses tmp_path's .modal.toml.
-        import modal.config
-
-        monkeypatch.setattr(modal.config, "user_config_path", str(home / ".modal.toml"))
+        srv.configure_in_process(monkeypatch, home)
+        for key in tuple(os.environ):
+            if key.startswith("MODAL_"):
+                monkeypatch.delenv(key)
         monkeypatch.setattr(
             modal.config, "_user_config", modal.config._read_user_config()
         )
         monkeypatch.setattr(modal.config, "_profile", "primary")
 
-        # 1. --check succeeds with >= $2 credit and invokes zero subprocesses
+        for key, value in poison.items():
+            monkeypatch.setenv(key, value)
         deploy.main(["primary", "--check"])
-        assert ran == []
+        check_environment()
+        run.assert_not_called()
 
-        # 2. Full deploy runs uv lock --check on both workers and modal deploy with custom --app
-        deploy.main(["primary", "--app", "transcribe-rc1"])
-        assert len(ran) == 3
-        assert ran[0][:3] == ["uv", "lock", "--check"] and ran[0][-1].endswith(
-            "workers/ocr"
-        )
-        assert ran[1][:3] == ["uv", "lock", "--check"] and ran[1][-1].endswith(
-            "workers/speech"
-        )
-        assert "--profile" in ran[2] and "primary" in ran[2]
-        assert "--env" in ran[2] and "main" in ran[2]
-        assert "--name" in ran[2] and "transcribe-rc1" in ran[2]
+        locks = [
+            call(
+                ["uv", "lock", "--check", "--project", REPO_ROOT / "workers" / worker],
+                check=True,
+            )
+            for worker in ("ocr", "speech")
+        ]
+        for args, app in [(["--app", "transcribe-rc1"], "transcribe-rc1"), ([], APP)]:
+            run.reset_mock()
+            for key, value in poison.items():
+                monkeypatch.setenv(key, value)
+            deploy.main(["primary", *args])
+            assert run.call_args_list == [
+                *locks,
+                call(
+                    [
+                        sys.executable,
+                        "-m",
+                        "modal",
+                        "deploy",
+                        "--profile",
+                        "primary",
+                        "--env",
+                        "main",
+                        "--name",
+                        app,
+                        "workers/app.py",
+                    ],
+                    cwd=REPO_ROOT,
+                    check=True,
+                ),
+            ]
 
-        # 3. Credit < $2 fails with exit 75 before any subprocess
-        ran.clear()
+        run.reset_mock()
+        run.side_effect = subprocess.CalledProcessError(1, "uv lock")
+        with pytest.raises(subprocess.CalledProcessError):
+            deploy.main(["primary"])
+        assert run.call_args_list == locks[:1]
+
+        run.reset_mock()
         srv.set_credit("owner", Decimal("1.99"))
         with pytest.raises(Failure, match="headroom") as err:
             deploy.main(["primary"])
-        assert err.value.code == 75 and ran == []
-        srv.set_credit("owner", Decimal("25.00"))
+        assert err.value.code == 75
+        run.assert_not_called()
 
-        # 4. Expired enrollment or unknown profile fails with exit 77 before connecting
-        _write_config(home, verified_on=str(today - timedelta(days=31)))
-        with pytest.raises(Failure, match="spend limit") as err:
-            deploy.main(["primary", "--check"])
-        assert err.value.code == 77
-        with pytest.raises(Failure, match="spend limit") as err:
-            deploy.main(["unknown", "--check"])
-        assert err.value.code == 77
+        expired = datetime.now(UTC).date() - timedelta(days=31)
+        write_workspace_config(config, verified_on=str(expired))
+        lookups = list(srv.service.lookups)
+        billing = list(srv.service.billing_reads)
+        for profile in ("primary", "unknown"):
+            for flags in ([], ["--check"]):
+                with pytest.raises(Failure, match="spend limit") as err:
+                    deploy.main([profile, *flags])
+                assert err.value.code == 77
+        assert srv.service.lookups == lookups
+        assert srv.service.billing_reads == billing
+        run.assert_not_called()
+
+
+def test_deploy_subprocess_scrubs_env_and_exits_with_failure_codes(tmp_path):
+    today = datetime.now(UTC).date()
+    home = tmp_path / "home"
+    write_workspace_config(home / ".config")
+
+    with FakeModalServer(tmp_path) as srv:
+        modal_toml = home / ".modal.toml"
+        modal_toml.write_text(
+            '[wrong]\ntoken_id = "ak-wrong"\ntoken_secret = "as-wrong"\n'
+            'server_url = "http://127.0.0.1:1"\nactive = true\n\n'
+            '[primary]\ntoken_id = "ak-owner"\ntoken_secret = "as-owner"\n'
+            f'server_url = "{srv.server_url}"\n',
+            encoding="utf-8",
+        )
+        modal_toml.chmod(0o600)
+
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "PATH": os.environ["PATH"],
+            **poisoned_env(tmp_path),
+        }
+
+        def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(DEPLOY_SCRIPT), *args],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+
+        srv.set_credit("owner", Decimal("2.00"))
+        ok = run_cli("primary", "--check")
+        assert ok.returncode == 0, ok.stderr
+        assert "owner has $2.00 in estimated Starter credit" in ok.stdout
+        assert ok.stderr == ""
+
+        srv.set_credit("owner", Decimal("1.99"))
+        low = run_cli("primary", "--check")
+        assert low.returncode == 75
+        assert "headroom" in low.stderr
+
+        write_workspace_config(
+            home / ".config", verified_on=str(today - timedelta(days=31))
+        )
+        lookups_before = len(srv.service.lookups)
+        billing_before = len(srv.service.billing_reads)
+        expired = run_cli("primary", "--check")
+        assert expired.returncode == 77
+        assert "spend limit" in expired.stderr
+        unknown = run_cli("unknown", "--check")
+        assert unknown.returncode == 77
+        assert "spend limit" in unknown.stderr
+        assert len(srv.service.lookups) == lookups_before
+        assert len(srv.service.billing_reads) == billing_before
