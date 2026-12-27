@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
-from .billing import Account, NotSubmitted, Router, TerminalFailure
+from .billing import NotSubmitted, Router, TerminalFailure
 from .model import (
     APP,
     Digest,
@@ -149,13 +149,23 @@ async def claim(
 
 
 async def submit(
-    path: Path, pending: Pending, account: Account, request: Request, data: bytes
+    path: Path,
+    pending: Pending,
+    router: Router,
+    request: Request,
+    page: int,
+    data: bytes,
 ) -> Pending:
+    if router.stopped:
+        raise router.stopped
     publish(path, pending)
     try:
-        async with asyncio.timeout(300 + len(data) / 262144):
-            call = await account.submit(request, data)
+        call = await router.submit(request, data)
     except NotSubmitted as exc:
+        if exc is router.stopped:
+            path.unlink()
+            raise
+        router.stop(page, exc)
         record_failure(path, pending.key, exc)
         raise
     except Exception as exc:
@@ -224,7 +234,6 @@ class Cache:
         self.transfer = transfer
         self.root = root
         self.router = router
-        self.stopped: Failure | None = None
 
     async def recognize(
         self, request: Request, page: int, media: Callable[[int], Awaitable[bytes]]
@@ -245,25 +254,20 @@ class Cache:
             if isinstance(entry, Failed):
                 if entry != hit:
                     raise Failure(entry.message, entry.code)
+                hand_off_failure(slot, entry)
                 entry = None
             if entry is None:
-                if isinstance(hit, Failed):
-                    hand_off_failure(slot, hit)
-                if self.stopped:
-                    raise self.stopped
                 try:
                     name, account = await self.router.choose(request)
                     data = await media(page)
                     await turn.aclose()
-                    if self.stopped:
-                        raise self.stopped
                     pending = Pending(
                         key=key,
                         workspace=name,
                         payload=hashlib.sha256(data).hexdigest(),
                     )
                     saving = asyncio.create_task(
-                        submit(path, pending, account, request, data)
+                        submit(path, pending, self.router, request, page, data)
                     )
                     del data
                     try:
@@ -275,10 +279,7 @@ class Cache:
                                 await asyncio.shield(drain)
                         raise
                 except Failure as exc:
-                    if self.stopped is None:
-                        self.stopped = Failure(
-                            f"submission stopped by unit {page}: {exc}", exc.code
-                        )
+                    self.router.stop(page, exc)
                     raise
             else:
                 await turn.aclose()

@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from transcribe.billing import Router, balance, required, verified
+from transcribe.billing import NotSubmitted, Router, balance, required, verified
 from transcribe.config import Workspace
 from transcribe.model import Failure, Request
 
@@ -49,82 +49,36 @@ def test_billing_anomalies(credits, billed, plan_cost):
     assert err.value.code == 77
 
 
-def test_unknown_summary():
+def test_missing_credits():
     with pytest.raises(Failure) as err:
-        balance(Decimal(0), {"credits": Decimal(-2)})
+        balance(Decimal(0), {"credits": Decimal(-2), "Plan Cost": Decimal(0)})
     assert err.value.code == 77
 
 
 @pytest.mark.parametrize(
-    "req,expected",
+    "kind,pages,duration,expected",
     [
-        (Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1,)), Decimal("1.10")),
-        (
-            Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1, 2, 3)),
-            Decimal("1.40"),
-        ),
-        (
-            Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1, 2, 3, 4)),
-            Decimal("1.55"),
-        ),
-        (
-            Request(
-                protocol=1, digest="a" * 64, kind="pdf", pages=tuple(range(1, 501))
-            ),
-            Decimal("1.55"),
-        ),
-        (
-            Request(protocol=1, digest="a" * 64, kind="image", pages=(1,)),
-            Decimal("1.10"),
-        ),
-        (
-            Request(
-                protocol=1,
-                digest="a" * 64,
-                kind="speech",
-                audio_format="flac",
-                pages=(1,),
-                duration=0.0,
-            ),
-            Decimal("1.10"),
-        ),
-        (
-            Request(
-                protocol=1,
-                digest="a" * 64,
-                kind="speech",
-                audio_format="flac",
-                pages=(1,),
-                duration=299.9,
-            ),
-            Decimal("1.10"),
-        ),
-        (
-            Request(
-                protocol=1,
-                digest="a" * 64,
-                kind="speech",
-                audio_format="flac",
-                pages=(1,),
-                duration=300.0,
-            ),
-            Decimal("1.10"),
-        ),
-        (
-            Request(
-                protocol=1,
-                digest="a" * 64,
-                kind="speech",
-                audio_format="flac",
-                pages=(1,),
-                duration=3600.9,
-            ),
-            Decimal("2.75"),
-        ),
+        ("pdf", 1, 0, "1.10"),
+        ("pdf", 3, 0, "1.40"),
+        ("pdf", 4, 0, "1.55"),
+        ("pdf", 500, 0, "1.55"),
+        ("image", 1, 0, "1.10"),
+        ("speech", 1, 0, "1.10"),
+        ("speech", 1, 299.9, "1.10"),
+        ("speech", 1, 300, "1.10"),
+        ("speech", 1, 3600.9, "2.75"),
     ],
 )
-def test_required_headroom(req: Request, expected: Decimal):
-    assert required(req) == expected
+def test_required_headroom(kind, pages, duration, expected):
+    request = Request(
+        protocol=1,
+        digest="a" * 64,
+        kind=kind,
+        pages=tuple(range(1, pages + 1)),
+        duration=duration,
+        audio_format="flac" if kind == "speech" else None,
+    )
+    assert required(request) == Decimal(expected)
 
 
 @pytest.mark.parametrize(
@@ -164,7 +118,7 @@ def _ws(name: str, *, days_old: int = 0) -> Workspace:
     )
 
 
-def test_router_failover_pinning_clock_and_recovery():
+def test_router_failover_pinning_and_clock():
     now = [100.0]
     accounts = {
         "owner": StubAccount(Decimal("1.00")),
@@ -183,23 +137,21 @@ def test_router_failover_pinning_clock_and_recovery():
             today=lambda: TODAY,
             clock=lambda: now[0],
         )
-        # owner has $1.00 < $1.55 required -> fails over to alt and pins alt
         name, acct = await router.choose(req)
         assert name == "alt" and acct is accounts["alt"]
+        await router.submit(req, b"first")
         assert accounts["owner"].checks == 1 and accounts["alt"].checks == 1
 
-        # Calls 2 and 3 within 59.9s do not recheck billing
         now[0] = 159.9
-        assert (await router.choose(req))[0] == "alt"
-        assert (await router.choose(req))[0] == "alt"
+        for page in (b"second", b"third"):
+            assert (await router.choose(req))[0] == "alt"
+            await router.submit(req, page)
         assert accounts["alt"].checks == 1
 
-        # At 60.0s elapsed, forces recheck even though self.left > 0
         now[0] = 160.0
         assert (await router.choose(req))[0] == "alt"
         assert accounts["alt"].checks == 2
 
-        # Once pinned to alt, depleting alt does NOT switch back to owner even if owner now has credit
         accounts["owner"].credit = Decimal("25.00")
         accounts["alt"].credit = Decimal("1.54")
         now[0] = 220.0
@@ -208,9 +160,58 @@ def test_router_failover_pinning_clock_and_recovery():
         assert err.value.code == 75
         assert accounts["owner"].checks == 1
 
-        # Exact equality succeeds
         accounts["alt"].credit = Decimal("1.55")
         assert (await router.choose(req))[0] == "alt"
+        narrow = req.model_copy(update={"scope": ("owner",)})
+        with pytest.raises(NotSubmitted) as err:
+            await router.submit(narrow, b"out-of-scope")
+        assert err.value.code == 77
+
+        accounts["alt"].credit = Decimal("1.54")
+        now[0] += 60
+        with pytest.raises(NotSubmitted) as err:
+            await router.submit(req, b"late")
+        assert err.value.code == 75
+        assert accounts["owner"].checks == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "change,code", [("midnight", 77), ("timeout", 75), ("stopped", 1)]
+)
+def test_refusal_during_billing_refresh(change, code):
+    today = TODAY
+    now = 0.0
+
+    class SlowAccount(StubAccount):
+        async def remaining(self):
+            nonlocal now, today
+            if not self.checks:
+                return await super().remaining()
+            if change == "midnight":
+                today += timedelta(days=1)
+            elif change == "timeout":
+                now += 60
+            else:
+                router.stop(2, Failure("rejected request", 1))
+            return await super().remaining()
+
+    async def connect(w):
+        return SlowAccount(Decimal(30))
+
+    router = Router(
+        [_ws("owner", days_old=30)], connect, today=lambda: today, clock=lambda: now
+    )
+    req = Request(protocol=1, digest="a" * 64, kind="pdf", pages=(1, 2))
+
+    async def scenario():
+        nonlocal now
+        await router.choose(req)
+        now += 60
+        with pytest.raises(Failure) as err:
+            await router.choose(req)
+        assert err.value.code == code
 
     asyncio.run(scenario())
 
@@ -256,6 +257,9 @@ def test_router_mixed_error_precedence_and_recovery_on_second_workspace():
         )
         name, acct = await r2.choose(req, recover="second")
         assert name == "second" and acct is accounts["second"]
+        with pytest.raises(NotSubmitted) as err:
+            await r2.submit(req, b"unauthorized")
+        assert err.value.code == 77
         assert accounts["second"].checks == 0
 
         # Recovery refused cleanly if scope excludes or workspace removed

@@ -8,7 +8,13 @@ from pathlib import Path
 import modal
 from grpclib.exceptions import StreamTerminatedError
 
-from .billing import NotSubmitted, TerminalFailure, balance
+from .billing import (
+    AccountWithLookup,
+    NotSubmitted,
+    TerminalFailure,
+    balance,
+    submit_timeout,
+)
 from .config import Workspace
 from .model import APP, Failure, Request
 
@@ -91,7 +97,7 @@ CONNECT_TIMEOUT = 90
 BILLING_TIMEOUT = 60
 
 
-class ModalAccount:
+class ModalAccount(AccountWithLookup):
     def __init__(self, client: modal.Client, workspace: modal.Workspace, app_name: str):
         self.client = client
         self.workspace = workspace
@@ -168,10 +174,13 @@ class ModalAccount:
             raise NotSubmitted(
                 f"{self.app_name}/{name} unavailable in {self.workspace.name}", 75
             ) from e
+        if self.admit is not None:
+            await self.admit(request)
         try:
-            call = await worker().recognize.spawn.aio(
-                {"data": data, "lang": request.lang}
-            )
+            async with submit_timeout(data):
+                call = await worker().recognize.spawn.aio(
+                    {"data": data, "lang": request.lang}
+                )
         except Exception as e:
             if (
                 isinstance(e, modal.exception.NotFoundError)
