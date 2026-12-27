@@ -246,6 +246,7 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
     ("intro", "noise_edges"),
     [
         (1, ()),
+        (25, ()),
         (59, ()),
         (59.5, ()),
         (90, ()),
@@ -255,7 +256,10 @@ def test_incomplete_output_is_never_published(repeats, finish, error):
         (None, (60,)),
         (89, (60,)),
         (95, (60,)),
-        (598, range(60, 301, 30)),
+        (None, (21, 56)),
+        (95, (21, 56)),
+        (225, (221,)),
+        (598, (60, 260, 460)),
     ],
 )
 def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatch):
@@ -263,27 +267,39 @@ def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatc
     second = 2 * workers.SAMPLE_RATE
     pcm = bytearray(600 * second)
     for edge in noise_edges:
-        pcm[(edge - 1) * second : edge * second] = b"\x02" * second
+        pcm[(edge - 2) * second : edge * second] = b"\x02" * (2 * second)
     speech = b"\x01\x01" * (2 * workers.SAMPLE_RATE)
     if intro is not None:
         start = int(intro * second)
         pcm[start : start + len(speech)] = speech
     windows = []
 
+    class FrameScores:
+        def __init__(self, frames):
+            self.frames = bytearray(frames)
+
+        def __setitem__(self, region, value):
+            self.frames[region] = bytes([value]) * len(self.frames[region])
+
     def voice_activity(payload):
         assert payload["sample_rate"] == 16
         data = payload["waveform"].tobytes()
         windows.append(len(data) / second)
+        scores = Mock(data=FrameScores(data.replace(b"\x02", b"\x00")))
+        scores.sliding_window.closest_frame.side_effect = lambda t: int(t * second)
+        if data.startswith(b"\x02"):
+            scores.data.frames[:second] = b"\x01" * second
         if data.endswith(b"\x02"):
-            return [{"start": windows[-1] - 1, "end": windows[-1]}]
+            scores.data.frames[-second:] = b"\x01" * second
+        return scores
+
+    def merge_chunks(scores, size, *, onset, offset):
+        assert (size, onset, offset) == (30, 0.5, 0.363)
+        data = scores.data.frames
         start = data.find(b"\x01")
         if start == -1 or len(data) - start < second:
             return []
         return [{"start": start / second, "end": (data.rindex(b"\x01") + 1) / second}]
-
-    def merge_chunks(scores, size, *, onset, offset):
-        assert (size, onset, offset) == (30, 0.5, 0.363)
-        return scores
 
     vad = Mock(side_effect=voice_activity)
     vad.preprocess_audio.side_effect = lambda audio: audio
@@ -294,7 +310,7 @@ def test_language_uses_the_first_confirmed_speech(intro, noise_edges, monkeypatc
     handlers = workers.speech_handlers(asr, Mock(), memoryview)
     unit = {"data": bytes(pcm), "lang": "auto"}
     reply = workers.hear(unit, *handlers, {})
-    assert max(windows) <= 270
+    assert max(windows) <= 240
     if intro is None:
         assert reply["language"] is None
         asr.detect_language.assert_not_called()

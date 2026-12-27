@@ -77,7 +77,7 @@ SAMPLE_RATE = 16000
 CHUNK_SECONDS = 30
 DETECT_INITIAL_SECONDS = 60
 DETECT_WINDOW_SECONDS = 240
-DETECT_OVERLAP_SECONDS = 5
+VAD_CONTEXT_SECONDS = 5
 
 HERE = Path(__file__).resolve().parent
 OCR_DIR = Path("/models/chandra-ocr-2")
@@ -206,10 +206,14 @@ def read_pages(units: list, prepare, generate, looping, context: dict) -> list[d
 def speech_handlers(asr, whisperx, samples):
     vad = asr.vad_model
 
-    def first_chunk(audio):
+    def first_chunk(audio, *, has_prefix):
         scores = vad(
             {"waveform": vad.preprocess_audio(audio), "sample_rate": SAMPLE_RATE}
         )
+        if has_prefix:
+            # PyAnnote uses five seconds of context. A cut sound can look like speech.
+            first = scores.sliding_window.closest_frame(VAD_CONTEXT_SECONDS)
+            scores.data[:first] = 0
         chunks = vad.merge_chunks(
             scores,
             CHUNK_SECONDS,
@@ -227,23 +231,19 @@ def speech_handlers(asr, whisperx, samples):
         view = memoryview(pcm).cast("h")
         offset = 0
         stop = DETECT_INITIAL_SECONDS * SAMPLE_RATE
-        chunk_size = CHUNK_SECONDS * SAMPLE_RATE
-        window_size = DETECT_WINDOW_SECONDS * SAMPLE_RATE
+        context = VAD_CONTEXT_SECONDS * SAMPLE_RATE
+        lookahead = CHUNK_SECONDS * SAMPLE_RATE + context
         while offset < len(view):
             audio = samples(view[offset:stop])
-            chunk = first_chunk(audio)
+            chunk = first_chunk(audio, has_prefix=offset > 0)
             if chunk:
                 start, end = chunk
-                if stop >= len(view) or start + chunk_size <= len(audio):
+                if stop >= len(view) or start + lookahead <= len(audio):
                     return asr.detect_language(audio[start:end])
-                # PyAnnote can retract an edge hit when it sees the next samples.
-                offset = max(offset, stop - window_size)
-                stop += chunk_size
-                continue
             if stop >= len(view):
                 break
-            offset = stop - DETECT_OVERLAP_SECONDS * SAMPLE_RATE
-            stop = offset + window_size
+            offset = stop - lookahead - context
+            stop = offset + DETECT_WINDOW_SECONDS * SAMPLE_RATE
         return None
 
     @cache
