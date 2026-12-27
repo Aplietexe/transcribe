@@ -250,19 +250,25 @@ def test_integer_tiff_keeps_distinct_tones(tmp_path, tones):
         assert near(image, (x, 0), (gray, gray, gray))
 
 
-def test_unsigned_tiff_keeps_tones_in_order_across_the_sign_bit(tmp_path):
+@pytest.mark.parametrize(
+    ("tones", "expected"),
+    [
+        ((0, 2**31 - 1, -1), (0, 127, 255)),
+        ((65535,) * 3, (255,) * 3),
+        ((-1,) * 3, (255,) * 3),
+    ],
+)
+def test_unsigned_tiff_keeps_tone_order_and_blank_pages(tmp_path, tones, expected):
     path = tmp_path / "unsigned.tif"
     scan = Image.new("I", (3, 1))
-    scan.putdata((0, 2**31 - 1, -1))
+    scan.putdata(tones)
     scan.save(path)
     # Pillow writes signed samples. Change only the TIFF SampleFormat tag.
     signed = struct.pack("<HHII", 339, 3, 1, 2)
     unsigned = struct.pack("<HHII", 339, 3, 1, 1)
     path.write_bytes(path.read_bytes().replace(signed, unsigned))
     image = decoded(load(path)[1])
-    assert near(image, (0, 0), (0, 0, 0))
-    assert near(image, (1, 0), (127, 127, 127))
-    assert near(image, (2, 0), (255, 255, 255))
+    assert image.convert("L").tobytes() == bytes(expected)
 
 
 @pytest.mark.parametrize("width", [12, 24])
@@ -344,7 +350,21 @@ def test_tiff_with_broken_second_frame_is_an_input_error(tmp_path):
     assert err.value.code == 2
 
 
+def test_invalid_bigtiff_strip_offset_is_an_input_error(tmp_path):
+    path = tmp_path / "scan.tiff"
+    Image.new("L", (8, 8)).save(path, big_tiff=True)
+    with TiffImageFile(path) as scan:
+        tags = scan.tag_v2
+        strip = struct.pack("<HHQQ", 273, tags.tagtype[273], 1, tags[273][0])
+    invalid = struct.pack("<HHQQ", 273, 16, 1, 2**50)
+    path.write_bytes(path.read_bytes().replace(strip, invalid))
+    with pytest.raises(Failure) as err:
+        load(path)
+    assert err.value.code == 2
+
+
 def test_image_exceeding_pillow_decode_limit_is_refused(inputs, monkeypatch):
+    assert Image.MAX_IMAGE_PIXELS is not None
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 30)
     with pytest.raises(Failure, match="too large") as err:
         request_for(inputs / "photo")
