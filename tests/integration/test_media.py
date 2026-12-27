@@ -226,7 +226,9 @@ def test_phone_jpeg_with_a_gain_map_uses_the_primary_image(tmp_path):
 
 @pytest.mark.timeout(300)
 def test_large_photo_is_scaled_into_the_pixel_budget(tmp_path):
-    Image.new("L", (9000, 4000), 200).save(tmp_path / "panorama", "PNG")
+    Image.new("L", (9000, 4000), 200).save(
+        tmp_path / "panorama", "PNG", compress_level=1
+    )
     request = prepare(tmp_path / "panorama", DIGEST, None, None, None)
     width, height = Image.open(
         io.BytesIO(payload(tmp_path / "panorama", request, 1))
@@ -347,6 +349,22 @@ def test_media_without_audio_and_unknown_inputs_are_refused(tmp_path):
         assert failure.value.code == 2
 
 
+@pytest.fixture(scope="module")
+def playlist_media(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("playlist")
+    tone(root / "clip.wav", 1.0)
+    ffmpeg(
+        "-i",
+        root / "clip.wav",
+        "-c:a",
+        "aac",
+        "-f",
+        "mpegts",
+        root / "clip.ts",
+    )
+    return root
+
+
 @pytest.mark.parametrize(
     ("name", "text"),
     [
@@ -357,20 +375,11 @@ def test_media_without_audio_and_unknown_inputs_are_refused(tmp_path):
         ),
     ],
 )
-def test_ffmpeg_does_not_follow_playlists(tmp_path, name, text):
-    tone(tmp_path / "clip.wav", 1.0)
-    ffmpeg(
-        "-i",
-        tmp_path / "clip.wav",
-        "-c:a",
-        "aac",
-        "-f",
-        "mpegts",
-        tmp_path / "clip.ts",
-    )
-    (tmp_path / name).write_text(text)
+def test_ffmpeg_does_not_follow_playlists(playlist_media, name, text):
+    playlist = playlist_media / name
+    playlist.write_text(text)
     unguarded = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", tmp_path / name],
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", playlist],
         capture_output=True,
         check=True,
     )
@@ -378,11 +387,11 @@ def test_ffmpeg_does_not_follow_playlists(tmp_path, name, text):
         "audio"
     ]
     with pytest.raises(Failure) as refused:
-        prepare(tmp_path / name, DIGEST, None, None, None)
+        prepare(playlist, DIGEST, None, None, None)
     assert refused.value.code == 2
     forged = Request(protocol=1, digest=DIGEST, kind="speech", pages=(1,))
     with pytest.raises(Failure):
-        payload(tmp_path / name, forged, 1)
+        payload(playlist, forged, 1)
 
 
 def test_path_that_looks_like_a_url_is_read_as_a_local_file(tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 """Standing mutation challenge gate: every critical single-line mutant MUST be killed.
 
 Runs against disposable copies of `src/` (never touches the checkout).
-Cost: $0, ~25 seconds.
+Cost: $0.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -128,39 +130,83 @@ MUTANTS: tuple[Mutant, ...] = (
 )
 
 
-def main() -> int:
-    survivors: list[str] = []
-    for mutant in MUTANTS:
-        with tempfile.TemporaryDirectory(prefix="transcribe-mutant-") as td:
-            src_copy = Path(td) / "src"
-            shutil.copytree(ROOT / "src", src_copy)
-            target = src_copy / mutant.relpath
-            original = target.read_text(encoding="utf-8")
-            assert mutant.old in original, (
-                f"Mutant {mutant.name}: pattern not found in {mutant.relpath}"
-            )
-            mutated = original.replace(mutant.old, mutant.new, 1)
-            assert mutated != original
-            target.write_text(mutated, encoding="utf-8")
+def killed(mutant: Mutant) -> bool:
+    with tempfile.TemporaryDirectory(prefix="transcribe-mutant-") as td:
+        root = Path(td)
+        src = root / "src"
+        shutil.copytree(ROOT / "src", src, ignore=shutil.ignore_patterns("__pycache__"))
+        target = src / mutant.relpath
+        original = target.read_text(encoding="utf-8")
+        mutated = original.replace(mutant.old, mutant.new, 1)
+        if mutated == original:
+            raise ValueError(f"mutation did not change {mutant.relpath}")
+        target.write_text(mutated, encoding="utf-8")
 
-            env = dict(os.environ)
-            env["PYTHONPATH"] = f"{src_copy}:{ROOT}"
-            run = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-x", "--no-cov", *mutant.tests],
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-            if run.returncode == 0:
-                print(f"SURVIVED: {mutant.name} ({mutant.relpath})")
-                survivors.append(mutant.name)
-            else:
-                print(f"KILLED:   {mutant.name}")
-    if survivors:
-        print(f"\n{len(survivors)} mutant(s) survived: {', '.join(survivors)}")
+        report = root / "junit.xml"
+        run = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-x",
+                "-p",
+                "no:cov",
+                "-p",
+                "no:cacheprovider",
+                f"--basetemp={root / 'tmp'}",
+                f"--junitxml={report}",
+                *mutant.tests,
+            ],
+            cwd=ROOT,
+            env=dict(
+                os.environ,
+                PYTHONPATH=os.pathsep.join((str(src), str(ROOT))),
+                HYPOTHESIS_STORAGE_DIRECTORY=str(root / ".hypothesis"),
+            ),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if run.returncode == 0:
+            return False
+        if run.returncode == 1 and report.is_file():
+            # With -x, pytest also exits 1 on collection and fixture errors.
+            suite = ET.parse(report)
+            if (
+                suite.find(".//testcase/failure") is not None
+                and suite.find(".//error") is None
+                and suite.find(".//skipped") is None
+            ):
+                return True
+        raise RuntimeError(
+            f"pytest exited {run.returncode} without a clean test failure\n"
+            f"{run.stdout}{run.stderr}"
+        )
+
+
+def main() -> int:
+    failed = False
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        jobs = [(m, pool.submit(killed, m)) for m in MUTANTS]
+        for mutant, future in jobs:
+            try:
+                if future.result():
+                    print(f"KILLED:   {mutant.name}")
+                else:
+                    print(f"SURVIVED: {mutant.name} ({mutant.relpath})")
+                    failed = True
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                subprocess.SubprocessError,
+                ET.ParseError,
+            ) as exc:
+                print(f"ERROR:    {mutant.name}: {exc}", file=sys.stderr)
+                failed = True
+    if failed:
         return 1
     print(f"\nAll {len(MUTANTS)} critical mutants killed.")
     return 0
