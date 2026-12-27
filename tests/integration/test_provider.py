@@ -1,6 +1,7 @@
 """Real Modal 1.7.1 SDK integration tests against the local loopback gRPC server."""
 
 import asyncio
+import json
 import random
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
@@ -13,12 +14,12 @@ from grpclib.const import Status
 from grpclib.exceptions import StreamTerminatedError
 from modal._serialization import serialize
 from modal._utils import async_utils, blob_utils, grpc_utils
-from modal._utils.function_utils import _process_result
 from modal_proto import api_pb2
 
 from tests.fakes.audio import speech_flac
-from tests.fakes.modal_grpc import FakeModalServer, WorkspaceSpec
-from transcribe.billing import NotSubmitted, TerminalFailure
+from tests.fakes.modal_grpc import FakeModalServer, WorkspaceSpec, default_handler
+from transcribe.billing import NotSubmitted, Router, TerminalFailure
+from transcribe.cache import Cache
 from transcribe.config import Workspace
 from transcribe.model import Failure, Request
 from transcribe.provider import QUEUE_FULL_MESSAGE, ModalAccount, classify_fetch
@@ -253,15 +254,19 @@ def test_fetch_real_sdk_result_and_error_classification(
                     with pytest.raises(TerminalFailure):
                         await owner.fetch(c)
 
-                # Pickled remote user exception WITHOUT serialized_tb -> TerminalFailure!
-                c_user = await owner.submit(req, b"user-exc")
-                srv.service.calls[c_user].generic_result = api_pb2.GenericResult(
-                    status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE,
-                    data=serialize(RuntimeError("CUDA OOM on worker")),
-                    exception="RuntimeError: CUDA OOM on worker",
-                )
-                with pytest.raises(TerminalFailure, match="RuntimeError"):
-                    await owner.fetch(c_user)
+                for error in (
+                    RuntimeError("CUDA OOM on worker"),
+                    ValueError("bad worker state"),
+                    FileNotFoundError("worker weights missing"),
+                ):
+                    c_user = await owner.submit(req, b"user-exc")
+                    srv.service.calls[c_user].generic_result = api_pb2.GenericResult(
+                        status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE,
+                        data=serialize(error),
+                        exception=str(error),
+                    )
+                    with pytest.raises(TerminalFailure, match=type(error).__name__):
+                        await owner.fetch(c_user)
 
                 # Pickled InputCancellation (BaseException) -> TerminalFailure!
                 c_cancel = await owner.submit(req, b"cancel-exc")
@@ -319,16 +324,43 @@ def test_local_deserialization_execution_error_is_not_terminal():
     )
 
 
-def test_process_result_remote_exception_without_traceback_classified_terminal():
-    res = api_pb2.GenericResult(
-        status=api_pb2.GenericResult.GENERIC_STATUS_FAILURE,
-        data=serialize(ValueError("bad worker state")),
-        exception="ValueError: bad worker state",
-    )
-    with pytest.raises(ValueError) as caught:
-        asyncio.run(_process_result(res, api_pb2.DATA_FORMAT_PICKLE, stub=None))
-    classified = classify_fetch("fc-proc", caught.value)
-    assert isinstance(classified, TerminalFailure)
+def test_resume_after_result_download_failure(tmp_path, monkeypatch, fast_retries):
+    with FakeModalServer(tmp_path) as srv:
+        srv.configure_in_process(monkeypatch, tmp_path)
+        req = Request(protocol=1, digest="8" * 64, kind="image", pages=(1,))
+
+        def store_result(call):
+            srv.blobs.blobs["bl-result"] = serialize(default_handler(call))
+            call.generic_result = api_pb2.GenericResult(
+                status=api_pb2.GenericResult.GENERIC_STATUS_SUCCESS,
+                data_blob_id="bl-result",
+            )
+
+        async def media(page):
+            return b"page"
+
+        async def recognize():
+            async with AsyncExitStack() as stack:
+                router = Router([_route()], lambda w: ModalAccount.connect(w, stack))
+                return await Cache(tmp_path, router).recognize(req, 1, media)
+
+        srv.service.on_submit = store_result
+        srv.blobs.fail_get = True
+        with pytest.raises(Failure, match="rerun to resume"):
+            asyncio.run(recognize())
+        (call,) = srv.service.accepted
+        assert srv.blobs.get_attempts == ["bl-result"] * 5
+        key = req.key(1)
+        receipt = tmp_path / key[:2] / f"{key}.json"
+        assert json.loads(receipt.read_bytes())["call"] == call.call_id
+        assert call.fetches == 1
+
+        srv.blobs.fail_get = False
+        result = asyncio.run(recognize())
+        assert call.sha256[:8] in result.html
+        assert srv.blobs.get_attempts == ["bl-result"] * 6
+        assert call.fetches == 2
+        assert srv.service.submit_attempts == len(srv.service.accepted) == 1
 
 
 def test_workspace_spec_supports_custom_app_names(tmp_path, monkeypatch):
