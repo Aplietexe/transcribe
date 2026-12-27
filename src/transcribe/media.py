@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import io
 import math
 import re
@@ -195,18 +196,20 @@ def select(spec: str | None, count: int) -> tuple[int, ...]:
 
 @contextmanager
 def open_image(path: Path) -> Generator[Image.Image]:
-    try:
-        # Pillow's TIFF mmap path uses the rotated size to read unrotated rows.
-        with path.open("rb") as source, Image.open(source, formats=IMAGES) as image:
-            yield image
-    except UnidentifiedImageError:
-        raise
-    except Image.DecompressionBombError:
-        raise Failure("the image is too large to decode safely", 2) from None
-    except (OSError, SyntaxError, TypeError, ValueError) as error:
-        if isinstance(error, OSError) and error.errno is not None:
+    # Pillow's TIFF mmap path uses the rotated size to read unrotated rows.
+    with path.open("rb") as source:
+        try:
+            with Image.open(source, formats=IMAGES) as image:
+                yield image
+        except UnidentifiedImageError:
             raise
-        raise Failure(f"cannot decode the image: {error}", 2) from None
+        except Image.DecompressionBombError:
+            raise Failure("the image is too large to decode safely", 2) from None
+        except (OSError, SyntaxError, TypeError, ValueError) as error:
+            # A malformed TIFF can direct the decoder to seek to an invalid offset.
+            if isinstance(error, OSError) and error.errno not in (None, errno.EINVAL):
+                raise
+            raise Failure(f"cannot decode the image: {error}", 2) from None
 
 
 def is_image(path: Path) -> bool:
@@ -223,12 +226,12 @@ def is_image(path: Path) -> bool:
 def load_image(path: Path) -> Image.Image:
     with open_image(path) as image:
         picture = image
-        unsigned = (
+        unsigned32 = (
             image.mode == "I"
             and image.format == "TIFF"
             and image.getexif().get(ExifTags.Base.SampleFormat, 1) == 1
         )
-        if unsigned:
+        if unsigned32:
             # Pillow stores uint32 as signed. Flip the sign bit before interpolation.
             picture = ImageMath.lambda_eval(
                 lambda args: args["scan"] ^ -(2**31), scan=image
@@ -252,13 +255,12 @@ def load_image(path: Path) -> Image.Image:
         if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
             if picture.mode == "F" and 0 <= lo <= hi <= 1:
                 lo, hi = 0, 1
-            elif unsigned and lo == hi:
-                lo, hi = -(2**31), 2**31 - 1
             if hi > lo:
                 span = hi - lo
                 picture = picture.point(lambda v: (v - lo) * 255.0 / span).convert("L")
     if picture.mode.startswith("I"):
-        picture = picture.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+        offset = 2**31 if unsigned32 else 0
+        picture = picture.convert("I").point(lambda v: (v + offset) / 256).convert("L")
     if picture.has_transparency_data:
         white = Image.new("RGBA", picture.size, "white")
         picture = Image.alpha_composite(white, picture.convert("RGBA"))
