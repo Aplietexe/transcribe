@@ -511,11 +511,7 @@ const transcribeFactory = workflow(
             effectiveTier === "tier3"
               ? "scripts/vm --extended"
               : effectiveTier === "tier2" && !needsFullFallback && combinedFeatures.length > 0
-                ? combinedFeatures
-                    .map(
-                      (f) => `scripts/vm --feature ${f}`,
-                    )
-                    .join(" && ")
+                ? `scripts/vm --feature ${combinedFeatures.join(",")}`
                 : effectiveTier === "tier2"
                   ? "scripts/vm --full"
                   : "scripts/vm --fast";

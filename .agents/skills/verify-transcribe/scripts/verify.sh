@@ -6,21 +6,25 @@ cd "$ROOT"
 
 usage() {
     cat <<'EOF'
-Usage: verify.sh [--doctor | --fast | --full | --extended | --feature <id>] [options]
+Usage: verify.sh [--doctor | --fast | --full | --extended | --feature <id>[,<id>...]] [options]
 
 Modes (choose exactly one):
   --doctor                  Read-only preflight of tools, lockfiles, wheel SHA-256, and unshare -Urn
   --fast                    Lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
   --full                    Fast checks + wheel build/audit + full offline pytest inside unshare -Urn (0 skips)
   --extended                Full CI parity: --full + branch/subprocess coverage + 14-mutant standing gate
-  --feature <id>            Run mapped verification for one feature map entry
+  --feature <id>[,<id>...]  Run deduplicated mapped verification for one or more feature map entries (repeatable)
 
 Options:
-  --extended                With --feature, also run the 14-mutant gate (when applicable) and full isolation
+  --extended                With --feature, also run the 14-mutant gate and full isolation
   --no-build                With --feature, reuse existing dist/transcribe_filter-*.whl instead of rebuilding
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
   --evidence-dir <path>     Directory for proof logs/JUnit/summary (default: .audit/proof-<mode>-<ts>)
   -h, --help                Show this help
+
+Environment:
+  TRANSCRIBE_PYTEST_WORKERS Pytest xdist worker count for --full/--extended/--feature when xdist is installed
+                            (default: 4; set 0 to disable xdist; accepts positive integer, auto, or logical)
 
 Feature IDs:
   billing-and-policy | cache-and-dedup | wire-and-clients | media-and-rendering | provider-and-workers | eval-and-mutants
@@ -39,11 +43,17 @@ is_valid_feature() {
 }
 
 MODE=""
-FEATURE=""
+FEATURES=()
 EXTENDED=0
 NO_BUILD=0
 REQUIRE_WHEEL=0
 EVIDENCE_DIR=""
+VERIFY_RUN_TMP=""
+SHM_TMP=""
+PYTEST_TMP_ARGS=()
+PYTEST_XDIST_ARGS=()
+FEATURE_PATHS=()
+FEATURE_RUN_MUTANTS=0
 
 set_mode() {
     local next="$1"
@@ -52,6 +62,37 @@ set_mode() {
         exit 2
     fi
     MODE="$next"
+}
+
+append_unique_feature() {
+    local feat="$1" existing
+    for existing in ${FEATURES[@]+"${FEATURES[@]}"}; do
+        if [[ "$existing" == "$feat" ]]; then
+            return 0
+        fi
+    done
+    FEATURES+=("$feat")
+}
+
+parse_feature_arg() {
+    local raw="$1"
+    if [[ -z "$raw" || "$raw" == ,* || "$raw" == *, || "$raw" == *,,* ]]; then
+        echo "ERROR: invalid --feature value: '$raw'" >&2
+        usage >&2
+        exit 2
+    fi
+    local IFS=,
+    local -a parts=()
+    read -ra parts <<< "$raw"
+    local feat
+    for feat in "${parts[@]}"; do
+        if ! is_valid_feature "$feat"; then
+            echo "ERROR: unknown feature ID: $feat" >&2
+            usage >&2
+            exit 2
+        fi
+        append_unique_feature "$feat"
+    done
 }
 
 while [[ $# -gt 0 ]]; do
@@ -63,13 +104,12 @@ while [[ $# -gt 0 ]]; do
         --feature)
             shift
             [[ $# -gt 0 ]] || { echo "ERROR: --feature requires an ID" >&2; exit 2; }
-            if ! is_valid_feature "$1"; then
-                echo "ERROR: unknown feature ID: $1" >&2
-                usage >&2
+            if [[ -n "$MODE" && "$MODE" != "feature" ]]; then
+                echo "ERROR: conflicting modes --$MODE and --feature (choose one)" >&2
                 exit 2
             fi
-            set_mode "feature"
-            FEATURE="$1"
+            MODE="feature"
+            parse_feature_arg "$1"
             ;;
         --no-build) NO_BUILD=1 ;;
         --require-wheel) REQUIRE_WHEEL=1 ;;
@@ -108,6 +148,72 @@ if [[ -n "$EVIDENCE_DIR" && ( "$MODE" == "fast" || "$MODE" == "doctor" ) ]]; the
     echo "ERROR: --evidence-dir is only valid with --full, --extended, or --feature" >&2
     exit 2
 fi
+
+validate_pytest_workers() {
+    local workers="${TRANSCRIBE_PYTEST_WORKERS:-4}"
+    if [[ "$workers" != "0" && ! "$workers" =~ ^([1-9][0-9]*|auto|logical)$ ]]; then
+        echo "ERROR: invalid TRANSCRIBE_PYTEST_WORKERS='$workers' (expected 0, positive integer, auto, or logical)" >&2
+        exit 2
+    fi
+}
+
+resolve_pytest_xdist_args() {
+    PYTEST_XDIST_ARGS=()
+    local workers="${TRANSCRIBE_PYTEST_WORKERS:-4}"
+    if [[ "$workers" == "0" ]]; then
+        return 0
+    fi
+    if .venv/bin/python -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("xdist") else 1)' >/dev/null 2>&1; then
+        PYTEST_XDIST_ARGS=(-n "$workers")
+    fi
+}
+
+cleanup_verify_tmp() {
+    if [[ -n "${VERIFY_RUN_TMP:-}" && -d "$VERIFY_RUN_TMP" ]]; then
+        chmod -R u+rwx -- "$VERIFY_RUN_TMP" 2>/dev/null || true
+        rm -rf -- "$VERIFY_RUN_TMP"
+    fi
+}
+
+setup_verify_tmp() {
+    trap cleanup_verify_tmp EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    SHM_TMP=""
+    PYTEST_TMP_ARGS=()
+    local min_kib=524288
+    if [[ ${#PYTEST_XDIST_ARGS[@]} -gt 0 ]]; then
+        min_kib=1048576
+    fi
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
+        local avail_kib
+        avail_kib=$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || true)
+        if [[ "$avail_kib" =~ ^[0-9]+$ && "$avail_kib" -ge "$min_kib" ]]; then
+            if SHM_TMP=$(mktemp -d "/dev/shm/transcribe-verify-$$-XXXXXX" 2>/dev/null); then
+                VERIFY_RUN_TMP="$SHM_TMP"
+                export TMPDIR="$SHM_TMP"
+                export COVERAGE_FILE="$SHM_TMP/.coverage"
+                PYTEST_TMP_ARGS=(--basetemp="$SHM_TMP/pytest")
+                return 0
+            fi
+            SHM_TMP=""
+        fi
+    fi
+    VERIFY_RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/transcribe-verify-$$-XXXXXX")
+}
+
+print_runtime_config() {
+    if [[ -n "$SHM_TMP" ]]; then
+        echo "tmp: $SHM_TMP (tmpfs)"
+    else
+        echo "tmp: default (${TMPDIR:-/tmp})"
+    fi
+    if [[ ${#PYTEST_XDIST_ARGS[@]} -gt 0 ]]; then
+        echo "pytest-xdist: ${PYTEST_XDIST_ARGS[*]}"
+    fi
+}
 
 print_git_state() {
     local head dirty_count
@@ -157,22 +263,6 @@ wait_for_worktree_setup() {
     fi
 }
 
-check_junit() {
-    local xml="$1"
-    .venv/bin/python - "$xml" <<'PY'
-import sys, xml.etree.ElementTree as ET
-root = ET.parse(sys.argv[1]).getroot()
-suite = root if root.tag == "testsuite" else root.find("testsuite")
-assert suite is not None, "missing testsuite"
-tests = int(suite.attrib["tests"])
-skipped = int(suite.attrib["skipped"])
-failures = int(suite.attrib["failures"])
-errors = int(suite.attrib["errors"])
-print(f"junit {sys.argv[1]}: tests={tests} skipped={skipped} failures={failures} errors={errors}")
-assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
-PY
-}
-
 audit_wheel_record() {
     python3 - <<'PY'
 import base64, csv, hashlib, io, zipfile
@@ -211,31 +301,91 @@ print(f"{hashlib.sha256(wheel.read_bytes()).hexdigest()}  {wheel}")
 PY
 }
 
-build_and_audit_wheel() {
-    rm -rf dist
+build_and_audit_wheel_only() {
     uv build --wheel
     audit_wheel_record
     scripts/warm-wheel
 }
 
 run_static() {
-    uv lock --check
-    uv lock --check --project workers/ocr
-    uv lock --check --project workers/speech
-    .venv/bin/ruff format --check .
-    .venv/bin/ruff check .
-    .venv/bin/ty check --error-on-warning
-    .venv/bin/python scripts/check-suppressions.py
+    local wheel_mode="${1:-none}"
+    local log_dir
+    log_dir=$(mktemp -d "${VERIFY_RUN_TMP:-${TMPDIR:-/tmp}}/static-XXXXXX")
+
+    if [[ "$wheel_mode" == "build" ]]; then
+        rm -rf dist
+    fi
+
+    local -a names=()
+    local -a pids=()
+    local -a logs=()
+
+    launch_check() {
+        local name="$1"
+        shift
+        local idx="${#names[@]}"
+        local logfile="$log_dir/${idx}-${name}.log"
+        names+=("$name")
+        logs+=("$logfile")
+        ( set -euo pipefail; "$@" ) >"$logfile" 2>&1 &
+        pids+=("$!")
+    }
+
+    launch_check "uv-lock-root" uv lock --check
+    launch_check "uv-lock-ocr" uv lock --check --project workers/ocr
+    launch_check "uv-lock-speech" uv lock --check --project workers/speech
+    launch_check "ruff-format" .venv/bin/ruff format --check .
+    launch_check "ruff-check" .venv/bin/ruff check .
+    launch_check "ty" .venv/bin/ty check --error-on-warning
+    launch_check "suppressions" .venv/bin/python scripts/check-suppressions.py
+
+    if [[ "$wheel_mode" == "build" ]]; then
+        launch_check "wheel-build" build_and_audit_wheel_only
+    elif [[ "$wheel_mode" == "audit" ]]; then
+        launch_check "wheel-audit" audit_wheel_record
+    fi
+
+    local failed=0 i rc
+    for i in "${!pids[@]}"; do
+        rc=0
+        wait "${pids[$i]}" || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            echo "ERROR: check '${names[$i]}' failed (exit $rc):" >&2
+            cat "${logs[$i]}" >&2
+            failed=1
+        else
+            cat "${logs[$i]}"
+        fi
+    done
+
+    rm -rf -- "$log_dir"
+    return "$failed"
 }
 
-run_isolated() {
-    if ! unshare -Urn bash -c 'ip link set lo up' >/dev/null 2>&1; then
-        echo "ERROR: unprivileged unshare -Urn is unavailable; cannot prove offline isolation" >&2
-        return 1
+run_isolated_suite() {
+    local junit="$1"
+    local run_mutants="$2"
+    shift 2
+    if [[ "${1:-}" == "--" ]]; then
+        shift
     fi
+
+    local marker
+    marker=$(mktemp "${VERIFY_RUN_TMP:-${TMPDIR:-/tmp}}/unshare-marker-XXXXXX")
+    rm -f -- "$marker"
+
+    local rc=0
     unshare -Urn bash -euo pipefail -c '
-        ip link set lo up
-        .venv/bin/python - <<"PY"
+marker="$1"
+junit="$2"
+run_mutants="$3"
+shm_tmp="$4"
+shift 4
+
+ip link set lo up
+: > "$marker"
+
+.venv/bin/python - <<"PY"
 import socket
 s = socket.socket()
 s.settimeout(1.0)
@@ -244,8 +394,39 @@ s.close()
 assert rc != 0, f"expected outbound blocked, got rc={rc}"
 print("OUTBOUND_BLOCKED_OK")
 PY
-        UV_OFFLINE=1 "$@"
-    ' _ "$@"
+
+export UV_OFFLINE=1
+.venv/bin/pytest "$@"
+
+if [[ -n "$junit" ]]; then
+    .venv/bin/python - "$junit" <<"PY"
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+suite = root if root.tag == "testsuite" else root.find("testsuite")
+assert suite is not None, "missing testsuite"
+tests = int(suite.attrib["tests"])
+skipped = int(suite.attrib["skipped"])
+failures = int(suite.attrib["failures"])
+errors = int(suite.attrib["errors"])
+print(f"junit {sys.argv[1]}: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+assert tests > 0 and skipped == 0 and failures == 0 and errors == 0
+PY
+fi
+
+if [[ "$run_mutants" -eq 1 ]]; then
+    if [[ -n "$shm_tmp" && -d "$shm_tmp" ]]; then
+        chmod -R u+rwx -- "$shm_tmp/pytest" 2>/dev/null || true
+        rm -rf -- "$shm_tmp/pytest" "$shm_tmp"/.coverage*
+    fi
+    .venv/bin/python scripts/check_mutants.py
+fi
+' _ "$marker" "$junit" "$run_mutants" "$SHM_TMP" "$@" || rc=$?
+
+    if [[ "$rc" -ne 0 && ! -e "$marker" ]]; then
+        echo "ERROR: unprivileged unshare -Urn is unavailable; cannot prove offline isolation" >&2
+    fi
+    rm -f -- "$marker"
+    return "$rc"
 }
 
 run_doctor() {
@@ -319,59 +500,105 @@ run_doctor() {
     return "$status"
 }
 
-run_feature() {
-    local feat="$1"
-    resolve_evidence_dir "$feat"
-    local log="$EVIDENCE_DIR/run.log"
-    local junit="$EVIDENCE_DIR/junit.xml"
-    {
-        echo "=== Feature verification: $feat ==="
-        print_git_state
-        wait_for_worktree_setup
-        run_static
-        if [[ $NO_BUILD -eq 0 ]]; then
-            build_and_audit_wheel
-        else
-            audit_wheel_record
+append_unique_path() {
+    local p="$1" existing
+    for existing in ${FEATURE_PATHS[@]+"${FEATURE_PATHS[@]}"}; do
+        if [[ "$existing" == "$p" ]]; then
+            return 0
         fi
+    done
+    FEATURE_PATHS+=("$p")
+}
+
+collect_feature_targets() {
+    FEATURE_PATHS=()
+    FEATURE_RUN_MUTANTS=$EXTENDED
+    local feat p
+    for feat in "${FEATURES[@]}"; do
         case "$feat" in
             billing-and-policy)
-                run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/unit/test_billing.py tests/unit/test_config.py \
-                    tests/integration/test_provider.py tests/system/test_installed.py
+                for p in \
+                    tests/unit/test_billing.py \
+                    tests/unit/test_config.py \
+                    tests/integration/test_provider.py \
+                    tests/system/test_installed.py; do
+                    append_unique_path "$p"
+                done
                 ;;
             cache-and-dedup)
-                run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/unit/test_model.py tests/integration/test_coordinator.py \
-                    tests/integration/test_histories.py tests/integration/test_races.py \
-                    tests/integration/test_schedules.py tests/system/test_installed.py
+                for p in \
+                    tests/unit/test_model.py \
+                    tests/integration/test_coordinator.py \
+                    tests/integration/test_histories.py \
+                    tests/integration/test_races.py \
+                    tests/integration/test_schedules.py \
+                    tests/system/test_installed.py; do
+                    append_unique_path "$p"
+                done
                 ;;
             wire-and-clients)
-                run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/unit/test_cli.py tests/unit/test_config.py \
-                    tests/integration/test_transport.py tests/system/test_installed.py
+                for p in \
+                    tests/unit/test_cli.py \
+                    tests/unit/test_config.py \
+                    tests/integration/test_transport.py \
+                    tests/system/test_installed.py; do
+                    append_unique_path "$p"
+                done
                 ;;
             media-and-rendering)
-                run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/unit/test_render.py tests/integration/test_media.py \
-                    tests/eval/test_quality_replay.py
+                for p in \
+                    tests/unit/test_render.py \
+                    tests/integration/test_media.py \
+                    tests/eval/test_quality_replay.py; do
+                    append_unique_path "$p"
+                done
                 ;;
             provider-and-workers)
-                run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/unit/test_contracts.py tests/integration/test_worker_contracts.py \
-                    tests/integration/test_provider.py tests/integration/test_workers.py \
-                    tests/integration/test_deploy.py
+                for p in \
+                    tests/unit/test_contracts.py \
+                    tests/integration/test_worker_contracts.py \
+                    tests/integration/test_provider.py \
+                    tests/integration/test_workers.py \
+                    tests/integration/test_deploy.py; do
+                    append_unique_path "$p"
+                done
                 ;;
             eval-and-mutants)
-                run_isolated .venv/bin/pytest --no-cov --junitxml="$junit" \
-                    tests/eval/test_quality_replay.py
-                run_isolated .venv/bin/python scripts/check_mutants.py
+                append_unique_path tests/eval/test_quality_replay.py
+                FEATURE_RUN_MUTANTS=1
                 ;;
         esac
-        check_junit "$junit"
-        if [[ $EXTENDED -eq 1 && "$feat" != "eval-and-mutants" ]]; then
-            run_isolated .venv/bin/python scripts/check_mutants.py
-        fi
+    done
+}
+
+run_feature() {
+    validate_pytest_workers
+    wait_for_worktree_setup
+    resolve_pytest_xdist_args
+    local feat_display feat_label wheel_mode
+    feat_display=$(IFS=,; echo "${FEATURES[*]}")
+    feat_label=$(IFS=+; echo "${FEATURES[*]}")
+    collect_feature_targets
+    resolve_evidence_dir "$feat_label"
+    setup_verify_tmp
+    local log="$EVIDENCE_DIR/run.log"
+    local junit="$EVIDENCE_DIR/junit.xml"
+    if [[ $NO_BUILD -eq 0 ]]; then
+        wheel_mode="build"
+    else
+        wheel_mode="audit"
+    fi
+    {
+        echo "=== Feature verification: $feat_display ==="
+        print_git_state
+        print_runtime_config
+        run_static "$wheel_mode"
+        run_isolated_suite "$junit" "$FEATURE_RUN_MUTANTS" -- \
+            --no-cov \
+            ${PYTEST_TMP_ARGS[@]+"${PYTEST_TMP_ARGS[@]}"} \
+            ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"} \
+            --junitxml="$junit" \
+            "${FEATURE_PATHS[@]}"
     } 2>&1 | tee "$log"
     echo "Proof saved in $EVIDENCE_DIR"
 }
@@ -382,35 +609,50 @@ case "$MODE" in
         ;;
     fast)
         wait_for_worktree_setup
-        run_static
-        run_isolated .venv/bin/pytest --no-cov tests/unit tests/eval -q
+        setup_verify_tmp
+        run_static "none"
+        run_isolated_suite "" 0 -- \
+            --no-cov \
+            ${PYTEST_TMP_ARGS[@]+"${PYTEST_TMP_ARGS[@]}"} \
+            tests/unit tests/eval -q
         ;;
     full)
+        validate_pytest_workers
+        wait_for_worktree_setup
+        resolve_pytest_xdist_args
         resolve_evidence_dir "full"
+        setup_verify_tmp
         {
             print_git_state
-            wait_for_worktree_setup
-            run_static
-            build_and_audit_wheel
-            run_isolated .venv/bin/pytest --no-cov --junitxml="$EVIDENCE_DIR/junit.xml"
-            check_junit "$EVIDENCE_DIR/junit.xml"
+            print_runtime_config
+            run_static "build"
+            run_isolated_suite "$EVIDENCE_DIR/junit.xml" 0 -- \
+                --no-cov \
+                ${PYTEST_TMP_ARGS[@]+"${PYTEST_TMP_ARGS[@]}"} \
+                ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"} \
+                --junitxml="$EVIDENCE_DIR/junit.xml"
         } 2>&1 | tee "$EVIDENCE_DIR/run.log"
         echo "Proof saved in $EVIDENCE_DIR"
         ;;
     extended)
+        validate_pytest_workers
+        wait_for_worktree_setup
+        resolve_pytest_xdist_args
         resolve_evidence_dir "extended"
+        setup_verify_tmp
         {
             print_git_state
-            wait_for_worktree_setup
-            run_static
-            build_and_audit_wheel
-            run_isolated .venv/bin/pytest --cov=transcribe --cov-report=term-missing --junitxml="$EVIDENCE_DIR/junit.xml"
-            check_junit "$EVIDENCE_DIR/junit.xml"
-            run_isolated .venv/bin/python scripts/check_mutants.py
+            print_runtime_config
+            run_static "build"
+            run_isolated_suite "$EVIDENCE_DIR/junit.xml" 1 -- \
+                --cov=transcribe --cov-report=term-missing \
+                ${PYTEST_TMP_ARGS[@]+"${PYTEST_TMP_ARGS[@]}"} \
+                ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"} \
+                --junitxml="$EVIDENCE_DIR/junit.xml"
         } 2>&1 | tee "$EVIDENCE_DIR/run.log"
         echo "Proof saved in $EVIDENCE_DIR"
         ;;
     feature)
-        run_feature "$FEATURE"
+        run_feature
         ;;
 esac

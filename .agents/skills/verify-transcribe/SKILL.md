@@ -52,8 +52,9 @@ Use the helper script for repeatable runs with persisted evidence in `.audit/hea
 # Fast gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
 scripts/vm --fast
 
-# One mapped feature with persisted evidence in .audit/heaven-*/proof-<feature>-<ts>/
+# One or more mapped features (comma-separated or repeated --feature; deduplicated into one run)
 scripts/vm --feature cache-and-dedup
+scripts/vm --feature billing-and-policy,cache-and-dedup,wire-and-clients
 
 # Full offline suite inside unshare -Urn (outbound blocked) + installed-wheel system tests
 scripts/vm --full
@@ -69,6 +70,11 @@ Supported `--feature` IDs (see [features/README.md](features/README.md)):
 - `media-and-rendering`
 - `provider-and-workers`
 - `eval-and-mutants`
+
+`verify.sh` runtime details:
+- **Multi-feature deduplication:** `--feature a,b,c` and repeated `--feature a --feature b` validate every feature ID, deduplicate the union of mapped test paths in deterministic order, and run static checks, wheel build/audit, and isolated `pytest` once (plus `check_mutants.py` once inside the same `unshare -Urn` namespace when `eval-and-mutants` or `--extended` is requested).
+- **Linux `tmpfs` (`/dev/shm`) temp routing:** When `/dev/shm` is writable with sufficient free space (at least 512 MiB, or 1 GiB when `pytest-xdist` is active), `verify.sh` routes `TMPDIR`, `COVERAGE_FILE`, and `pytest --basetemp` to a per-run `/dev/shm/transcribe-verify-<pid>-*` directory cleaned up on `EXIT` (reclaiming pytest/coverage temp files before `check_mutants.py` and still executing every real `os.fsync`/`flock`/`os.replace` syscall), falling back cleanly to default temp directories otherwise.
+- **Opportunistic `pytest-xdist` (`TRANSCRIBE_PYTEST_WORKERS`):** For `--full`, `--extended`, and `--feature` runs (not `--fast`), if `xdist` is importable in `.venv/bin/python`, `verify.sh` automatically passes `-n "${TRANSCRIBE_PYTEST_WORKERS:-4}"` to `pytest`. Set `TRANSCRIBE_PYTEST_WORKERS=0` to disable `xdist` (accepts `0`, a positive integer, `auto`, or `logical`).
 
 For a bug fix or bespoke repro, install the built wheel into a disposable `mktemp -d` venv and drive `transcribe` with isolated `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME`, observing both stdout/stderr/exit code and independent external effects (cache JSON files and permissions on disk, `FakeModalServer.service.accepted` call count, or worker provenance fields).
 

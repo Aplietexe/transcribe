@@ -5,21 +5,51 @@ set -euo pipefail
 export DO_NOT_TRACK=1 NO_UPDATE_NOTIFIER=1
 cd "$(git rev-parse --show-toplevel)"
 usage() {
-    echo 'usage: scripts/vm --fast | --full | --extended | --feature ID [--extended] | --doctor' >&2
+    echo 'usage: scripts/vm --fast | --full | --extended | --feature ID[,ID...] [--extended] | --doctor' >&2
     exit 2
 }
 # A fresh guest cannot reuse a local wheel or preserve custom evidence paths.
-if [[ ${1:-} == --extended && ${2:-} == --feature ]]; then
+mode=
+extended=0
+args=("$@")
+set_mode() {
+    [[ -z $mode ]] || usage
+    mode=$1
+}
+validate_feature_list() {
+    local raw=$1
+    [[ -n $raw && $raw != ,* && $raw != *, && $raw != *,,* ]] || usage
+    local IFS=,
+    local -a ids=()
+    read -ra ids <<< "$raw"
+    local id
+    for id in "${ids[@]}"; do
+        [[ $id =~ ^[a-z-]+$ && -f .agents/skills/verify-transcribe/features/$id.md ]] || usage
+    done
+}
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --fast) set_mode fast ;;
+        --full) set_mode full ;;
+        --doctor) set_mode doctor ;;
+        --extended) extended=1 ;;
+        --feature)
+            shift
+            [[ $# -gt 0 ]] || usage
+            [[ -z $mode || $mode == feature ]] || usage
+            mode=feature
+            validate_feature_list "$1"
+            ;;
+        *) usage ;;
+    esac
     shift
-    set -- "$@" --extended
+done
+if [[ -z $mode ]]; then
+    [[ $extended == 1 ]] || usage
+    mode=extended
+elif [[ $extended == 1 && $mode != feature ]]; then
+    usage
 fi
-case ${1:-} in
-    --fast|--full|--extended|--doctor) [[ $# == 1 ]] || usage ;;
-    --feature)
-        [[ $# == 2 || ( $# == 3 && $3 == --extended ) ]] || usage
-        [[ $2 =~ ^[a-z-]+$ && -f .agents/skills/verify-transcribe/features/$2.md ]] || usage ;;
-    *) usage ;;
-esac
 if [[ -n $(git ls-files --others --exclude-standard) ]]; then
     echo "vm: review and stage new source files before running checks" >&2
     exit 1
@@ -65,7 +95,7 @@ chown -R ubuntu:ubuntu /work/input
 PREPARE
 
 # The verifier runs as a normal user. Only setup needs package downloads.
-printf -v verify '%q ' bash .agents/skills/verify-transcribe/scripts/verify.sh "$@"
+printf -v verify '%q ' bash .agents/skills/verify-transcribe/scripts/verify.sh "${args[@]}"
 guest='set -euo pipefail
 cd ~
 git clone -q /work/input/source.bundle transcribe
@@ -78,8 +108,8 @@ exec bash -c "$2"'
 printf -v remote 'sudo -Hu ubuntu bash -c %q vm %q %q' "$guest" "$head" "$verify"
 code=0
 hvn sandbox exec "$id" --execution-timeout 40m -- "$remote" || code=$?
-case $1 in
-    --fast|--doctor) ;;
+case $mode in
+    fast|doctor) ;;
     *)
         dest=$(mktemp -d .audit/heaven-XXXXXXXX)
         hvn sandbox download "$id" /home/ubuntu/transcribe/.audit "$dest" >&2
