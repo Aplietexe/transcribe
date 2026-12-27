@@ -267,52 +267,68 @@ def default_track(path: Path) -> Track:
     return Track(track.index, max(0.0, start - origin), max(0.0, duration))
 
 
-def encode_flac(path: Path, index: int, output: Path) -> int:
-    decode = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *GUARD]
-    filters = f"aresample=16000:async=1,atrim=end_sample={MAX_MEDIA // 2 + 1}"
-    mono = "-map_metadata -1 -ac 1 -sample_fmt s16 -c:a flac -f flac"
-    command = [
-        *decode,
-        "-i",
-        f"file:{path}",
-        "-map",
-        f"0:{index}",
-        "-af",
-        filters,
-        *mono.split(),
-        "-fs",
-        str(MAX_MEDIA + 1),
-        f"file:{output}",
-    ]
+@contextmanager
+def ffmpeg(
+    args: list[str],
+    *,
+    stdin: IO[bytes] | int = subprocess.DEVNULL,
+    stdout: int = subprocess.DEVNULL,
+    stderr: int = subprocess.DEVNULL,
+) -> Generator[subprocess.Popen[bytes]]:
     try:
         proc = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            ["ffmpeg", "-nostdin", "-v", "error", *args],
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
         )
     except FileNotFoundError:
         raise Failure("ffmpeg is not installed") from None
     with proc:
-        assert proc.stderr is not None
         try:
-            # FFmpeg 4.4 can exit successfully after a failed final write.
-            if any(b"No space left on device" in line for line in proc.stderr):
-                raise Failure("not enough temporary disk space to encode audio")
-            if proc.wait():
-                raise Failure("cannot decode the audio track", 2)
+            yield proc
         finally:
             if proc.poll() is None:
                 proc.kill()
-    # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
-    size = output.stat().st_size
-    with output.open("rb") as audio:
-        samples = int.from_bytes(audio.read(26)[21:26]) & ((1 << 36) - 1)
-    if size > MAX_MEDIA or samples * 2 > MAX_MEDIA:
-        raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
-    if not samples:
-        raise Failure("the audio track has no samples", 2)
-    return size
+
+
+def encode_flac(path: Path, index: int, output: Path) -> int:
+    # FFmpeg 4.4 loses partial FLAC frames when the source changes sample rate
+    # or channel count. Feed the encoder a stream whose format never changes.
+    mono = "-af aresample=async=1 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le pipe:1"
+    decode = [*GUARD, "-i", f"file:{path}", "-map", f"0:{index}", *mono.split()]
+    pcm = "-f s16le -ar 16000 -ac 1 -i pipe:0"
+    encode = [
+        *pcm.split(),
+        "-af",
+        f"atrim=end_sample={MAX_MEDIA // 2 + 1}",
+        "-f",
+        "flac",
+        "-fs",
+        str(MAX_MEDIA + 1),
+        f"file:{output}",
+    ]
+    with ffmpeg(decode, stdout=subprocess.PIPE) as decoder:
+        assert decoder.stdout is not None
+        with ffmpeg(encode, stdin=decoder.stdout, stderr=subprocess.PIPE) as encoder:
+            decoder.stdout.close()
+            assert encoder.stderr is not None
+            # FFmpeg 4.4 can exit successfully after a failed final write.
+            if any(b"No space left on device" in line for line in encoder.stderr):
+                raise Failure("not enough temporary disk space to encode audio")
+            if encoder.wait():
+                raise Failure("cannot encode the audio track", 2)
+        # A seekable output lets FFmpeg finalize the 36-bit sample count in STREAMINFO.
+        size = output.stat().st_size
+        with output.open("rb") as audio:
+            samples = int.from_bytes(audio.read(26)[21:26]) & ((1 << 36) - 1)
+        if size > MAX_MEDIA or samples * 2 > MAX_MEDIA:
+            raise Failure("audio exceeds 1 GiB encoded or decoded", 2)
+        if decoder.wait():
+            raise Failure("cannot decode the audio track", 2)
+        if not samples:
+            raise Failure("the audio track has no samples", 2)
+        return size
 
 
 def audio_chunks(audio: IO[bytes], size: int) -> Iterator[bytes]:
