@@ -18,7 +18,7 @@ Options:
   --extended                With --feature, expand the run to the full suite with coverage
   --no-build                Reuse a wheel for --feature diagnostics only (no commit proof)
   --require-wheel           With --doctor, fail if dist/transcribe_filter-*.whl is missing
-  --evidence-dir <path>     Save run.log and junit.xml outside dist/ without overwriting earlier runs
+  --evidence-dir <path>     Save new reports outside dist/ (relative to your working directory)
   -h, --help                Show this help
 
 Feature IDs:
@@ -232,7 +232,7 @@ run_suite() {
     else
         local head changes
         head=$(git rev-parse HEAD)
-        changes=$(git status --short --untracked-files=normal)
+        changes=$(git status --porcelain --untracked-files=normal)
         header="head: $head"
         if [[ -n "$changes" ]]; then
             header+=$'\ntree: dirty (NOT clean commit proof)\n'"$changes"
@@ -244,8 +244,8 @@ run_suite() {
     mkdir -p "$evidence_dir"
     local log="$evidence_dir/run.log"
     local junit="$evidence_dir/junit.xml"
-    if [[ -e "$junit" ]] || ! (set -o noclobber; : > "$log"); then
-        echo "ERROR: choose a new evidence directory for this run: $evidence_dir" >&2
+    if [[ -e "$junit" || -L "$junit" ]] || ! (set -o noclobber; : > "$log"); then
+        echo "ERROR: choose a writable directory with no prior reports: $evidence_dir" >&2
         return 1
     fi
     {

@@ -9,7 +9,7 @@ Replay saved Chandra and WhisperX results to check OCR rendering and speech omis
 
 ## How to get to it (user POV)
 
-Run `scripts/vm --feature quality-replay` to select `tests/eval`. Add `--extended` to build a fresh wheel and run the full offline suite with coverage, including installed-wheel tests.
+Run `scripts/vm --feature quality-replay` to select `tests/eval`. Add `--extended` for the full offline suite with coverage, including installed-wheel tests. Both runs build a fresh wheel.
 
 ## Driving it with verify-transcribe
 

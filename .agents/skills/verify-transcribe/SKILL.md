@@ -34,7 +34,9 @@ python3 scripts/verify_gates.py wheel
 
 Run `scripts/vm --doctor` to diagnose missing tools, failed dependency setup or unavailable network isolation.
 
-In a prepared guest, `.agents/skills/verify-transcribe/scripts/verify.sh` waits for active worktree setup before using `uv`. Direct `--doctor --require-wheel` checks an existing archive. Direct `--feature <id> --no-build` records diagnostics for a reused wheel. Neither establishes which revision built it. Extended runs always build a fresh wheel and run the full suite.
+When run directly, `.agents/skills/verify-transcribe/scripts/verify.sh` waits for active worktree setup before using `uv`. If setup failed, inspect `.t3/setup-failed`, fix the cause and rerun `scripts/setup-worktree.sh`.
+
+Direct `--doctor --require-wheel` checks an existing archive. Direct `--feature <id> --no-build` records diagnostics for a reused wheel. Neither establishes which revision built it. Extended runs always build a fresh wheel and run the full suite.
 
 ```sh
 # Fast gate: lock checks, ruff, ty --error-on-warning, suppression guard, unit + eval tests
