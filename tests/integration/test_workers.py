@@ -4,13 +4,14 @@ Nothing here imports a GPU library or contacts Modal.
 """
 
 import hashlib
-import importlib.util
 import json
+import runpy
 import subprocess
 import sys
 from io import BytesIO
-from pathlib import Path
+from unittest.mock import Mock, patch
 
+import modal
 import pytest
 from PIL import Image
 
@@ -26,20 +27,10 @@ from transcribe.model import (
     Speech,
     validate_result,
 )
+from workers import app as workers
 
-APP_FILE = Path(__file__).resolve().parents[2] / "workers" / "app.py"
+APP_FILE = workers.__file__
 GPU_MODULES = {"torch", "vllm", "whisperx", "numpy", "chandra", "transformers"}
-
-
-def load_workers():
-    spec = importlib.util.spec_from_file_location("transcribe_workers", APP_FILE)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-workers = load_workers()
 
 
 class Scalar(float):
@@ -70,14 +61,13 @@ def sha(data: bytes) -> str:
 
 def test_app_deploys_two_l4_classes_with_one_recognize_method():
     assert workers.app.name == APP
-    assert workers.WORKER["min_containers"] == 0
-    assert workers.WORKER["max_containers"] == 1
-    assert workers.WORKER["scaledown_window"] == 60
     assert workers.OFFLINE["HF_HUB_OFFLINE"] == "1"
     assert workers.OFFLINE["TRANSFORMERS_OFFLINE"] == "1"
 
-    ocr_info = workers.OCR._get_class_service_function().info()
-    speech_info = workers.Speech._get_class_service_function().info()
+    classes = workers.app.registered_classes
+    assert set(classes) == {"OCR", "Speech"}
+    ocr_info = classes["OCR"]._get_class_service_function().info()
+    speech_info = classes["Speech"]._get_class_service_function().info()
     for info in (ocr_info, speech_info):
         assert info.method_names == ["recognize"]
         assert info.gpus == [("L4", 1)]
@@ -89,22 +79,54 @@ def test_app_deploys_two_l4_classes_with_one_recognize_method():
     assert (
         ocr_info.batching_info.max_batch_size,
         ocr_info.batching_info.wait_ms,
-    ) == (4, 100)
+    ) == (4, 1500)
     assert (speech_info.timeout, speech_info.startup_timeout) == (1800, 600)
     assert speech_info.batching_info is None
 
 
+def test_worker_autoscaling():
+    # Modal 1.7.1 omits the autoscaler settings from FunctionInfo.
+    with patch.object(modal.App, "cls", return_value=lambda cls: cls) as register:
+        module = runpy.run_path(APP_FILE)
+    scales = {
+        opts["image"]: (
+            opts["min_containers"],
+            opts["max_containers"],
+            opts["scaledown_window"],
+        )
+        for _, opts in register.call_args_list
+    }
+    assert scales == {
+        module["ocr_image"]: (0, 1, 180),
+        module["speech_image"]: (0, 1, 60),
+    }
+
+
 def test_app_imports_without_gpu_libraries():
     probe = (
-        "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('w', {str(APP_FILE)!r})\n"
-        "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n"
+        "import runpy, sys\n"
+        f"runpy.run_path({APP_FILE!r})\n"
         f"print(sorted(set(sys.modules) & {GPU_MODULES!r}))\n"
     )
     run = subprocess.run(
         [sys.executable, "-c", probe], capture_output=True, text=True, check=True
     )
     assert run.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    ("mode", "color", "expected"),
+    [("RGB", (12, 34, 56), (12, 34, 56)), ("L", 120, (120, 120, 120))],
+)
+def test_decode_png_returns_readable_rgb_pixels(mode, color, expected):
+    buf = BytesIO()
+    Image.new(mode, (8, 6), color).save(buf, "PNG")
+    data = buf.getvalue()
+    decoded = workers.decode_png(data)
+    assert decoded.mode == "RGB"
+    assert decoded.getpixel((7, 5)) == expected
+    with pytest.raises(workers.Rejected, match="PNG"):
+        workers.decode_png(data[: len(data) // 2])
 
 
 class Pages:
@@ -185,7 +207,7 @@ def test_ocr_rejects_units_that_are_not_data_and_lang():
     assert engine.calls == []
 
 
-def test_ocr_regenerates_only_repeating_pages():
+def test_ocr_regenerates_only_repeating_pages(capsys):
     engine = Pages(loops={(30, 40): 1})
     replies = engine.read(
         [{"data": png(30, 40), "lang": "auto"}, {"data": png(50, 60), "lang": "auto"}]
@@ -193,31 +215,93 @@ def test_ocr_regenerates_only_repeating_pages():
     assert [r["html"] for r in replies] == ["<p>30x40</p>", "<p>50x60</p>"]
     assert all(r["warnings"] == [] for r in replies)
     assert engine.calls == [(2, 0), (1, 1)]
+    [event] = logged(capsys)
+    assert [unit["retries"] for unit in event["units"]] == [1, 0]
+
+
+REPEATS = "output still repeats after retry"
+LIMIT = "output stopped at the 12384-token limit"
 
 
 @pytest.mark.parametrize(
-    ("loops", "finish", "expected_calls", "must_include", "must_exclude", "exact"),
+    ("repeats", "finish", "error"),
     [
-        ({(30, 40): 99}, "stop", 2, ("repeats",), ("token limit",), None),
-        ({}, "length", 1, ("token limit",), ("repeats",), None),
-        ({}, "abort", 1, (), (), "incomplete OCR output"),
-        ({}, None, 1, (), (), "incomplete OCR output"),
-        ({(30, 40): 99}, "length", 2, ("repeats", "token limit"), (), None),
+        (True, "stop", REPEATS),
+        (False, "length", LIMIT),
+        (False, "abort", "incomplete OCR output"),
+        (False, None, "incomplete OCR output"),
+        (True, "length", f"{REPEATS}; {LIMIT}"),
     ],
 )
-def test_incomplete_output_is_never_published(
-    loops, finish, expected_calls, must_include, must_exclude, exact
-):
-    engine = Pages(loops=loops, finish=finish)
+def test_incomplete_output_is_never_published(repeats, finish, error):
+    engine = Pages(loops={(30, 40): 2} if repeats else {}, finish=finish)
     [reply] = engine.read([{"data": png(30, 40), "lang": "auto"}])
-    assert set(reply) == {"error"}
-    assert len(engine.calls) == expected_calls
-    if exact is not None:
-        assert reply == {"error": exact}
-    for fragment in must_include:
-        assert fragment in reply["error"]
-    for fragment in must_exclude:
-        assert fragment not in reply["error"]
+    assert reply == {"error": error}
+    assert len(engine.calls) == (2 if repeats else 1)
+
+
+@pytest.mark.parametrize("intro", [1, 59, 90, 294, 598, None])
+def test_language_uses_the_first_speech_after_silence(intro, monkeypatch):
+    monkeypatch.setattr(workers, "SAMPLE_RATE", 16)
+    second = 2 * workers.SAMPLE_RATE
+    pcm = bytearray(600 * second)
+    speech = b"\x01\x01" * (2 * workers.SAMPLE_RATE)
+    if intro is not None:
+        pcm[intro * second : (intro + 2) * second] = speech
+    windows = []
+
+    def voice_activity(payload):
+        assert payload["sample_rate"] == 16
+        data = payload["waveform"].tobytes()
+        windows.append(len(data) / second)
+        start = data.find(b"\x01")
+        if start == -1:
+            return []
+        return [{"start": start / second, "end": (data.rindex(b"\x01") + 1) / second}]
+
+    vad = Mock(side_effect=voice_activity)
+    vad.preprocess_audio.side_effect = lambda audio: audio
+    vad.merge_chunks.side_effect = lambda scores, size, **kwargs: scores
+    asr = Mock(vad_model=vad, _vad_params={"vad_onset": 0.5, "vad_offset": 0.363})
+    asr.detect_language.return_value = "es"
+    detect, _ = workers.speech_handlers(asr, Mock(), memoryview)
+    language = detect(bytes(pcm))
+    assert max(windows) <= 270
+    if intro is None:
+        assert language is None
+        asr.detect_language.assert_not_called()
+    else:
+        assert language == "es"
+        asr.detect_language.assert_called_once()
+        assert asr.detect_language.call_args.args[0].tobytes() == speech
+    if intro == 1:
+        assert windows == [60]
+
+
+def test_aligner_is_loaded_only_for_nonempty_segments_and_reused_per_language():
+    asr = Mock()
+    whisperx = Mock()
+    whisperx.load_align_model.side_effect = lambda lang, device, **kw: (
+        lang,
+        kw["model_name"],
+    )
+    whisperx.align.side_effect = lambda segments, model, meta, *args, **kw: {
+        "segments": [{"language": model, "bundle": meta}]
+    }
+    _, transcribe = workers.speech_handlers(asr, whisperx, memoryview)
+    asr.transcribe.return_value = {"segments": []}
+    assert transcribe(b"\0\0", "en") == []
+    whisperx.load_align_model.assert_not_called()
+
+    asr.transcribe.return_value = {"segments": [{"text": "hello"}]}
+    for lang in ("es", "en", "es"):
+        assert transcribe(b"\0\0", lang) == [
+            {"language": lang, "bundle": workers.ALIGNERS[lang].bundle}
+        ]
+    assert [call.args[0] for call in whisperx.load_align_model.call_args_list] == [
+        "es",
+        "en",
+    ]
 
 
 class Listener:
@@ -329,9 +413,7 @@ def test_speech_without_speech_is_an_empty_result(
     assert Speech.model_validate(reply) == Speech(
         language=expected_language, segments=[], warnings=["no speech detected"]
     )
-    assert listener.detected == (
-        [unit["data"]] if unit["data"] and unit["lang"] == "auto" else []
-    )
+    assert listener.detected == ([unit["data"]] if unit["data"] else [])
     assert listener.transcribed == []
 
 

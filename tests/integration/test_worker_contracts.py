@@ -9,6 +9,7 @@ import modal._functions
 import modal.config
 
 from transcribe import media, model, provider
+from transcribe.billing import TerminalFailure
 from workers import app as workers
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,5 +58,6 @@ def test_modal_sdk_tripwires():
     assert hasattr(modal.exception, "InputCancellation")
     assert issubclass(modal.exception.InputCancellation, BaseException)
     assert not issubclass(modal.exception.InputCancellation, Exception)
-    assert hasattr(modal.exception, "FunctionCallError")
+    error = modal.exception.FunctionCallError("worker failed")
+    assert isinstance(provider.classify_fetch("fc-1", error), TerminalFailure)
     assert "max_throttle_wait" in modal.config._SETTINGS
