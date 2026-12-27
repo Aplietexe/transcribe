@@ -93,24 +93,17 @@ Callers already waiting for a failed request receive the same terminal error. A 
 
 ## Verify a change
 
-For development on Heaven, run `scripts/vm --fast` or `scripts/vm --extended`
-from the Git root with the Heaven CLI signed in. Review tracked changes
-and stage new source files first. Linux CI also runs on Heaven. The Windows
-and macOS client jobs use native GitHub runners. This leaves the production
-Modal workspaces, GPU workers and shared cache unchanged.
+Use `scripts/vm --fast` for a single check or `scripts/vm --extended` for offline PR proof.
+Run from the Git root with `hvn` signed in, Bash, `flock` and `jq`. A first run builds the shared
+tools snapshot. [Reuse a private checkout](AGENTS.md#heaven-for-linux-verification) for repeated tests.
+Linux CI runs on Heaven. The Windows and macOS client jobs use native GitHub runners.
 
-To reproduce the offline checks inside a prepared Linux environment, run
-these commands from the root after installing development dependencies.
+Inside a prepared Linux environment with FFmpeg, jq, ripgrep and unprivileged network namespaces, run the same offline checks directly.
 
 ```sh
-uv build --wheel
-.venv/bin/ruff check .
-.venv/bin/ruff format --check .
-.venv/bin/ty check
-.venv/bin/pytest --cov=transcribe --cov-report=term-missing
+uv sync --locked --extra host
+.agents/skills/verify-transcribe/scripts/verify.sh --extended
 ```
-
-Linux system tests install the wheel outside the checkout. They also require jq, ripgrep, and FFmpeg. The live test is outside normal discovery. It requires a deliberately selected installed executable, approved workspace, and synthetic fixtures. Never point it at a directory of project documents.
 
 For a live check, generate the references on a Mac with the Mónica and Samantha voices. Use `uv run --with pillow python scripts/fixtures.py /path/to/new-fixtures`. Copy those files to WSL. Select a configuration directory with exactly one enrolled workspace. Run this once per authorized deployment.
 
