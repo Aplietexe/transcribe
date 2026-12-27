@@ -14,6 +14,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from PIL import Image
+from PIL.TiffImagePlugin import TiffImageFile
 
 from tests.fakes.audio import speech_flac
 from transcribe import media
@@ -264,6 +265,16 @@ def test_unsigned_tiff_keeps_tones_in_order_across_the_sign_bit(tmp_path):
     assert near(image, (2, 0), (255, 255, 255))
 
 
+@pytest.mark.parametrize("width", [12, 24])
+def test_shrinking_full_range_tiff_keeps_bright_edges(tmp_path, monkeypatch, width):
+    scan = Image.new("I", (width, 1), -(2**31))
+    scan.paste(2**31 - 1, (width // 2, 0, width, 1))
+    scan.save(tmp_path / "scan", "TIFF")
+    monkeypatch.setattr(media, "PIXELS", 6)
+    row = decoded(load(tmp_path / "scan")[1]).convert("L").tobytes()
+    assert row[:2] == b"\0\0" and row[-2:] == b"\xff\xff"
+
+
 @pytest.mark.parametrize(
     ("size", "expected"), [((500, 1), (100, 1)), ((1, 500), (1, 100))]
 )
@@ -316,6 +327,19 @@ def test_multiframe_images_are_refused(tmp_path, format):
         append_images=[Image.new("RGB", (8, 8), BLUE)],
     )
     with pytest.raises(Failure, match="2 frames") as err:
+        request_for(path)
+    assert err.value.code == 2
+
+
+def test_tiff_with_broken_second_frame_is_an_input_error(tmp_path):
+    path = tmp_path / "fax.tiff"
+    page = Image.new("L", (8, 8))
+    page.save(path, save_all=True, append_images=[page])
+    with TiffImageFile(path) as fax:
+        fax.seek(1)
+        offset = fax.tag_v2.offset
+    path.write_bytes(path.read_bytes()[:offset] + bytes(6))
+    with pytest.raises(Failure) as err:
         request_for(path)
     assert err.value.code == 2
 
@@ -606,14 +630,19 @@ def test_cmyk_palette_la_and_float_tiff_images(tmp_path):
     assert near(flat_f, (5, 5), (127, 127, 127))
 
 
-def test_truncated_png_opens_but_fails_during_pixel_decode(tmp_path):
+@pytest.mark.parametrize("damage", ["truncated", "bad-compression-method"])
+def test_damaged_png_opens_but_fails_during_pixel_decode(tmp_path, damage):
     good_png = tmp_path / "good.png"
     Image.new("RGB", (64, 64), RED).save(good_png, format="PNG")
     raw_png = good_png.read_bytes()
-    trunc = tmp_path / "trunc.png"
-    trunc.write_bytes(raw_png[: len(raw_png) // 2])
+    damaged = tmp_path / "damaged.png"
+    if damage == "truncated":
+        damaged.write_bytes(raw_png[: len(raw_png) // 2])
+    else:
+        broken_text = b"\0\0\0\x03zTXtx\0\x01" + bytes(4)
+        damaged.write_bytes(raw_png[:-12] + broken_text + raw_png[-12:])
     with (
-        prepare(trunc, DIGEST, None, None, None) as source,
+        prepare(damaged, DIGEST, None, None, None) as source,
         pytest.raises(Failure) as err,
     ):
         payload(source)
