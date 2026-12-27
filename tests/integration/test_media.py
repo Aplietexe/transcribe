@@ -228,10 +228,63 @@ def test_transparency_becomes_white(tmp_path):
     assert flat.getpixel((7, 5)) == (0, 0, 0)
 
 
-def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path):
-    Image.new("I;16", (10, 10), 30000).save(tmp_path / "scan", "PNG")
+@pytest.mark.parametrize("format", ["PNG", "TIFF"])
+def test_sixteen_bit_scan_keeps_its_gray_level(tmp_path, format):
+    Image.new("I;16", (10, 10), 30000).save(tmp_path / "scan", format)
     scan = decoded(load(tmp_path / "scan")[1])
-    assert near(scan, (5, 5), (117, 117, 117))
+    assert scan.getpixel((5, 5)) == (117, 117, 117)
+
+
+@pytest.mark.parametrize(
+    "tones",
+    [
+        (100_000, 550_000, 1_000_000),
+        (-100_000, -50_000, 0),
+        (2**31 - 3, 2**31 - 2, 2**31 - 1),
+    ],
+)
+def test_integer_tiff_keeps_distinct_tones(tmp_path, tones):
+    scan = Image.new("I", (3, 1))
+    scan.putdata(tones)
+    scan.save(tmp_path / "scan", "TIFF")
+    image = decoded(load(tmp_path / "scan")[1])
+    for x, gray in enumerate((0, 127, 255)):
+        assert near(image, (x, 0), (gray, gray, gray))
+
+
+def test_unsigned_tiff_keeps_tones_in_order_across_the_sign_bit(tmp_path):
+    path = tmp_path / "unsigned.tif"
+    scan = Image.new("I", (3, 1))
+    scan.putdata((0, 2**31 - 1, -1))
+    scan.save(path)
+    # Pillow writes signed samples. Change only the TIFF SampleFormat tag.
+    signed = struct.pack("<HHII", 339, 3, 1, 2)
+    unsigned = struct.pack("<HHII", 339, 3, 1, 1)
+    path.write_bytes(path.read_bytes().replace(signed, unsigned))
+    image = decoded(load(path)[1])
+    assert near(image, (0, 0), (0, 0, 0))
+    assert near(image, (1, 0), (127, 127, 127))
+    assert near(image, (2, 0), (255, 255, 255))
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"), [((500, 1), (100, 1)), ((1, 500), (1, 100))]
+)
+def test_thin_images_fit_the_pixel_budget(tmp_path, monkeypatch, size, expected):
+    strip = tmp_path / "strip.png"
+    Image.new("RGB", size, RED).save(strip)
+    monkeypatch.setattr(media, "PIXELS", 100)
+    assert decoded(load(strip)[1]).size == expected
+
+
+@pytest.mark.parametrize("chunk", [b"", b"\0\0\0\x01IHDR\0", b"\0\0\0\rIHDR\0"])
+def test_malformed_png_header_is_an_input_error(tmp_path, monkeypatch, chunk):
+    path = tmp_path / "bad.png"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk)
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(Failure, match="image") as err:
+        request_for(path)
+    assert err.value.code == 2
 
 
 def test_phone_jpeg_with_a_gain_map_uses_the_primary_image(tmp_path):
@@ -512,7 +565,7 @@ def test_png_with_embedded_pdf_magic_is_detected_as_image(tmp_path):
     assert near(decoded(data), (8, 8), RED)
 
 
-def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path, monkeypatch):
+def test_cmyk_palette_la_and_float_tiff_images(tmp_path):
     # CMYK JPEG
     cmyk = tmp_path / "cmyk.jpg"
     Image.new("CMYK", (20, 20), (0, 255, 255, 0)).save(cmyk, format="JPEG")
@@ -570,11 +623,6 @@ def test_cmyk_palette_la_float_tiff_and_extreme_aspect_images(tmp_path, monkeypa
     ):
         payload(source)
     assert err.value.code == 2
-
-    strip = tmp_path / "strip.png"
-    Image.new("RGB", (500, 1), RED).save(strip, format="PNG")
-    monkeypatch.setattr("transcribe.media.PIXELS", 100)
-    assert decoded(load(strip)[1]).size == (224, 1)
 
 
 def test_select_and_fit_extreme_boundaries():
