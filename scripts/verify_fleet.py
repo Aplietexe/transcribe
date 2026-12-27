@@ -49,8 +49,6 @@ def _probe(frame: str) -> None:
         raise RuntimeError(
             f"CLI and uv tool versions disagree: {version!r}, {package_version()}"
         )
-    print(version, flush=True)
-
     cfg = settings()
     command = helper_command(cfg)
     request = Request(protocol=1, digest="0" * 64, kind="image", pages=(1,), scope=())
@@ -69,7 +67,7 @@ def _probe(frame: str) -> None:
     reply = Error.model_validate_json(receive(stream))
     if reply.code != 77:
         raise RuntimeError(f"expected exit-77 error frame, got {reply}")
-    sys.stdout.buffer.write(hello.model_dump_json().encode() + b"\n")
+    sys.stdout.buffer.write(f"{version}\n{hello.model_dump_json()}\n".encode())
 
     replay = ["/bin/cat", frame]
     if cfg.host == "wsl":
@@ -85,14 +83,12 @@ def _client_command(host: str, frame: Path) -> list[str]:
     encoded = base64.b64encode(source.encode()).decode()
     run = f"import base64; exec(base64.b64decode('{encoded}'))"
     if host == "pc":
-        return [
-            "ssh",
-            "pc",
-            (
-                '$py = Join-Path (uv tool dir) "transcribe-filter\\Scripts\\python.exe"; '
-                f'& $py -I -c "{run}"; exit $LASTEXITCODE'
-            ),
-        ]
+        command = (
+            "$tools = uv tool dir; if (-not $?) { exit 1 }; "
+            '$py = Join-Path $tools "transcribe-filter\\Scripts\\python.exe"; '
+            f'& $py -I -c "{run}"'
+        )
+        return ["ssh", "pc", command]
     if host == "mac":
         command = (
             'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; '
@@ -160,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     print("Versions:", json.dumps(versions, indent=2))
     print("Hello versions:", json.dumps(hello_versions, indent=2))
     print("Cache roots:", json.dumps(cache_roots, indent=2))
-    print("Large-frame CLI bytes:", json.dumps(sizes, indent=2))
+    print("Large-frame client bytes:", json.dumps(sizes, indent=2))
     if args.wheel:
         digest = hashlib.sha256(args.wheel.read_bytes()).hexdigest()
         print(f"Reference wheel SHA-256: {digest} (installed files were not compared)")
