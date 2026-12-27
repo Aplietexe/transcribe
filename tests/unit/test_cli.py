@@ -4,11 +4,13 @@ import io
 import json
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
+from tests.wire_helpers import hello_frame
 from transcribe.cli import (
     exchange,
     helper_command,
@@ -20,23 +22,12 @@ from transcribe.cli import (
 from transcribe.config import Settings
 from transcribe.media import Media, prepare
 from transcribe.model import Failure, Request
-from transcribe.wire import (
-    MAGIC,
-    Hello,
-    receive,
-    receive_hello,
-    send,
-    send_hello,
-)
+from transcribe.wire import Hello, receive, receive_hello, send, send_hello
 
 
-def replies(*events: dict[object, object], with_hello: bool = True) -> io.BytesIO:
+def replies(*events: dict[object, object]) -> io.BytesIO:
     incoming = io.BytesIO()
-    if with_hello:
-        send_hello(
-            incoming,
-            Hello(version="0.1.3", cache_root="/tmp/c", config_path="/tmp/cfg"),
-        )
+    incoming.write(hello_frame())
     for event in events:
         send(incoming, json.dumps(event).encode())
     incoming.seek(0)
@@ -44,16 +35,10 @@ def replies(*events: dict[object, object], with_hello: bool = True) -> io.BytesI
 
 
 class ChunkedReader(io.BytesIO):
-    """Simulates an unbuffered pipe returning at most `step` bytes per read()."""
-
-    def __init__(self, data: bytes, step: int = 1):
-        super().__init__(data)
-        self.step = step
-
     def read(self, size: int | None = -1) -> bytes:
         if size is None or size < 0:
             return super().read()
-        return super().read(min(size, self.step))
+        return super().read(min(size, 3))
 
 
 def test_payload_only_when_requested_and_ack_after_output(tmp_path, capsysbinary):
@@ -76,6 +61,23 @@ def test_payload_only_when_requested_and_ack_after_output(tmp_path, capsysbinary
     captured = capsysbinary.readouterr()
     assert captured.out == "á\n".encode()
     assert b"preparing" in captured.err
+
+
+def test_failed_stdout_flush_leaves_page_unacknowledged(tmp_path, monkeypatch):
+    req = Request(protocol=1, digest="1" * 64, kind="image", pages=(1,))
+    incoming = replies({"page": 1, "result": {"width": 1, "height": 1, "html": "ok"}})
+    outgoing = io.BytesIO()
+
+    def broken_pipe():
+        raise BrokenPipeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout.buffer, "flush", broken_pipe)
+        with pytest.raises(BrokenPipeError):
+            exchange(Media(req, tmp_path / "absent"), False, incoming, outgoing)
+    outgoing.seek(0)
+    assert json.loads(receive(outgoing))["pages"] == [1]
+    assert outgoing.read() == b""
 
 
 def test_picture_only_pdf_checks_cached_and_requested_pages(tmp_path, capsysbinary):
@@ -106,14 +108,19 @@ def test_picture_only_pdf_checks_cached_and_requested_pages(tmp_path, capsysbina
     assert receive(output) == receive(output) == output.read() == b""
 
 
-def test_chunked_unbuffered_reads_reassemble_large_frames():
+@pytest.mark.parametrize("buffered", [False, True])
+def test_short_reads_reassemble_greeting_and_large_frame(buffered):
     payload = bytes(range(256)) * 512  # 128 KiB
     buf = io.BytesIO()
-    send_hello(buf, Hello(version="0.1.3", cache_root="/c", config_path="/cfg"))
+    send_hello(buf, Hello(version="0.1.4", cache_root="/c", config_path="/cfg"))
+    greeting = buf.getvalue()
+    assert greeting[:4] == b"TR01"
+    assert int.from_bytes(greeting[4:8], "big") == len(greeting) - 8
     send(buf, payload)
-    reader = ChunkedReader(buf.getvalue(), step=7)
+    buf.seek(0)
+    reader = io.BufferedReader(buf, 2) if buffered else ChunkedReader(buf.getvalue())
     hello = receive_hello(reader)
-    assert hello.protocol == 1 and hello.version == "0.1.3"
+    assert hello.protocol == 1 and hello.version == "0.1.4"
     assert receive(reader) == payload
 
 
@@ -126,7 +133,8 @@ def test_chunked_unbuffered_reads_reassemble_large_frames():
         ),
         (b"Welcome to Ubuntu 24.04\n", "Welcome to Ubuntu"),
         (b"", "closed before handshake"),
-        (MAGIC + b"\x00\x00\x00\x16" + b'{"kind":"hello","p":2}', "protocol mismatch"),
+        (b'TR01\x00\x00\x00\x16{"kind":"hello","p":2}', "protocol mismatch"),
+        (hello_frame(protocol=2), "protocol mismatch"),
     ],
 )
 def test_non_protocol_launcher_output_is_exit_75(raw: bytes, snippet: str):
@@ -268,6 +276,10 @@ def test_helper_command_per_platform():
 
 @pytest.mark.parametrize("name", [".", "missing", "empty", "https://example.com/a.pdf"])
 def test_reject_before_host(tmp_path, name, monkeypatch, capsys):
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("invalid input launched a subprocess")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected_launch)
     cfg_dir = tmp_path / "cfg" / "transcribe"
     cfg_dir.mkdir(parents=True)
     (cfg_dir / "config.toml").write_text('host = "wsl"\n', encoding="utf-8")
@@ -284,7 +296,8 @@ def test_cli_flags_version_and_mutual_exclusion(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["transcribe", "--version"])
     with pytest.raises(SystemExit) as exited:
         main()
-    assert exited.value.code == 0 and "transcribe" in capsys.readouterr().out
+    assert exited.value.code == 0
+    assert capsys.readouterr().out == f"transcribe {version('transcribe-filter')}\n"
 
     monkeypatch.setattr(
         sys, "argv", ["transcribe", "--pages", "1", "--lang", "es", "x"]
