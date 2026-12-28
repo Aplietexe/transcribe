@@ -18,15 +18,16 @@ RED, WHITE = (240, 0, 0), (255, 255, 255)
 
 
 def look(unit: dict) -> dict:
-    """A model that says which corner of the picture is red, and how large the picture is."""
+    """A model that says which corner of the picture is marked, and how large it is."""
     with Image.open(io.BytesIO(unit["data"])) as image:
         w, h = image.size
-        dots = np.asarray(image, int)
+        assert w * h < 178_956_970  # What Pillow opens, unless told otherwise.
+        dots = np.asarray(image)
     left, right, top, bottom = w // 9, w * 8 // 9, h // 9, h * 8 // 9
     places = [(top, left), (top, right), (bottom, right), (bottom, left)]
-    near = [abs(dots[place] - RED).sum() < 90 for place in places]
-    assert near.count(True) == 1, near
-    return {"html": f"<p>{CORNERS[near.index(True)]}, {w} by {h}</p>"}
+    marked = [(255 - dots[place]).sum() > 90 for place in places]
+    assert marked.count(True) == 1, marked
+    return {"html": f"<p>{CORNERS[marked.index(True)]}, {w} by {h}</p>"}
 
 
 class Sheet(NamedTuple):
@@ -113,11 +114,15 @@ def test_pdf(seed, ask, tmp_path):
         assert w * h >= min(wide * high * (300 / 72) ** 2 * 0.98, 3072 * 2048)
 
 
+# The formats that can say in EXIF how a phone or scanner was held.
+TURNED = ["AVIF", "JPEG", "PNG", "TIFF", "WEBP"]
+
+
 def photo(chance: random.Random, kind: str) -> tuple[Image.Image, dict]:
     size = chance.randint(60, 400), chance.randint(60, 400)
     image = Image.new("RGB", size, WHITE)
     image.paste(RED, (0, 0, size[0] // 3, size[1] // 3))
-    modes = {"PNG": ["RGB", "RGBA", "P"], "TIFF": ["RGB", "CMYK", "P"]}
+    modes = {"PNG": ["RGB", "RGBA", "P"], "TIFF": ["RGB", "L", "CMYK", "P"]}
     mode = chance.choice(modes.get(kind, ["RGB"]))
     options: dict = {"format": kind}
     if mode == "RGBA":
@@ -128,7 +133,7 @@ def photo(chance: random.Random, kind: str) -> tuple[Image.Image, dict]:
         image.putalpha(see)
     elif mode != "RGB":
         image = image.convert(mode)
-    if kind in ("JPEG", "WEBP") and chance.random() < 0.8:
+    if kind in TURNED and chance.random() < 0.8:
         # How a phone was held: the stored picture and what turns it upright.
         orientation, back = chance.choice(
             [
@@ -144,7 +149,7 @@ def photo(chance: random.Random, kind: str) -> tuple[Image.Image, dict]:
     return image, options
 
 
-@pytest.mark.parametrize("kind", ["PNG", "JPEG", "WEBP", "TIFF", "HEIF"])
+@pytest.mark.parametrize("kind", [*TURNED, "BMP", "GIF", "HEIF", "JPEG2000", "PPM"])
 def test_image(kind, ask, tmp_path):
     for seed in range(15):
         image, options = photo(random.Random(seed), kind)
@@ -153,6 +158,16 @@ def test_image(kind, ask, tmp_path):
         code, text = ask(look, file)
         assert code == 0, text
         assert text.startswith("top left"), (seed, text)
+
+
+def test_large_scan(ask, tmp_path):
+    drawing = Image.new("1", (14000, 13000), 1)
+    drawing.paste(0, (0, 0, 4000, 4000))
+    drawing.save(tmp_path / "drawing.png")
+    code, text = ask(look, tmp_path / "drawing.png")
+    assert code == 0, text
+    w, h = (int(side) for side in text.split(", ")[1].split(" by "))
+    assert w / h == pytest.approx(14 / 13, rel=0.01) and w * h > 3072 * 2048
 
 
 RECORDINGS = {

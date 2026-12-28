@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every check. Arguments go to pytest: ./check tests/unit runs only those tests.
+# Run every check. Arguments go to pytest: ./check tests/test_text.py runs only those tests.
 set -euo pipefail
 cd "$(dirname "$0")"
 unset VIRTUAL_ENV

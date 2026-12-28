@@ -1,6 +1,5 @@
 """A project rule holds however a path gets to the project. Runs on all three computers."""
 
-import itertools
 import os
 import random
 import sys
@@ -19,43 +18,49 @@ def spellings(path: Path) -> list[str]:
     return ways
 
 
-def test_every_way_to_a_file(tmp_path, monkeypatch):
-    """The file, a link to it, and the current folder, each inside or outside of a project."""
+@pytest.mark.parametrize("seed", range(8))
+def test_every_way_to_a_file(seed, tmp_path, monkeypatch):
+    """Files, folders and links to them, in projects that link to each other in any way."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    inside, outside = tmp_path / "Proyecto ñ/deep", tmp_path / "other/deep"
-    for folder in (inside, outside):
+    chance = random.Random(seed)
+    # Each place with the projects that one gets into on the way.
+    folders, files = [], []
+    for project in ("Proyecto ñ", "other", "third"):
+        folder = tmp_path / project / "deep"
         (folder / "x").mkdir(parents=True)
         (folder / "talk.wav").touch()
-    linked = []
-    for place, target in itertools.product((inside, outside), repeat=2):
-        name = f"link-to-{target.parent.name}"
-        (place / f"{name}.wav").symlink_to(target / "talk.wav")
-        (place / name).symlink_to(target, target_is_directory=True)
-        held = inside in (place, target)
-        linked += [(place / f"{name}.wav", held), (place / name / "talk.wav", held)]
-    (tmp_path / "way in").symlink_to(inside.parent, target_is_directory=True)
-    files = [(inside / "talk.wav", True), (outside / "talk.wav", False), *linked]
+        folders.append((folder, {project}))
+    for number in range(8):
+        place, passed = chance.choice(folders)
+        target, further = chance.choice(folders)
+        link = place / f"link {number}"
+        if chance.random() < 0.6:
+            link.symlink_to(target, target_is_directory=True)
+            folders.append((link, passed | further))
+        else:
+            file, further = chance.choice([(target / "talk.wav", further), *files])
+            link.symlink_to(file)
+            files.append((link, passed | further))
+    files += [(folder / "talk.wav", passed) for folder, passed in folders]
+    (tmp_path / "way in").symlink_to(tmp_path / "Proyecto ñ", target_is_directory=True)
+    (tmp_path / "gone").mkdir()
 
-    for root in (
-        inside.parent,
-        "~/Proyecto ñ",
-        tmp_path / "way in",
-        "~/gone/../way in",
-    ):
-        if root == "~/gone/../way in":
-            (tmp_path / "gone").mkdir()
-        rules = [config.Rule(str(root), []), config.Rule(str(tmp_path / "none"), [])]
-        for current in (inside, outside):
-            monkeypatch.chdir(current)
-            for file, held in files:
-                for spelled in spellings(file):
-                    if held or current == inside:
-                        with pytest.raises(Failure) as refusal:
-                            config.allowed(rules, Path(spelled))
-                        assert refusal.value.code == 77
-                    else:
-                        assert config.allowed(rules, Path(spelled)) is None
+    roots = [tmp_path / "Proyecto ñ", "~/Proyecto ñ", tmp_path / "way in"]
+    roots.append("~/gone/../way in")
+    for current, passed in folders:
+        root = str(chance.choice(roots))
+        rules = [config.Rule(root, []), config.Rule(str(tmp_path / "none"), [])]
+        monkeypatch.chdir(current)
+        monkeypatch.setenv("PWD", str(current))
+        for file, further in files:
+            for spelled in spellings(file):
+                if "Proyecto ñ" in passed | further:
+                    with pytest.raises(Failure) as refusal:
+                        config.allowed(rules, Path(spelled))
+                    assert refusal.value.code == 77
+                else:
+                    assert config.allowed(rules, Path(spelled)) is None
 
 
 def test_rules_within_rules(tmp_path, monkeypatch):

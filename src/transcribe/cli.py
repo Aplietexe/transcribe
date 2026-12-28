@@ -82,9 +82,10 @@ def ask(file: IO[bytes], options: list[str]) -> int:
                 said = (first + helper.stdout.read()).decode(errors="replace")
                 said = " ".join(said.replace("\0", "").split())
                 raise Failure(f"WSL does not answer. {said}", 75)
-            while text := helper.stdout.read1():
-                sys.stdout.buffer.write(text)
-                sys.stdout.buffer.flush()
+            for line in helper.stdout:
+                if line.endswith(b"\n"):  # If not, the connection broke in the middle.
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
         except BrokenPipeError:
             # The reader, for example head, has enough.
             helper.kill()

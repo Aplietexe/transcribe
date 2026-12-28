@@ -26,7 +26,7 @@ CONVERTER = Converter(
 
 
 # Such as 5. or 2.1) or (b) or [iv], which the model often writes into the item itself.
-OWN_LABEL = re.compile(r"[(\[]?(\d+(\.\d+)*|[a-z]|[ivx]+)[.)\]]", re.IGNORECASE)
+OWN_LABEL = re.compile(r"[(\[]?(\d+(?:\.\d+)*|[a-z]|[ivx]+)[.)\]]\s+\S", re.IGNORECASE)
 
 
 def markdown(html: str) -> str:
@@ -43,7 +43,7 @@ def markdown(html: str) -> str:
         items = numbered("li", recursive=False)
         hidden = "list-style-type: none" in str(numbered.get("style"))
         label = LABELS.get(numbered.get("type"))
-        if hidden or all(OWN_LABEL.match(item.get_text().strip()) for item in items):
+        if hidden or labelled([item.get_text().strip() for item in items]):
             numbered.name = "ul"
         elif label:
             for number, item in enumerate(items, 1):
@@ -66,6 +66,20 @@ def roman(number: int) -> str:
         text += sign * (number // value)
         number %= value
     return text
+
+
+def labelled(items: list[str]) -> bool:
+    """Whether items have labels of their own. Those rise, unlike answers: (d), (a), (a)."""
+    matches = [OWN_LABEL.match(item) for item in items]
+    labels = [match[1].lower() for match in matches if match]
+    if len(labels) < len(items):
+        return False
+    for kind in (letters, roman):
+        order = {kind(number): number for number in range(1, 40)}
+        places = [order.get(label, 0) for label in labels]
+        if all(places) and places == sorted(set(places)):
+            return True
+    return all(label[0].isdigit() for label in labels)
 
 
 LABELS = {

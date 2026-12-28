@@ -52,6 +52,10 @@ def test_looks():
         "- iv. fourth",
         "2. two",
         "- point",
+        "3. (a)",
+        "1. 1.30 m",
+        "2. (a) 9 V (b) 12 V",
+        "- (c) right",
         "Text outside of every block",
     ]:
         assert line in exercises.splitlines()

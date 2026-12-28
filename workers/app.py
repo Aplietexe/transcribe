@@ -6,7 +6,6 @@ is {"html": …} for a page, {"sentences": […]} for a recording, or {"error": 
 
 import io
 import tempfile
-from collections.abc import Callable
 from pathlib import Path
 
 import modal
@@ -23,7 +22,6 @@ ALIGNERS = {
     "es": "VOXPOPULI_ASR_BASE_10K_ES",
 }
 MODELS = "/models"
-SENTENCES = "/usr/share/nltk_data"
 PAGES_AT_ONCE = 4
 
 # nvidia/cuda:12.9.1-devel-ubuntu24.04 and 12.4.1-cudnn-runtime-ubuntu22.04
@@ -32,21 +30,8 @@ CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe
 HERE = Path(__file__).resolve().parent
 
 
-def fetch_chandra() -> None:
-    from huggingface_hub import snapshot_download  # ty: ignore[import-not-found]
-
-    snapshot_download(CHANDRA[0], revision=CHANDRA[1], local_dir=MODELS)
-
-
-def fetch_whisper() -> None:
-    import nltk  # ty: ignore[import-not-found]
-    import whisperx  # ty: ignore[import-not-found]
-    from huggingface_hub import snapshot_download  # ty: ignore[import-not-found]
-
-    snapshot_download(WHISPER[0], revision=WHISPER[1], local_dir=MODELS)
-    nltk.download("punkt_tab", download_dir=SENTENCES)
-    for lang, name in ALIGNERS.items():
-        whisperx.load_align_model(lang, "cpu", model_name=name, model_dir=MODELS)
+def download(repository: str, revision: str) -> str:
+    return f"hf download {repository} --revision {revision} --local-dir {MODELS}"
 
 
 OFFLINE = {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "DO_NOT_TRACK": "1"}
@@ -59,7 +44,7 @@ ocr_image = (
     modal.Image.from_registry(CUDA_DEVEL, add_python="3.12")
     .apt_install("build-essential")
     .uv_sync(str(HERE / "ocr"), uv_version="0.11.2")
-    .run_function(fetch_chandra)
+    .run_commands(download(*CHANDRA))
     .env(OFFLINE | VLLM)
     .add_local_python_source("transcribe")
 )
@@ -67,7 +52,15 @@ speech_image = (
     modal.Image.from_registry(CUDA_RUNTIME, add_python="3.12")
     .apt_install("ffmpeg")
     .uv_sync(str(HERE / "speech"), uv_version="0.11.2")
-    .run_function(fetch_whisper)
+    .run_commands(
+        download(*WHISPER),
+        "python -m nltk.downloader -d /usr/share/nltk_data punkt_tab",
+        *(
+            f"python -c 'import whisperx; whisperx.load_align_model("
+            f'"{lang}", "cpu", model_name="{name}", model_dir="{MODELS}")\''
+            for lang, name in ALIGNERS.items()
+        ),
+    )
     .env(OFFLINE)
     .add_local_python_source("transcribe")
 )
@@ -88,24 +81,10 @@ def worker(image: modal.Image, memory: int, scaledown_window: int):
     )
 
 
-def read(pages: list, generate: Callable[[list, int], list[dict]]) -> list[dict]:
-    """The reply for each page. A page that fails gets one more, less strict, try."""
-    replies = generate(pages, 0)
-    failed = [i for i, reply in enumerate(replies) if "error" in reply]
-    if failed:
-        second = generate([pages[i] for i in failed], 1)
-        for i, reply in zip(failed, second, strict=True):
-            replies[i] = reply
-    return replies
-
-
 @worker(ocr_image, memory=24576, scaledown_window=180)
 class OCR:
     @modal.enter(snap=True)
     def load(self):
-        from chandra.model.util import (  # ty: ignore[import-not-found]
-            detect_repeat_token,
-        )
         from chandra.prompts import PROMPT_MAPPING  # ty: ignore[import-not-found]
         from chandra.settings import settings  # ty: ignore[import-not-found]
         from PIL import Image
@@ -135,15 +114,7 @@ class OCR:
             enable_thinking=False,
         )
 
-        def reply(written) -> dict:
-            text = written.text
-            if detect_repeat_token(text) or detect_repeat_token(text, cut_from_end=50):
-                return {"error": "the model repeated itself without end"}
-            if written.finish_reason != "stop":
-                return {"error": "the model did not finish the page"}
-            return {"html": text}
-
-        def generate(pages: list, attempt: int) -> list[dict]:
+        def generate(pages: list, attempt: int) -> list:
             sampling = SamplingParams(
                 temperature=0.2 * attempt,
                 top_p=0.95 if attempt else 1.0,
@@ -155,7 +126,7 @@ class OCR:
                 for page in pages
             ]
             written = llm.generate(requests, sampling, use_tqdm=False)
-            return [reply(page.outputs[0]) for page in written]
+            return [page.outputs[0] for page in written]
 
         self.generate = generate
         # The first page is slow. Read one now, so that it is part of the snapshot.
@@ -164,10 +135,57 @@ class OCR:
     @modal.batched(max_batch_size=PAGES_AT_ONCE, wait_ms=1500)
     def recognize(self, units: list[dict]) -> list[dict]:
         from chandra.input import load_image  # ty: ignore[import-not-found]
-        from chandra.model.util import scale_to_fit  # ty: ignore[import-not-found]
+        from chandra.model.util import (  # ty: ignore[import-not-found]
+            detect_repeat_token,
+            scale_to_fit,
+        )
+
+        def finished(page) -> bool:
+            return page.finish_reason == "stop"
+
+        def doubtful(page) -> bool:
+            # A row of dots or an empty table also looks like a repetition.
+            repeats = [detect_repeat_token(page.text, cut_from_end=n) for n in (0, 50)]
+            return not finished(page) or any(repeats)
 
         pages = [scale_to_fit(load_image(io.BytesIO(unit["data"]))) for unit in units]
-        return read(pages, self.generate)
+        written = self.generate(pages, 0)
+        again = [i for i, page in enumerate(written) if doubtful(page)]
+        if again:
+            second = self.generate([pages[i] for i in again], 1)
+            for i, page in zip(again, second, strict=True):
+                if finished(page):
+                    written[i] = page
+        return [
+            {"html": page.text}
+            if finished(page)
+            else {"error": "the model went on without end"}
+            for page in written
+        ]
+
+
+class Ending:
+    """Whisper, but where it repeats itself without end, it listens again without repeating."""
+
+    def __init__(self, whisper):
+        self.whisper = whisper
+
+    def __getattr__(self, name: str):
+        return getattr(self.whisper, name)
+
+    def generate(self, sound, prompts: list, **options) -> list:
+        def endless(piece) -> bool:
+            # Whisper cuts a piece off at half of its maximum. Speech ends long before.
+            return len(piece.sequences_ids[0]) >= options["max_length"] // 2
+
+        said = self.whisper.generate(sound, prompts, **options)
+        if any(map(endless, said)):
+            options["no_repeat_ngram_size"] = 3
+            again = self.whisper.generate(sound, prompts, **options)
+            said = [b if endless(a) else a for a, b in zip(said, again, strict=True)]
+            if any(map(endless, said)):
+                raise RuntimeError("the model went on without end")
+        return said
 
 
 @worker(speech_image, memory=12288, scaledown_window=60)
@@ -183,6 +201,8 @@ class Speech:
             )
             for lang, name in ALIGNERS.items()
         }
+        self.model.model.model = Ending(self.model.model.model)
+
         merge, detect = self.model.vad_model.merge_chunks, self.model.detect_language
         spoken: list[dict] = []
 
@@ -208,6 +228,7 @@ class Speech:
             file.write(unit["data"])
             file.flush()
             audio = whisperx.load_audio(file.name)
+        self.model.tokenizer = None  # It keeps the language of work that failed.
         heard = self.model.transcribe(audio, batch_size=16, language=unit["lang"])
         if not heard["segments"]:
             return {"sentences": []}

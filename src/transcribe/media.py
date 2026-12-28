@@ -13,11 +13,22 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import Failure
 
-IMAGES = ("PNG", "JPEG", "WEBP", "TIFF", "HEIF")
+IMAGES = (
+    "AVIF",
+    "BMP",
+    "GIF",
+    "HEIF",
+    "JPEG",
+    "JPEG2000",
+    "PNG",
+    "PPM",
+    "TIFF",
+    "WEBP",
+)
 pillow_heif.register_heif_opener()
 Image.MAX_IMAGE_PIXELS = None  # A large scan is not an attack.
 SHARP = 300 / 72  # 300 dots per inch
-# Dots on a page. The model reads fewer, so a poster is not drawn with more.
+# Dots in a picture. The model reads fewer, so a poster or a large scan is sent with these.
 LARGE = 2**25
 
 
@@ -64,7 +75,8 @@ def sheet(path: Path, page: int) -> Image.Image:
 
 
 def photo(path: Path) -> Image.Image:
-    with Image.open(path, formats=IMAGES) as image:
+    # Given a path instead of a file, Pillow scrambles the rows of a turned TIFF.
+    with path.open("rb") as file, Image.open(file, formats=IMAGES) as image:
         # A phone keeps previews behind its photo in one file. Pillow calls that MPO.
         if getattr(image, "n_frames", 1) > 1 and image.format != "MPO":
             raise ValueError("it holds several pictures, make a PDF of them")
@@ -74,7 +86,10 @@ def photo(path: Path) -> Image.Image:
     if upright.has_transparency_data:
         paper = Image.new("RGBA", upright.size, "white")
         upright = Image.alpha_composite(paper, upright.convert("RGBA"))
-    return upright.convert("RGB")
+    picture = upright.convert("RGB")
+    scale = math.sqrt(LARGE / (picture.width * picture.height))
+    picture.thumbnail((picture.width * scale, picture.height * scale))  # Never larger.
+    return picture
 
 
 def sound(path: Path) -> bytes:

@@ -17,7 +17,7 @@ The command checks the project rules and starts the helper, `transcribe-host`, o
 
 The workers are two models on GPUs of their own: [Chandra](https://github.com/datalab-to/chandra) for pages, and [WhisperX](https://github.com/m-bain/whisperX) for speech. They start when there is work and stop after it.
 
-Text is saved in `~/.cache/transcribe` on WSL, in a folder for each file, named after its content. For work that is still running, the folder holds the number that Modal gave it. Whoever asks for the same page finds that number and waits for the same work. Nothing is ever removed. To run something again, delete its file there.
+Text is saved in `~/.cache/transcribe` on WSL, in a folder for each file, named after its content. For work that is still running, the folder holds the number that Modal gave it. Whoever asks for the same page finds that number and waits for the same work. Nothing is ever removed. To run something again, delete its files there.
 
 ## Install
 

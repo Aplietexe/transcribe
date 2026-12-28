@@ -10,7 +10,7 @@ What Transcribe takes as true about the world, without proof. A case that can on
 6. **What was right once stays right.** Checked data does not change inside Transcribe, and other programs, libraries and models do what they did when they were tried. This requires a check of everything where it comes in: the command, the input file, the configuration and what the workers send back.
 7. **Only the owner's agents use Transcribe, on the owner's three computers.** They make mistakes, but they do not attack. They rely on nothing that [requirements.md](requirements.md) does not say.
 8. **The computers work and are set up as the README says.** The disk has room and the clock is right. No setting changes how Python, FFmpeg, ssh or Modal's library behave, and nobody changes saved results by hand.
-9. **Input is what people really have:** PDFs, scans, photos, screenshots, voice notes, lectures and videos. A file that ordinary programs cannot open may be refused.
+9. **Input is what people really have:** PDFs, scans, photos, screenshots, voice notes, lectures and videos. A file that ordinary programs cannot open may be refused. A file is whole, because whatever downloads or copies one says so when it breaks off. A recording comes from one device, so its kind of sound stays the same from beginning to end.
 10. **The saved OCR pages show what the OCR model writes.** They are thousands of pages from real books, kept outside this repository. What none of them holds is rare.
 11. **Nobody gets around a check on purpose.** Whoever works on Transcribe may forget something, but does not look for a hidden way. So a simple check is enough, and none watches over another.
 

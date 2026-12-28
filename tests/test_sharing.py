@@ -161,7 +161,7 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(home))
         turns = Turns(chance, kills=not calm)
         modal = Modal(chance, turns, 0 if calm else 0.05)
-        monkeypatch.setattr(host, "Remote", lambda workspaces, modal=modal: modal)
+        monkeypatch.setattr(host, "Remote", lambda *_, modal=modal: modal)
 
         books = []
         for start in (0, 100):

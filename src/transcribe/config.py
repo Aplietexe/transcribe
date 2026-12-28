@@ -2,6 +2,7 @@
 
 import os
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,12 +41,24 @@ def read() -> tuple[list[Rule], list[Workspace]]:
     return rules, workspaces
 
 
+def ways(path: Path) -> Iterator[Path]:
+    """A path as it is written, and as each link on it leads on."""
+    yield path
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            yield from ways(part.parent / part.readlink() / path.relative_to(part))
+
+
 def allowed(rules: list[Rule], file: Path | None) -> set[str] | None:
     """The workspaces that the rules leave for a file, or None when no rule applies."""
-    places = [Path.cwd()]
-    if file is not None:
-        places += [Path(os.path.abspath(file)), file.resolve()]
-    folders = {folder for place in places for folder in (place, *place.parents)}
+    # Only the shell knows by which link one got here.
+    here = Path(os.environ.get("PWD", os.getcwd()))
+    if not here.exists() or not here.samefile("."):
+        here = Path.cwd()
+    folders = set()
+    for start in [here] if file is None else [here, here / file]:
+        for place in (*ways(start), start.resolve()):
+            folders |= {place, *place.parents}
     names = None
     for rule in rules:
         root = Path(rule.path).expanduser()

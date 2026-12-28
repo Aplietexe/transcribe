@@ -111,12 +111,11 @@ class Document:
 
     def read(self, units: list[Unit]) -> Iterator[tuple[Unit, dict]]:
         left = iter(units)
-        ahead: deque[tuple[Unit, Call | None]] = deque()
+        ahead: deque[Call | None] = deque()
         for unit in units:
             for following in islice(left, AT_ONCE - len(ahead)):
-                ahead.append((following, self.start(following)))
-            _, call = ahead.popleft()
-            yield unit, self.finish(unit, call)
+                ahead.append(self.start(following))
+            yield unit, self.finish(unit, ahead.popleft())
 
 
 def select(pages: str | None, count: int) -> list[Unit]:
@@ -139,10 +138,8 @@ def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
     parser.add_argument("--jsonl", action="store_true")
     args = parser.parse_args(arguments)
     _, workspaces = config.read()
-    if args.allow is not None:
-        workspaces = [w for w in workspaces if w.name in args.allow]
     with tempfile.TemporaryDirectory() as temporary:
-        remote = Remote(workspaces)
+        remote = Remote(workspaces, args.allow)
         document = Document(args.digest, source, Path(temporary), remote)
         kind = document.about["kind"]
         if args.pages and kind != "pdf":

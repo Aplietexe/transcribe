@@ -108,10 +108,16 @@ def test_photo_and_recording(computer):
 
 
 def test_together(computer):
+    """One of them comes from a project that may only send work to the other workspace."""
     computer.modal.seconds = 0.5
+    (computer.home / "limited").mkdir()
+    rule = '[[rule]]\npath = "~/limited"\nallow = ["two"]\n'
+    computer.modal.set_up(computer.home, rule)
     ranges = ["1-12", "8-20", "1-20", "8-20"]
+    places = [".", ".", "limited", "."]
     running = [
-        computer.start(f"transcribe --pages {pages} book.pdf") for pages in ranges
+        computer.start(f"cd {place}; transcribe --pages {pages} ~/book.pdf")
+        for place, pages in zip(places, ranges, strict=True)
     ]
     for pages, command in zip(ranges, running, strict=True):
         first, last = map(int, pages.split("-"))

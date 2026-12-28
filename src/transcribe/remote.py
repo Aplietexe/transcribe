@@ -41,8 +41,9 @@ def explained() -> Generator[None]:
 
 
 class Remote:
-    def __init__(self, workspaces: list[Workspace]):
+    def __init__(self, workspaces: list[Workspace], allowed: list[str] | None):
         self.workspaces = {workspace.name: workspace for workspace in workspaces}
+        self.allowed = allowed
         self.clients: dict[str, modal.Client] = {}
         self.workers: dict[str, Any] = {}
 
@@ -58,10 +59,13 @@ class Remote:
     @cached_property
     def chosen(self) -> str:
         """The first workspace where work costs nothing."""
-        if not self.workspaces:
+        names = [
+            n for n in self.workspaces if self.allowed is None or n in self.allowed
+        ]
+        if not names:
             raise Failure("no workspace is listed that this may use", 77)
         refusals = []
-        for name in self.workspaces:
+        for name in names:
             try:
                 self.check_free(name)
                 return name
@@ -96,9 +100,10 @@ class Remote:
             return f"{name} {self.workers[kind].recognize.spawn(unit).object_id}"
 
     def fetch(self, number: str) -> dict:
+        """Get the reply. This sends nothing, so it may be from any workspace."""
         name, call_id = number.split()
         if name not in self.workspaces:
-            raise Lost(f"{name} may not be used here")
+            raise Lost(f"{name} is not listed any more")
         try:
             with explained():
                 call = modal.FunctionCall.from_id(call_id, client=self.client(name))
