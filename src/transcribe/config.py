@@ -46,7 +46,8 @@ def ways(path: Path) -> Iterator[Path]:
     yield path
     for part in (path, *path.parents):
         if part.is_symlink():
-            yield from ways(part.parent / part.readlink() / path.relative_to(part))
+            target = os.path.join(os.path.realpath(part.parent), os.readlink(part))
+            yield from ways(Path(os.path.normpath(target)) / path.relative_to(part))
 
 
 def allowed(rules: list[Rule], file: Path | None) -> set[str] | None:
@@ -55,8 +56,14 @@ def allowed(rules: list[Rule], file: Path | None) -> set[str] | None:
     here = Path(os.environ.get("PWD", os.getcwd()))
     if not here.exists() or not here.samefile("."):
         here = Path.cwd()
+    starts = [here]
+    if file is not None:
+        plain = Path(os.path.abspath(file))
+        # After a link, .. can lead somewhere else.
+        same = plain.exists() and plain.samefile(file)
+        starts.append(plain if same else file.resolve())
     folders = set()
-    for start in [here] if file is None else [here, here / file]:
+    for start in starts:
         for place in (*ways(start), start.resolve()):
             folders |= {place, *place.parents}
     names = None

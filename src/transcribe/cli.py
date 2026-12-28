@@ -1,6 +1,7 @@
 """The command. It checks the project rules and hands the file to the helper on WSL."""
 
 import argparse
+import errno
 import hashlib
 import io
 import os
@@ -86,14 +87,13 @@ def ask(file: IO[bytes], options: list[str]) -> int:
                 if line.endswith(b"\n"):  # If not, the connection broke in the middle.
                     sys.stdout.buffer.write(line)
                     sys.stdout.buffer.flush()
-        except BrokenPipeError:
-            # The reader, for example head, has enough.
+        except BaseException as error:
             helper.kill()
+            # The reader, for example head, has enough. Windows calls that EINVAL.
+            if getattr(error, "errno", None) not in (errno.EPIPE, errno.EINVAL):
+                raise
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
             return 1
-        except BaseException:
-            helper.kill()
-            raise
     if helper.returncode not in (0, 1, 2, 75, 77):
         raise Failure("the connection to WSL was lost", 75)
     return helper.returncode
