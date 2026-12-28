@@ -54,7 +54,7 @@ speech_image = (
     .uv_sync(str(HERE / "speech"), uv_version="0.11.2")
     .run_commands(
         download(*WHISPER),
-        "python -m nltk.downloader -d /usr/share/nltk_data punkt_tab",
+        "python -m nltk.downloader -e -d /usr/share/nltk_data punkt_tab",
         *(
             f"python -c 'import whisperx; whisperx.load_align_model("
             f'"{lang}", "cpu", model_name="{name}", model_dir="{MODELS}")\''

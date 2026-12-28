@@ -108,16 +108,10 @@ def test_photo_and_recording(computer):
 
 
 def test_together(computer):
-    """One of them comes from a project that may only send work to the other workspace."""
     computer.modal.seconds = 0.5
-    (computer.home / "limited").mkdir()
-    rule = '[[rule]]\npath = "~/limited"\nallow = ["two"]\n'
-    computer.modal.set_up(computer.home, rule)
     ranges = ["1-12", "8-20", "1-20", "8-20"]
-    places = [".", ".", "limited", "."]
     running = [
-        computer.start(f"cd {place}; transcribe --pages {pages} ~/book.pdf")
-        for place, pages in zip(places, ranges, strict=True)
+        computer.start(f"transcribe --pages {pages} book.pdf") for pages in ranges
     ]
     for pages, command in zip(ranges, running, strict=True):
         first, last = map(int, pages.split("-"))
@@ -188,14 +182,3 @@ def test_failed_and_forgotten_work(computer):
     assert computer.run("transcribe book.pdf")[:2] == (0, book())
     code, _, _ = computer.run("transcribe photo.png")
     assert code == 0
-
-
-def test_forbidden(computer):
-    """Also when the text is saved already."""
-    assert computer.run("transcribe photo.png")[0] == 0
-    before = len(computer.modal.requests)
-    computer.modal.set_up(computer.home, '[[rule]]\npath = "~"\nallow = []\n')
-    for command in ("transcribe photo.png", "transcribe - < photo.png"):
-        code, text, trouble = computer.run(command)
-        assert (code, text) == (77, "") and "rule" in trouble
-    assert len(computer.modal.requests) == before

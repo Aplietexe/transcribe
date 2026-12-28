@@ -13,7 +13,7 @@ transcribe --jsonl - < scan.png | jq .
 
 ## How it works
 
-The command checks the project rules and starts the helper, `transcribe-host`, on WSL, with the file as its stdin. The helper looks for saved text. What is missing it draws or converts, sends to the workers at Modal, saves and writes out. It reads the file only if something is missing, so saved text comes back without sending the file.
+The command starts the helper, `transcribe-host`, on WSL, with the file as its stdin. The helper looks for saved text. What is missing it draws or converts, sends to the workers at Modal, saves and writes out. It reads the file only if something is missing, so saved text comes back without sending the file.
 
 The workers are two models on GPUs of their own: [Chandra](https://github.com/datalab-to/chandra) for pages, and [WhisperX](https://github.com/m-bain/whisperX) for speech. They start when there is work and stop after it.
 
@@ -62,17 +62,3 @@ MODAL_PROFILE=my-profile uv run --locked --extra host modal deploy workers/app.p
 The first work after this takes several minutes, because Modal then keeps [a copy of the loaded model](https://modal.com/docs/guide/memory-snapshots) for later starts. [AGENTS.md](AGENTS.md#checks) says how to check a deployment.
 
 The model that times Spanish words is licensed [for non-commercial use](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
-
-## Project rules
-
-A rule says which workspaces may see the files of a folder. With an empty list, Transcribe refuses them. If several rules apply, only what all of them allow is left. Rules go in `~/.config/transcribe/config.toml` on the computer where the command runs.
-
-```toml
-[[rule]]
-path = "~/private-course"
-allow = ["my-workspace"]
-
-[[rule]]
-path = "~/exams"
-allow = []
-```

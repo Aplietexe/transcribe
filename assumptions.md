@@ -2,7 +2,7 @@
 
 What Transcribe takes as true about the world, without proof. A case that can only happen when one of these is false gets no code and no check.
 
-1. **A clear error in a rare case costs little.** The agent reads it and runs the command again, or tells the owner. Four things do harm: ordinary work that is refused or never ends, text that is wrong or incomplete but looks right, a charge, and material sent from a project that forbids it.
+1. **A clear error in a rare case costs little.** The agent reads it and runs the command again, or tells the owner. Three things do harm: ordinary work that is refused or never ends, text that is wrong or incomplete but looks right, and a charge.
 2. **Modal keeps the $0 spend limit.** When the free credit is used up, Modal stops the work, reports that it has ended, and charges nothing. Transcribe looks at the credit first only to say no early and clearly.
 3. **Modal keeps finished work for some days** and gives it out by its number. When it is gone, Modal says so.
 4. **Running something twice now and then is fine.** It costs a little free credit. Only agents that ask for the same thing at the same time, or again later, must share the work.

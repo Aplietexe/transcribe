@@ -110,20 +110,6 @@ def test_no_answer(says, command, tmp_path):
     assert says[:1] in done.stderr
 
 
-def test_refused_before_anything_is_sent(command, tmp_path):
-    (tmp_path / "file").write_bytes(b"x")
-    config = tmp_path / ".config/transcribe/config.toml"
-    config.parent.mkdir(parents=True)
-    where = json.dumps(str(tmp_path))
-    config.write_text(f"[[rule]]\npath = {where}\nallow = []\n")
-    for name in ("file", "-"):
-        done, note = command(name, given=b"x")
-        assert (done.returncode, done.stdout, note) == (77, b"", None)
-    config.write_text(f'[[rule]]\npath = {where}\nallow = ["two", "one"]\n')
-    _, (arguments, _) = command("file", "--pages", "3,1-2")
-    assert arguments[1:] == ["--pages", "3,1-2", "--allow", "one,two"]
-
-
 def test_wrong_use(command, tmp_path):
     (tmp_path / "file").write_bytes(b"x")
     for arguments in (

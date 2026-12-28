@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - run: uv run --locked pytest --noconftest tests/test_command.py tests/test_rules.py
+      - run: uv run --locked pytest --noconftest tests/test_command.py
 
   # The branch rules on GitHub require this job by its name.
   check:

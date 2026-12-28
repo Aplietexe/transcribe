@@ -17,12 +17,12 @@ def try_page(modal, tmp_path, monkeypatch):
         monkeypatch.setenv(name, value)
     fresh = itertools.count()
 
-    def try_page(*options: str) -> tuple[int, str]:
+    def try_page() -> tuple[int, str]:
         """Ask for a page that nobody has asked for. Where did it go?"""
         number = marks.mark(next(fresh))
         data = marks.pdf(tmp_path / "page.pdf", [number]).read_bytes()
         before, output = len(modal.calls), io.BytesIO()
-        arguments = [hashlib.sha256(data).hexdigest(), *options]
+        arguments = [hashlib.sha256(data).hexdigest()]
         try:
             code = host.serve(arguments, io.BytesIO(data), output)
         except Failure as failure:
@@ -36,7 +36,7 @@ def try_page(modal, tmp_path, monkeypatch):
     return try_page
 
 
-def test_only_where_it_is_free_and_allowed(modal, try_page):
+def test_only_where_it_is_free(modal, try_page):
     chance = random.Random(2)
     for _ in range(150):
         free, later = [], False
@@ -45,16 +45,12 @@ def test_only_where_it_is_free_and_allowed(modal, try_page):
             account.charge = chance.choice(["0E-8", "0", "0.01000000", "12.5"])
             account.refuses = chance.random() < 0.1
             account.belongs_to = chance.choice(["", "", "", "somebody"])
-        allowed = chance.choice([None, ["one"], ["two"], ["one", "two"], ["three"]])
         for name, account in modal.workspaces.items():
-            if allowed is not None and name not in allowed:
-                continue
             fine = not (account.refuses or account.belongs_to or float(account.charge))
             if fine and account.credit > 0:
                 free.append(name)
             later |= fine
-        options = [] if allowed is None else ["--allow", ",".join(allowed)]
-        code, place = try_page(*options)
+        code, place = try_page()
         if free:
             assert (code, place) == (0, free[0])
         else:

@@ -21,9 +21,6 @@ def ask(tmp_path, monkeypatch):
 
     def ask(model, file: Path, *options: str) -> tuple[int, str]:
         class Model:
-            def __init__(self, workspaces, allowed):
-                pass
-
             def submit(self, kind, data, lang):
                 self.reply = model({"data": data, "lang": lang})
                 return "one call"

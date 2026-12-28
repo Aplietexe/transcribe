@@ -13,7 +13,7 @@ uv lock --quiet --check --project workers/speech
 rm -rf dist
 uv build --quiet --wheel
 
-# An empty home keeps the tests away from the real logins, rules and saved text.
+# An empty home keeps the tests away from the real logins and saved text.
 UV_CACHE_DIR=$(uv cache dir) UV_PYTHON_INSTALL_DIR=$(uv python dir)
 export UV_CACHE_DIR UV_PYTHON_INSTALL_DIR
 HOME=$(mktemp -d)

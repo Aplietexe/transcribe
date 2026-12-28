@@ -191,7 +191,7 @@ class ModalServer:
         self.http.shutdown()
         self.http.server_close()
 
-    def set_up(self, home: Path, rules: str = "") -> dict[str, str]:
+    def set_up(self, home: Path) -> dict[str, str]:
         """Log a home folder in to every workspace, and return what the environment needs."""
         logins, listed = "", ""
         for name in self.workspaces:
@@ -201,5 +201,5 @@ class ModalServer:
         (home / ".modal.toml").chmod(0o600)
         config = home / ".config/transcribe/config.toml"
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(rules + listed)
+        config.write_text(listed)
         return {"HOME": str(home), "MODAL_SERVER_URL": f"unix://{self.socket}"}

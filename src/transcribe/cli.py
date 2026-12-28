@@ -1,4 +1,4 @@
-"""The command. It checks the project rules and hands the file to the helper on WSL."""
+"""The command. It hands the file to the helper on WSL and passes on what comes back."""
 
 import argparse
 import errno
@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import IO
 
-from . import Failure, config, exit_code
+from . import Failure, exit_code
 
 HELPER = {
     "win32": ["wsl.exe", "--cd", "~", "--exec", ".local/bin/transcribe-host"],
@@ -50,22 +50,15 @@ def run() -> int:
     if args.jsonl:
         options += ["--jsonl"]
 
-    rules, _ = config.read()
     if args.file == "-":
-        options += allow(config.allowed(rules, None))
         with tempfile.TemporaryFile() as copy:
             shutil.copyfileobj(sys.stdin.buffer, copy)
             return ask(copy, options)
     path = Path(args.file)
     if not path.is_file():
         raise Failure(f"there is no file {path}", 2)
-    options += allow(config.allowed(rules, path))
     with path.open("rb") as file:
         return ask(file, options)
-
-
-def allow(names: set[str] | None) -> list[str]:
-    return [] if names is None else ["--allow", ",".join(sorted(names))]
 
 
 def ask(file: IO[bytes], options: list[str]) -> int:

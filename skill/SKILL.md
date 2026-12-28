@@ -1,6 +1,6 @@
 ---
 name: transcribe
-description: Transcribe PDFs, scanned images, audio, and video to searchable Markdown or JSONL with the `transcribe` CLI. Use whenever an agent needs text from PDFs, scans, screenshots, recordings, or lectures on wsl, pc, or mac, or needs help with transcribe flags, project rules, saved results, or exit codes.
+description: Transcribe PDFs, scanned images, audio, and video to searchable Markdown or JSONL with the `transcribe` CLI. Use whenever an agent needs text from PDFs, scans, screenshots, recordings, or lectures on wsl, pc, or mac, or needs help with transcribe flags, saved results, or exit codes.
 ---
 
 # Transcribe
@@ -26,8 +26,6 @@ transcribe - < scan.png
 | 1 | Failed | Read stderr and run it again once |
 | 2 | Wrong input or options | Correct the command or the file |
 | 75 | WSL, Modal or free credit not available now | Try again later |
-| 77 | Not allowed | Read stderr. A project rule forbids it, or the owner has to look at the Modal account |
-
-Some projects forbid `transcribe` or limit it. It finds their rules by the path of the file and the current folder. With `-` it does not know the path, so run it from inside the project.
+| 77 | Not allowed | Read stderr. The owner has to look at the Modal account |
 
 Do not change `~/.config/transcribe`, `~/.modal.toml` or `~/.cache/transcribe`, and do not deploy workers, unless the owner asks.

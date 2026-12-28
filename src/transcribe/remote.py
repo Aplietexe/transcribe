@@ -13,7 +13,6 @@ from grpclib.exceptions import StreamTerminatedError
 from modal import exception
 
 from . import RECOGNIZER, Failure
-from .config import Workspace
 
 MONTHLY_CREDIT = 30  # dollars, on Modal's Starter plan
 ASK_AGAIN = 5  # seconds after which to ask whether the work still runs
@@ -41,16 +40,21 @@ def explained() -> Generator[None]:
 
 
 class Remote:
-    def __init__(self, workspaces: list[Workspace], allowed: list[str] | None):
-        self.workspaces = {workspace.name: workspace for workspace in workspaces}
-        self.allowed = allowed
+    def __init__(self) -> None:
         self.clients: dict[str, modal.Client] = {}
         self.workers: dict[str, Any] = {}
 
+    @cached_property
+    def profiles(self) -> dict[str, str]:
+        """The listed workspaces, in order, with the profile that logs in to each."""
+        listed = (Path.home() / ".config/transcribe/config.toml").read_text()
+        workspaces = tomllib.loads(listed).get("workspace", [])
+        return {workspace["name"]: workspace["profile"] for workspace in workspaces}
+
     def client(self, name: str) -> modal.Client:
         if name not in self.clients:
-            profile = self.workspaces[name].profile
-            login = tomllib.loads((Path.home() / ".modal.toml").read_text())[profile]
+            logins = tomllib.loads((Path.home() / ".modal.toml").read_text())
+            login = logins[self.profiles[name]]
             self.clients[name] = modal.Client.from_credentials(
                 login["token_id"], login["token_secret"]
             )
@@ -59,20 +63,16 @@ class Remote:
     @cached_property
     def chosen(self) -> str:
         """The first workspace where work costs nothing."""
-        names = [
-            n for n in self.workspaces if self.allowed is None or n in self.allowed
-        ]
-        if not names:
-            raise Failure("no workspace is listed that this may use", 77)
         refusals = []
-        for name in names:
+        for name in self.profiles:
             try:
                 self.check_free(name)
                 return name
             except Failure as refusal:
                 refusals.append(refusal)
         later = any(refusal.code == 75 for refusal in refusals)
-        raise Failure("; ".join(map(str, refusals)), 75 if later else 77)
+        why = "; ".join(map(str, refusals)) or "no workspace is listed"
+        raise Failure(why, 75 if later else 77)
 
     def check_free(self, name: str) -> None:
         with explained():
@@ -100,9 +100,8 @@ class Remote:
             return f"{name} {self.workers[kind].recognize.spawn(unit).object_id}"
 
     def fetch(self, number: str) -> dict:
-        """Get the reply. This sends nothing, so it may be from any workspace."""
         name, call_id = number.split()
-        if name not in self.workspaces:
+        if name not in self.profiles:
             raise Lost(f"{name} is not listed any more")
         try:
             with explained():

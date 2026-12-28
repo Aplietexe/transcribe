@@ -9,9 +9,8 @@ One file goes in, and its whole text comes out, for free. The file can have any 
 5. **Shared work.** What was recognized once is not recognized again, whatever the file is called, whichever pages are asked for and in either format. Agents that ask at the same time share one run.
 6. **Killed commands.** The next command picks up the work that is already running at Modal.
 7. **No charges.** Work goes only to a Modal workspace that is listed in the configuration, has free credit left and shows no charge.
-8. **Project rules.** A folder can forbid Transcribe or limit it to some workspaces. The rule holds for the file, for what a link points to and for the current folder, however the path is spelled, and also when the text is already saved.
-9. **Three computers.** The same command works on `wsl`, `pc` and `mac`, and they share saved text.
-10. **Exit codes.** 0 complete, 1 failed, 2 wrong input or options, 75 try again later, 77 not allowed. If WSL does not answer, that is 75. Only the transcript goes to stdout.
+8. **Three computers.** The same command works on `wsl`, `pc` and `mac`, and they share saved text.
+9. **Exit codes.** 0 complete, 1 failed, 2 wrong input or options, 75 try again later, 77 not allowed. If WSL does not answer, that is 75. Only the transcript goes to stdout.
 
 ## Outside
 

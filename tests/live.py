@@ -17,7 +17,8 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from tests.marks import ffmpeg
-from transcribe import RECOGNIZER, config
+from transcribe import RECOGNIZER
+from transcribe.remote import Remote
 
 pytestmark = pytest.mark.timeout(0)
 VOICES = Path(__file__).with_name("voices")
@@ -63,16 +64,14 @@ WORDS = [
 ]
 
 
-@pytest.fixture(params=[w.name for w in config.read()[1]])
+@pytest.fixture(params=Remote().profiles.items(), ids=str)
 def run(request, tmp_path, monkeypatch):
     """An empty home that can use only one of the workspaces."""
     (tmp_path / ".modal.toml").symlink_to(Path.home() / ".modal.toml")
-    (workspace,) = [w for w in config.read()[1] if w.name == request.param]
+    name, profile = request.param
     file = tmp_path / ".config/transcribe/config.toml"
     file.parent.mkdir(parents=True)
-    listed = {"profile": workspace.profile, "name": workspace.name}
-    lines = [f"{key} = {json.dumps(value)}\n" for key, value in listed.items()]
-    file.write_text("[[workspace]]\n" + "".join(lines))
+    file.write_text(f'[[workspace]]\nname = "{name}"\nprofile = "{profile}"\n')
     program = shutil.which("transcribe")
     assert program
     monkeypatch.setenv("HOME", str(tmp_path))

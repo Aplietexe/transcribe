@@ -16,7 +16,7 @@ from itertools import islice
 from pathlib import Path
 from typing import IO, NamedTuple
 
-from . import RECOGNIZER, Failure, config, exit_code, media, text
+from . import RECOGNIZER, Failure, exit_code, media, text
 from .cli import GREETING
 from .remote import Lost, Remote
 
@@ -132,15 +132,12 @@ def select(pages: str | None, count: int) -> list[Unit]:
 def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("digest")
-    parser.add_argument("--allow", type=lambda names: names.split(","))
     parser.add_argument("--pages")
     parser.add_argument("--lang")
     parser.add_argument("--jsonl", action="store_true")
     args = parser.parse_args(arguments)
-    _, workspaces = config.read()
     with tempfile.TemporaryDirectory() as temporary:
-        remote = Remote(workspaces, args.allow)
-        document = Document(args.digest, source, Path(temporary), remote)
+        document = Document(args.digest, source, Path(temporary), Remote())
         kind = document.about["kind"]
         if args.pages and kind != "pdf":
             raise Failure("--pages is only for PDFs", 2)
