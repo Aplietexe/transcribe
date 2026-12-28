@@ -40,11 +40,11 @@ class Call(NamedTuple):
 class Document:
     """One file, known by its digest, with everything that is saved about it."""
 
-    def __init__(self, digest: str, source: IO[bytes], temporary: Path, remote: Remote):
+    def __init__(self, digest: str, source: IO[bytes], temporary: Path):
         self.digest = digest
         self.source = source
         self.temporary = temporary
-        self.remote = remote
+        self.remote = Remote()
         self.folder = Path.home() / ".cache/transcribe" / RECOGNIZER / digest
         self.folder.mkdir(parents=True, exist_ok=True)
 
@@ -137,7 +137,7 @@ def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
     parser.add_argument("--jsonl", action="store_true")
     args = parser.parse_args(arguments)
     with tempfile.TemporaryDirectory() as temporary:
-        document = Document(args.digest, source, Path(temporary), Remote())
+        document = Document(args.digest, source, Path(temporary))
         kind = document.about["kind"]
         if args.pages and kind != "pdf":
             raise Failure("--pages is only for PDFs", 2)

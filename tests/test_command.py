@@ -52,9 +52,8 @@ def prepare(home: Path, *arguments: str, **plan) -> tuple[list, dict[str, str]]:
         "code": 0,
     } | plan
     plan["note"] = str(home / "note")
-    homes = {"HOME": str(home), "USERPROFILE": str(home)}
     start = [sys.executable, "-c", START, home / "helper.py", *arguments]
-    return start, os.environ | homes | {"PLAN": json.dumps(plan)}
+    return start, os.environ | {"PLAN": json.dumps(plan)}
 
 
 @pytest.fixture
