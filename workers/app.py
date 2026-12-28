@@ -124,9 +124,10 @@ class OCR:
 
         async def generate(page, attempt: int):
             sampling = SamplingParams(
-                temperature=0.2 * attempt,
+                temperature=min(0.2 * attempt, 0.8),
                 top_p=0.95 if attempt else 1.0,
-                max_tokens=settings.MAX_OUTPUT_TOKENS,
+                # Few pages are longer than this. The others are endless, and lose less time.
+                max_tokens=settings.MAX_OUTPUT_TOKENS if attempt else 4096,
                 seed=attempt,
                 output_kind=RequestOutputKind.FINAL_ONLY,
             )
@@ -146,18 +147,24 @@ class OCR:
             detect_repeat_token,
             scale_to_fit,
         )
+        from chandra.settings import settings  # ty: ignore[import-not-found]
 
         page = scale_to_fit(load_image(io.BytesIO(unit["data"])))
-        written = await self.generate(page, 0)
-        # A row of dots or an empty table also looks like a repetition.
-        repeats = [detect_repeat_token(written.text, cut_from_end=n) for n in (0, 50)]
-        if written.finish_reason != "stop" or any(repeats):
-            second = await self.generate(page, 1)
-            if second.finish_reason == "stop":
-                written = second
-        if written.finish_reason != "stop":
+        finished: list[str] = []
+        # Chandra's own rule. The model can go on without end about a simple drawing.
+        for attempt in range(settings.MAX_VLLM_RETRIES + 1):
+            written = await self.generate(page, attempt)
+            if written.finish_reason == "stop":
+                finished.append(written.text)
+                # A row of dots or an empty table also looks like a repetition.
+                ends = [
+                    detect_repeat_token(written.text, cut_from_end=n) for n in (0, 50)
+                ]
+                if not any(ends) or len(finished) == 2:
+                    break
+        if not finished:
             return {"error": "the model went on without end"}
-        return {"html": written.text}
+        return {"html": finished[-1]}
 
 
 class Ending:
