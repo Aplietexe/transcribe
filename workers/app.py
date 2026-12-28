@@ -93,7 +93,10 @@ class OCR:
         from transformers import AutoProcessor  # ty: ignore[import-not-found]
         from vllm import SamplingParams  # ty: ignore[import-not-found]
         from vllm.engine.arg_utils import AsyncEngineArgs  # ty: ignore[import-not-found]
-        from vllm.sampling_params import RequestOutputKind  # ty: ignore[import-not-found]
+        from vllm.sampling_params import (  # ty: ignore[import-not-found]
+            RepetitionDetectionParams,
+            RequestOutputKind,
+        )
         from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[import-not-found]
 
         # It takes a page in as soon as there is room, so it decides how many it reads at once.
@@ -126,9 +129,15 @@ class OCR:
             sampling = SamplingParams(
                 temperature=min(0.2 * attempt, 0.8),
                 top_p=0.95 if attempt else 1.0,
-                # Few pages are longer than this. The others are endless, and lose less time.
-                max_tokens=settings.MAX_OUTPUT_TOKENS if attempt else 4096,
+                max_tokens=settings.MAX_OUTPUT_TOKENS,
                 seed=attempt,
+                # Ends a try when the model only repeats itself, so that the other pages do not
+                # wait. The last try goes on, for a page that is like that, as an empty form.
+                repetition_detection=RepetitionDetectionParams(
+                    max_pattern_size=128, min_count=20
+                )
+                if attempt < settings.MAX_VLLM_RETRIES
+                else None,
                 output_kind=RequestOutputKind.FINAL_ONLY,
             )
             request = {"prompt": prompt, "multi_modal_data": {"image": page}}

@@ -7,7 +7,8 @@ from collections.abc import Callable
 # change to the workers, or to the pictures and sound they get, can change the text.
 RECOGNIZER = "transcribe-2"
 # How many pages a command keeps with the worker, and how many the worker takes in. These are
-# more than fit on its GPU, so the model always has work and decides itself what fits.
+# more than fit on its GPU, so the model always has work and decides itself what fits. A book
+# took a tenth longer with 32, and four tenths longer with 16.
 AT_ONCE = 64
 
 
