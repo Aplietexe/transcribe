@@ -13,6 +13,7 @@ from PIL import Image
 RATE = 16000
 BEEP = 0.5
 WHITE = 0xFFFFFF  # The mark of an empty page.
+DAMAGED = 1  # The mark of a page in a PDF that no program can draw.
 
 
 def page(number: int, size: tuple[int, int] = (40, 60)) -> Image.Image:
@@ -23,6 +24,11 @@ def pdf(path: Path, numbers: list[int]) -> Path:
     first, *rest = [page(number) for number in numbers]
     # Without loss, because the colour is the mark.
     first.save(path, save_all=True, append_images=rest, resolution=72, quality=100)
+    head, *pages = path.read_bytes().split(b"/Type /Page\n")
+    for number, rest_of_page in zip(numbers, pages, strict=True):
+        kind = b"/Type /None\n" if number == DAMAGED else b"/Type /Page\n"
+        head += kind + rest_of_page
+    path.write_bytes(head)
     return path
 
 

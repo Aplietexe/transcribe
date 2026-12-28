@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from collections.abc import Iterator
 from functools import cached_property
-from itertools import islice
+from itertools import starmap
 from pathlib import Path
 from typing import IO, NamedTuple
 
@@ -92,11 +92,11 @@ class Document:
             record.write(number)
             return Call(number, ours=True)
 
-    def finish(self, unit: Unit, call: Call | None) -> dict:
+    def finish(self, unit: Unit, call: Call | None) -> tuple[Unit, dict]:
         if call is None:
             reply = self.saved(unit.name)
             assert reply is not None
-            return reply
+            return unit, reply
         try:
             reply = self.remote.fetch(call.number)
         except Lost as lost:
@@ -104,15 +104,20 @@ class Document:
                 raise Failure(f"{unit.name}: {lost}") from lost
             # Another command sent it, perhaps long ago.
             return self.finish(unit, self.start(unit, failed=call.number))
-        return self.save(unit.name, reply)
+        return unit, self.save(unit.name, reply)
 
     def read(self, units: list[Unit]) -> Iterator[tuple[Unit, dict]]:
-        left = iter(units)
-        ahead: deque[Call | None] = deque()
+        ahead: deque[tuple[Unit, Call | None]] = deque()
         for unit in units:
-            for following in islice(left, AT_ONCE - len(ahead)):
-                ahead.append(self.start(following))
-            yield unit, self.finish(unit, ahead.popleft())
+            if len(ahead) == AT_ONCE:
+                yield self.finish(*ahead.popleft())
+            try:
+                ahead.append((unit, self.start(unit)))
+            except Exception:
+                # The pages before it come out first.
+                yield from starmap(self.finish, ahead)
+                raise
+        yield from starmap(self.finish, ahead)
 
 
 def select(pages: str | None, count: int) -> list[Unit]:

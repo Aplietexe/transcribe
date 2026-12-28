@@ -12,6 +12,7 @@ import random
 import sys
 import threading
 from collections import Counter
+from typing import IO
 
 import pytest
 
@@ -35,6 +36,7 @@ class Turns:
         self.killed = 0
         self.main = threading.Semaphore(0)
         self.waiting: dict[int, threading.Semaphore] = {}
+        self.locked: dict[int, IO[str]] = {}
 
     def pause(self) -> None:
         mine = self.waiting[threading.get_ident()] = threading.Semaphore(0)
@@ -59,6 +61,8 @@ class Turns:
             with contextlib.suppress(Killed):
                 job()
             sys.settrace(None)
+            if file := self.locked.pop(threading.get_ident(), None):
+                file.close()  # As the system does for a killed command.
             self.main.release()
 
         for job in jobs:
@@ -114,9 +118,15 @@ class Command:
         self.arguments = [hashlib.sha256(book).hexdigest()]
         if pages is not None:
             self.arguments += ["--pages", ",".join(map(str, pages))]
-        wanted = sorted(set(pages or range(1, len(numbers) + 1)))
-        texts = [f"## Page {n}\n\nmark {numbers[n - 1]}\n\n" for n in wanted]
-        self.expected = [t.replace(f"mark {marks.WHITE}\n\n", "") for t in texts]
+        self.expected = []
+        self.end = 0
+        for page in sorted(set(pages or range(1, len(numbers) + 1))):
+            number = numbers[page - 1]
+            if number == marks.DAMAGED:
+                self.end = 2
+                break
+            text = "" if number == marks.WHITE else f"mark {number}\n\n"
+            self.expected.append(f"## Page {page}\n\n{text}")
         self.book = book
         self.output = io.BytesIO()
         self.code: int | None = None
@@ -130,7 +140,7 @@ class Command:
 
     def judge(self) -> None:
         text = self.output.getvalue().decode()
-        if self.code == 0:
+        if self.code == self.end:
             assert text == "".join(self.expected)
         else:
             assert any(text == "".join(self.expected[:n]) for n in range(99))
@@ -143,9 +153,12 @@ def yielding_lock(turns: Turns):
     def lock(file, operation: int) -> None:
         while True:
             try:
-                return real(file, operation | host.fcntl.LOCK_NB)
+                real(file, operation | host.fcntl.LOCK_NB)
             except BlockingIOError:
                 turns.pause()
+            else:
+                turns.locked[threading.get_ident()] = file
+                return
 
     return lock
 
@@ -167,6 +180,8 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
         for start in (0, 100):
             numbers = [marks.mark(start + n) for n in range(chance.randint(1, 12))]
             numbers[chance.randrange(len(numbers))] = marks.WHITE
+            if chance.random() < 0.5:
+                numbers[chance.randrange(len(numbers))] = marks.DAMAGED
             books.append((marks.pdf(home / "book.pdf", numbers).read_bytes(), numbers))
 
         def commands(count: int, books=books, chance=chance) -> list[Command]:
@@ -187,7 +202,7 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
                 for command in together:
                     command.judge()
                     if calm:
-                        assert command.code == 0
+                        assert command.code == command.end
             sent = Counter(modal.units)
             # A page runs again only after something went wrong.
             assert sum(sent.values()) - len(sent) <= modal.troubles + turns.killed
@@ -201,5 +216,5 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
                 turns.run(last)
                 for command in last:
                     command.judge()
-                    assert command.code == 0
+                    assert command.code == command.end
                 assert not again or len(modal.units) == before

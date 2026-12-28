@@ -102,6 +102,7 @@ class OCR:
             dtype="bfloat16",
             gpu_memory_utilization=0.85,
             max_model_len=settings.MAX_OUTPUT_TOKENS + 8192,
+            # vLLM's own value for batch work. A server gets 2048, to answer sooner.
             max_num_batched_tokens=8192,
             limit_mm_per_prompt={"image": 1},
             enforce_eager=True,
