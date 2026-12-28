@@ -1,12 +1,12 @@
 [project]
 name = "transcribe-filter"
-version = "0.1.4"
+version = "0.2.0"
 description = "Searchable text for PDFs, images, and recordings"
 requires-python = ">=3.12,<3.13"
-dependencies = ["pydantic>=2.11,<3", "pillow>=11", "pypdfium2>=5", "beautifulsoup4>=4.13", "markdownify>=1.1,<2"]
+dependencies = []
 
 [project.optional-dependencies]
-host = ["modal==1.7.1"]
+host = ["modal==1.7.1", "pillow>=11", "pillow-heif>=1", "pypdfium2>=5", "beautifulsoup4>=4.13", "markdownify>=1.1,<2"]
 
 [project.scripts]
 transcribe = "transcribe.cli:main"
@@ -20,11 +20,11 @@ build-backend = "uv_build"
 module-name = "transcribe"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-timeout", "pytest-xdist>=3", "hypothesis>=6", "numpy", "ruff", "ty"]
+dev = ["pytest>=8", "pytest-timeout", "pytest-xdist>=3", "numpy", "ruff", "ty", "types-protobuf"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
-testpaths = ["tests/unit", "tests/integration", "tests/system", "tests/eval"]
+testpaths = ["tests"]
 addopts = "--strict-markers --strict-config -ra"
 xfail_strict = true
 timeout = 45

@@ -1,7 +1,7 @@
 [project]
 name = "transcribe-ocr-worker"
 version = "1.0.0"
-description = "Chandra OCR 2 on vLLM for the transcribe-v1 OCR worker"
+description = "Chandra OCR 2 on vLLM, for pages"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     # Explicit so its CUDA 12.9 source applies; PyPI TorchCodec links CUDA 13.

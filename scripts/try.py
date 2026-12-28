@@ -7,16 +7,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from tests.fakes.modal_grpc import FakeModalServer
-from tests.wire_helpers import write_workspace_config
+from tests.modal_server import ModalServer
 
-with (
-    tempfile.TemporaryDirectory() as folder,
-    FakeModalServer(home := Path(folder)) as modal,
-):
-    modal.write_modal_toml(home)
-    write_workspace_config(home / ".config")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "MODAL_"))}
-    env["HOME"] = folder
+with tempfile.TemporaryDirectory() as folder, ModalServer(Path(folder)) as modal:
+    env = os.environ | modal.set_up(Path(folder))
     code = subprocess.call(["bash", "-c", sys.argv[1]], env=env)
 sys.exit(code)

@@ -1,6 +1,6 @@
 # transcribe
 
-Write searchable Markdown or JSONL from one PDF, image, audio file, or video.
+Writes the text of a PDF, image, recording or video to stdout, as Markdown or JSONL.
 
 ```sh
 transcribe book.pdf > book.md
@@ -9,99 +9,56 @@ transcribe --lang es lecture.mp4
 transcribe --jsonl - < scan.png | jq .
 ```
 
-Page numbers start at one. Ranges include both ends. The command emits each selected page once in source order, including blank headings. Speech accepts English and Spanish. It keeps the recording clock and sends only the default audio track. If a short clip or an unusual accent confuses automatic language detection, supply `--lang es` or `--lang en`. Changing the language runs a separate recognition pass. Progress and errors go to stderr.
+[requirements.md](requirements.md) says what it does, and [skill/SKILL.md](skill/SKILL.md) how agents use it.
 
-A command can write a valid prefix before failing. To replace an existing transcript safely, write to a temporary file in the destination directory and rename it on success.
+## How it works
 
-```sh
-tmp=$(mktemp ./notes.md.XXXXXX) || exit 1
-if transcribe notes.pdf > "$tmp"; then
-    mv "$tmp" notes.md
-else
-    rc=$?
-    rm "$tmp"
-    exit "$rc"
-fi
-```
+The command starts the helper, `transcribe-host`, on WSL, with the file as its stdin. The helper looks for saved text. What is missing it draws or converts, sends to the workers at Modal, saves and writes out. It reads the file only if something is missing, so saved text comes back without sending the file.
+
+The workers are two models on GPUs of their own: [Chandra](https://github.com/datalab-to/chandra) for pages, and [WhisperX](https://github.com/m-bain/whisperX) for speech. They start when there is work and stop after it.
+
+Text is saved in `~/.cache/transcribe` on WSL, in a folder for each file, named after its content. For work that is still running, the folder holds the number that Modal gave it. Whoever asks for the same page finds that number and waits for the same work. Nothing is ever removed. To run something again, delete its files there.
 
 ## Install
 
-Use Python 3.12 and uv. Put FFmpeg and FFprobe on the path for audio and video. Supported images are single-frame JPEG, PNG, TIFF, and WebP. The renderer targets 300 dpi and scales down pages larger than about 33.6 million pixels. Speech uses lossless FLAC with one 16-bit channel at 16 kHz. Recordings can have any length. Allow temporary disk space for a copy of the input and, on a cache miss, about 120 MB of FLAC audio per hour.
+You need [uv](https://docs.astral.sh/uv/) on all three computers, and FFmpeg on WSL.
 
-1. In the checkout on WSL, run `uv sync --locked --extra host` and `uv build --wheel`. Export the exact dependency versions with `uv export --locked --no-dev --extra host --no-emit-project --no-hashes -o constraints.txt`.
-2. Install the WSL helper with `uv tool install --python 3.12 -c constraints.txt --with modal==1.7.1 dist/transcribe_filter-0.1.4-py3-none-any.whl`. Keep the installed `transcribe-host` at `~/.local/bin/transcribe-host`.
-3. Copy the wheel and constraints to Windows and macOS. Run `uv tool install --python 3.12 -c constraints.txt transcribe_filter-0.1.4-py3-none-any.whl`.
-4. On macOS, verify that `ssh -T -o BatchMode=yes wsl 'test -x ~/.local/bin/transcribe-host'` succeeds. Set `ServerAliveInterval` for the `wsl` alias, so that ssh notices a dead connection. On Windows, verify `wsl.exe --distribution Ubuntu --cd "~" --exec /usr/bin/test -x .local/bin/transcribe-host` in PowerShell. Windows calls the Ubuntu distribution directly because Windows OpenSSH can stall on interactive binary pipes. Set `wsl_distribution` in the Windows client config if the helper lives in a differently named distribution.
-5. Configure the host and each client, then deploy the workers as described below. A cache hit requires the WSL helper but no provider connection.
+On WSL, in this repository:
 
-For speech, use a client, WSL helper, and worker that all support FLAC. The helper rejects replies from older workers. The format change gives speech a new cache key, so the first run on a recording needs credit even if you transcribed it before. PDF and image cache keys stay the same.
+```sh
+uv build --wheel --clear
+uv export --quiet --locked --no-dev --extra host --no-emit-project --no-hashes -o dist/versions.txt
+uv tool install --python 3.12 -c dist/versions.txt "$(ls dist/*.whl)[host]"
+```
 
-## Enroll a workspace
+Copy the wheel to Windows and the Mac, and install it there without the extra:
 
-Check the Starter grant and the **monthly net spend limit** on the Modal billing dashboard. The limit must be $0. A usage limit is a different setting. Verify the profile name and workspace identity. The SDK cannot check the dashboard limit. Recheck after any change to the plan or limits.
+```sh
+uv tool install --python 3.12 transcribe_filter-0.2.0-py3-none-any.whl
+```
 
-Put the following in `~/.config/transcribe/config.toml` on WSL. Replace the sample names. Keep tokens in the Modal SDK's own configuration. Repeat the workspace table for each allowed account in preference order.
+The Mac reaches the helper with `ssh wsl`, which must work without a password. Set `ServerAliveInterval` for that name, so that ssh notices a lost connection. Windows uses `wsl.exe`, and Ubuntu has to be its default distribution.
+
+Install the same version everywhere, and deploy the workers again when `workers/` or `RECOGNIZER` has changed.
+
+## Workspaces at Modal
+
+Each workspace needs the Starter plan and a **monthly spend limit of $0** on its billing page. Transcribe cannot see that limit, and relies on it. A usage limit is something else.
+
+Log in with `modal token new --profile my-profile`, and list the workspaces on WSL in `~/.config/transcribe/config.toml`. Transcribe uses the first one that has credit left.
 
 ```toml
 [[workspace]]
 profile = "my-profile"
 name = "my-workspace"
-grant = 30
-spend_limit = 0
 ```
 
-Use `uv run --locked --extra host python scripts/deploy.py my-profile --check` to check identity and credit. Remove `--check` to deploy the two L4 workers. Deployments and tests consume resources. Each class scales down to zero. The model weights load offline. The worker needs network access to retrieve inputs from Modal's temporary blob storage. This command never edits billing settings. Other applications share each account's limit. Usage estimates can lag, and storage can continue to accrue.
-
-Both workers use [Modal GPU memory snapshots](https://modal.com/docs/guide/memory-snapshots), an alpha feature. The first calls after a deploy can still take several minutes while Modal captures the loaded models. Check the startup log for each container. A full start logs `loaded` followed by `ready`. A restored worker logs only `ready`.
-
-The Spanish aligner uses [VoxPopuli Spanish weights distributed by torchaudio under CC BY-NC 4.0](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
-
-## Restrict a project
-
-Windows and macOS require a client policy at `~/.config/transcribe/config.toml`. Use `host = "wsl"` there and add rules on each calling machine. Use an absolute path or one beginning with `~`. The source path, resolved path, and working directory can each restrict the allowed workspaces. Their intersection applies. Use an empty list for manual-only work. A pipe carries no source path. Run it in the restricted directory and check the project's rules before sending any material.
-
-```toml
-[[rule]]
-path = "~/private-course"
-allow = ["my-workspace"]
-
-[[rule]]
-path = "~/manual"
-allow = []
-```
-
-## Cache and recovery
-
-WSL keeps raw transcripts under `~/.cache/transcribe`. Treat them as private. The config and cache respect `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`. There is no automatic eviction. Identical bytes share work within the same processing scope and recognition settings. Changing any PDF byte invalidates the entire document. Renaming a file, changing the selection, or choosing JSONL keeps completed pages reusable.
-
-The host checks workspace identity and remaining credits once, before the first dispatch. It passes over a workspace without free credit. After that Modal's $0 limit stops the work if the credit runs out. A missing credit adjustment or unexpected plan data blocks that route, even early in a new billing cycle. Each invocation pins new work to one eligible workspace. A follower waits for the existing owner of a page. Independent pages can finish out of order. The CLI writes them in order. A saved provider call ID lets a later invocation fetch the result without submitting another call.
-
-| Exit | Meaning | Action |
-|---|---|---|
-| 0 | Complete | Use the output. |
-| 1 | Processing failed or outcome uncertain | Read stderr. A known call can be retrieved by repeating the command. |
-| 2 | Bad input or flags | Correct the source or options. |
-| 75 | WSL, capacity, or credit unavailable | Restore access or wait for capacity. |
-| 77 | No authorized workspace without charges | Check project rules, profile, and the billing dashboard. |
-
-Chandra gets one more decoding attempt when it repeats text. The helper refuses looping or truncated results. A normally blank PDF page keeps its heading. If the model only reports a picture, the client checks the source pixels before suppressing a caption on a completely white page. JSONL retains the model's original HTML.
-
-A run at Modal can take 24 hours, the most that Modal allows. The client waits until it ends.
-
-Callers already waiting for a failed request receive the same terminal error. A later invocation can submit a fresh request. When a submission may have succeeded but the ID is missing, the helper blocks that key. Inspect the reported workspace's call history. Keep the pending file until you establish what happened. Only after confirming rejection, with no clients using the key, move the corresponding JSON file out of the cache and retry. Never delete a live lock file. An accepted call may outlive a disconnected client.
-
-## Verify a change
-
-[AGENTS.md](AGENTS.md#checks) says which command to run when. They need FFmpeg, jq and ripgrep.
-
-For a live check, generate the references on a Mac with the Mónica and Samantha voices. Use `uv run --with pillow python scripts/fixtures.py /path/to/new-fixtures`. Copy those files to WSL. Select a configuration directory with exactly one enrolled workspace. Run this once per authorized deployment.
+Then deploy the workers to each:
 
 ```sh
-TRANSCRIBE_LIVE=synthetic-l4 \
-TRANSCRIBE_FIXTURES=/path/to/fixtures \
-TRANSCRIBE_BIN="$HOME/.local/bin/transcribe" \
-XDG_CONFIG_HOME=/path/to/test-config \
-.venv/bin/pytest tests/live
+MODAL_PROFILE=my-profile uv run --locked --extra host modal deploy workers/app.py
 ```
 
-The full suite submits four book pages and two recordings through the CLI. It also cancels and recovers a separate image request by ID, then tests automatic language switching on two recordings, one with a silent intro. Check the worker logs for shared batches, then confirm that both idle worker counts return to zero.
+The first work after this takes several minutes, because Modal then keeps [a copy of the loaded model](https://modal.com/docs/guide/memory-snapshots) for later starts. [AGENTS.md](AGENTS.md#checks) says how to check a deployment.
+
+The model that times Spanish words is licensed [for non-commercial use](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
