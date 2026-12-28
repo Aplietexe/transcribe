@@ -101,8 +101,6 @@ class Remote:
 
     def fetch(self, number: str) -> dict:
         name, call_id = number.split()
-        if name not in self.profiles:
-            raise Lost(f"{name} is not listed any more")
         try:
             with explained():
                 call = modal.FunctionCall.from_id(call_id, client=self.client(name))
