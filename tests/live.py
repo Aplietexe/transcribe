@@ -34,7 +34,7 @@ WORDS = [
     "image",
     "joint",
     "kernel",
-    "lemma",
+    "proof",
     "matrix",
     "null",
     "open",
@@ -98,7 +98,7 @@ def words(text: str) -> list[str]:
 
 
 def test_pages(run):
-    """More pages than go into one batch, small and large print, and an empty one."""
+    """Pages with small and large print, and an empty one."""
     pages = [write_page(points) for points in (6, 8, 10, 12, 7, 9)]
     pages.insert(3, (Image.new("RGB", (1800, 2400), "white"), []))
     first, *rest = [page for page, _ in pages]
