@@ -34,7 +34,7 @@ WORDS = [
     "image",
     "joint",
     "kernel",
-    "limit",
+    "lemma",
     "matrix",
     "null",
     "open",
