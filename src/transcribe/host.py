@@ -16,12 +16,9 @@ from itertools import islice
 from pathlib import Path
 from typing import IO, NamedTuple
 
-from . import RECOGNIZER, Failure, exit_code, media, text
+from . import AT_ONCE, RECOGNIZER, Failure, exit_code, media, text
 from .cli import GREETING
 from .remote import Lost, Remote
-
-# One batch at work and the next one waiting, so that the model never waits for pages.
-AT_ONCE = 8
 
 
 class Unit(NamedTuple):

@@ -7,10 +7,11 @@ is {"html": …} for a page, {"sentences": […]} for a recording, or {"error": 
 import io
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import modal
 
-from transcribe import RECOGNIZER
+from transcribe import AT_ONCE, RECOGNIZER
 
 CHANDRA = ("datalab-to/chandra-ocr-2", "af93b47dba1b47b6640c86ccf487ed2260ab9a09")
 WHISPER = (
@@ -22,7 +23,6 @@ ALIGNERS = {
     "es": "VOXPOPULI_ASR_BASE_10K_ES",
 }
 MODELS = "/models"
-PAGES_AT_ONCE = 4
 
 # nvidia/cuda:12.9.1-devel-ubuntu24.04 and 12.4.1-cudnn-runtime-ubuntu22.04
 CUDA_DEVEL = "nvidia/cuda@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c"
@@ -83,27 +83,33 @@ def worker(image: modal.Image, memory: int, scaledown_window: int):
 
 
 @worker(ocr_image, memory=24576, scaledown_window=180)
+@modal.concurrent(max_inputs=AT_ONCE)
 class OCR:
     @modal.enter(snap=True)
-    def load(self):
+    async def load(self):
         from chandra.prompts import PROMPT_MAPPING  # ty: ignore[import-not-found]
         from chandra.settings import settings  # ty: ignore[import-not-found]
         from PIL import Image
         from transformers import AutoProcessor  # ty: ignore[import-not-found]
-        from vllm import LLM, SamplingParams  # ty: ignore[import-not-found]
+        from vllm import SamplingParams  # ty: ignore[import-not-found]
+        from vllm.engine.arg_utils import AsyncEngineArgs  # ty: ignore[import-not-found]
+        from vllm.sampling_params import RequestOutputKind  # ty: ignore[import-not-found]
+        from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[import-not-found]
 
-        llm = LLM(
+        # It takes a page in as soon as there is room, so it decides how many it reads at once.
+        arguments = AsyncEngineArgs(
             model=MODELS,
             dtype="bfloat16",
             gpu_memory_utilization=0.85,
             max_model_len=settings.MAX_OUTPUT_TOKENS + 8192,
-            max_num_seqs=PAGES_AT_ONCE,
+            max_num_batched_tokens=8192,
             limit_mm_per_prompt={"image": 1},
             enforce_eager=True,
             mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 3072 * 2048},
             gdn_prefill_backend="triton",
             seed=0,
         )
+        engine = AsyncLLM.from_engine_args(arguments)
         content = [
             {"type": "image"},
             {"type": "text", "text": PROMPT_MAPPING["ocr_layout"]},
@@ -115,54 +121,42 @@ class OCR:
             enable_thinking=False,
         )
 
-        def generate(pages: list, attempt: int) -> list:
+        async def generate(page, attempt: int):
             sampling = SamplingParams(
                 temperature=0.2 * attempt,
                 top_p=0.95 if attempt else 1.0,
                 max_tokens=settings.MAX_OUTPUT_TOKENS,
                 seed=attempt,
+                output_kind=RequestOutputKind.FINAL_ONLY,
             )
-            requests = [
-                {"prompt": prompt, "multi_modal_data": {"image": page}}
-                for page in pages
-            ]
-            written = llm.generate(requests, sampling, use_tqdm=False)
-            return [page.outputs[0] for page in written]
+            request = {"prompt": prompt, "multi_modal_data": {"image": page}}
+            written = engine.generate(request, sampling, str(uuid4()))
+            [last] = [page async for page in written]
+            return last.outputs[0]
 
         self.generate = generate
         # The first page is slow. Read one now, so that it is part of the snapshot.
-        generate([Image.new("RGB", (512, 512), "white")], 0)
+        await generate(Image.new("RGB", (512, 512), "white"), 0)
 
-    @modal.batched(max_batch_size=PAGES_AT_ONCE, wait_ms=1500)
-    def recognize(self, units: list[dict]) -> list[dict]:
+    @modal.method()
+    async def recognize(self, unit: dict) -> dict:
         from chandra.input import load_image  # ty: ignore[import-not-found]
         from chandra.model.util import (  # ty: ignore[import-not-found]
             detect_repeat_token,
             scale_to_fit,
         )
 
-        def finished(page) -> bool:
-            return page.finish_reason == "stop"
-
-        def doubtful(page) -> bool:
-            # A row of dots or an empty table also looks like a repetition.
-            repeats = [detect_repeat_token(page.text, cut_from_end=n) for n in (0, 50)]
-            return not finished(page) or any(repeats)
-
-        pages = [scale_to_fit(load_image(io.BytesIO(unit["data"]))) for unit in units]
-        written = self.generate(pages, 0)
-        again = [i for i, page in enumerate(written) if doubtful(page)]
-        if again:
-            second = self.generate([pages[i] for i in again], 1)
-            for i, page in zip(again, second, strict=True):
-                if finished(page):
-                    written[i] = page
-        return [
-            {"html": page.text}
-            if finished(page)
-            else {"error": "the model went on without end"}
-            for page in written
-        ]
+        page = scale_to_fit(load_image(io.BytesIO(unit["data"])))
+        written = await self.generate(page, 0)
+        # A row of dots or an empty table also looks like a repetition.
+        repeats = [detect_repeat_token(written.text, cut_from_end=n) for n in (0, 50)]
+        if written.finish_reason != "stop" or any(repeats):
+            second = await self.generate(page, 1)
+            if second.finish_reason == "stop":
+                written = second
+        if written.finish_reason != "stop":
+            return {"error": "the model went on without end"}
+        return {"html": written.text}
 
 
 class Ending:

@@ -33,11 +33,11 @@ LARGE = 2**25
 
 
 @contextmanager
-def readable() -> Generator[None]:
+def readable(what: str = "the file") -> Generator[None]:
     try:
         yield
     except Exception as error:
-        raise Failure(f"cannot read the file: {error}", 2) from error
+        raise Failure(f"cannot read {what}: {error}", 2) from error
 
 
 @readable()
@@ -52,12 +52,12 @@ def identify(path: Path) -> dict:
         return {"kind": "recording"}
 
 
-@readable()
 def prepare(path: Path, kind: str, page: int | None) -> bytes | None:
     """A PNG picture or FLAC sound, or None for an empty page."""
-    if kind == "recording":
-        return sound(path)
-    picture = photo(path) if page is None else sheet(path, page)
+    with readable(f"page {page}" if page else "the file"):
+        if kind == "recording":
+            return sound(path)
+        picture = sheet(path, page) if page else photo(path)
     if picture.getextrema() == ((255, 255),) * 3:
         return None
     png = io.BytesIO()

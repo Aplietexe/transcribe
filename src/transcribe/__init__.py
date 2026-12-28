@@ -6,6 +6,9 @@ from collections.abc import Callable
 # Names the workers at Modal and the folder with their saved text. Raise the number when a
 # change to the workers, or to the pictures and sound they get, can change the text.
 RECOGNIZER = "transcribe-2"
+# How many pages a command keeps with the worker, and how many the worker takes in. These are
+# more than fit on its GPU, so the model always has work and decides itself what fits.
+AT_ONCE = 64
 
 
 class Failure(Exception):
