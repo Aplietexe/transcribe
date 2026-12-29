@@ -1,69 +1,50 @@
-# Working on Transcribe
+# Agents
 
-Read [requirements.md](requirements.md) and [assumptions.md](assumptions.md) first. [README.md](README.md) covers installation, and [skill/SKILL.md](skill/SKILL.md) is what other agents read. Each fact stands in one of these files only.
+Read [requirements.md](requirements.md) and [assumptions.md](assumptions.md) before changing code. Those two files are the owner's spec for Transcribe. [README.md](README.md) covers installation and Modal deployment, and [skill/SKILL.md](skill/SKILL.md) is what other agents read to use the CLI. Any other notes describing the codebase exist only to orient agents and are not authoritative, so you can edit or delete them without asking the owner.
 
-**The goal is extreme confidence that every requirement is met wherever the assumptions hold.** Anywhere else, a clear error is enough. The assumptions keep the set of cases small, so that all effort goes into being sure of that set. These rules come before those of any skill.
+The goal is high confidence that all requirements hold wherever the assumptions hold. This file, [requirements.md](requirements.md), and [assumptions.md](assumptions.md) take precedence over global skills.
 
-**The job comes first.** Transcribe exists to give the whole text of a real lecture or book. A guard that refuses such work, cuts it off or throws it away is as bad a fault as wrong text.
+## Handling failures and cleanup
 
-## When something goes wrong, or could
+Before adding defensive code or an edge-case test for a failure report, describe what the user did, what they got, and what they should have got. Do not mention internal symbols or modules. If the behavior already satisfies the requirements under the assumptions, skip the defensive change.
 
-This holds for a failed run, a reviewer's finding and an idea of your own.
+Work through these steps in order and stop at the first one that fits.
 
-**First say it from the user's side:** what they did, what they got and what they should have got, without naming anything inside the program. If nothing is wrong there, there is nothing to repair.
+1. Check whether an assumption in [assumptions.md](assumptions.md) already excludes the case, or propose a new or wider assumption that does.
+2. Remove or simplify code so the case cannot arise.
+3. Fix the general rule in the single place responsible for it.
+4. Add a narrow special case only when no simpler general rule can satisfy the requirement.
 
-Then take the first answer that fits:
+Before adding code or a test for a failure or edge case, explain why the earlier steps do not fit. Removing code takes less justification, because it is enough to show that the code does not serve any requirement or optimization direction, or that an assumption rules the case out. The same applies to removing tests, and you can also delete a test when another one already catches the same failure mode.
 
-1. **An assumption closes it.** Change nothing. If none does but a reasonable one would, [add it](assumptions.md#adding-one). When new code is reviewed for the first time, this should be the usual answer.
-2. **Something is removed or changed so that it cannot happen.**
-3. **The general rule that should have prevented it is repaired,** in the one place where it belongs.
-4. **A special case is added.** This needs a requirement that asks for it, or a real document or log that shows it. Say which.
+Delete code, tests, internal limits, and compatibility layers that do not serve anything in `requirements.md`. Keep that cleanup to the area you are changing unless you are asked to clean up the whole repo.
 
-Whoever asks for code or a test says why the answers before it do not fit. Whoever removes something only has to say that no requirement needs it.
+## Code and simplicity
 
-## Code
+- Keep each invariant in one place, parse external input into typed values where it enters the program, and keep pure decision logic separate from I/O.
+- Stick to behavior covered by `requirements.md`. When you add requested behavior, update `requirements.md` to match.
+- Split files along domain or I/O boundaries. A line limit on its own is no reason to break a file apart.
+- Do not add internal timeouts, size caps, or count limits that stop or refuse valid work. Modal's 24-hour worker timeout is the only external ceiling exposed to callers.
+- Update the client, helper, and workers together, without backwards compatibility for older versions.
+- Use `uv`, never `pip`. Keep packages needed only by the host helper in the `host` extra so Windows and macOS clients install with no third-party dependencies.
+- Fix Ruff and `ty` errors instead of hiding them behind inline ignores or unchecked casts.
+- Do not write or keep custom scripts to enforce the rules in this file, because rules meant to keep code simple should not add tooling of their own.
 
-- Every piece serves a requirement. If you cannot name it, remove the piece.
-- **Nothing inside the program is the user's problem.** A size, a number or a time may decide how the work is done, never whether it is done. Whoever brings in a number says what happens on the other side of it, and the answer has to be: the same result. So no time limit, maximum, counter or reserve of ours makes the program stop, refuse or hang.
-- **Only a bound of something outside may reach the user.** One run at Modal can take 24 hours, for example. We ask for all of it, and we do not build anything to go beyond it.
-- **Goals for speed are written in the documents, not in the code.** One example is "a command makes at most two round trips". A test may count the round trips from outside, but it never measures time.
-- One place turns everything unforeseen into exit 1 and says what went wrong.
-- One rule has one place. A comment says only what the code cannot, such as why, or an oddity of another program.
-- Client, helper and workers are updated together. Nothing supports an older version.
+## Verification, reviews, and shipping
 
-## Checks
+- Follow the global `verification` skill to design checks, prune redundant tests, try what you built on real inputs, and keep feedback loops fast. Stop only processes you started, by PID, because other agents run `transcribe` on this machine.
+- Run checks with these commands.
+  - `./check` runs formatting, Ruff, `ty`, wheel build, and tests in an isolated `HOME` (pass paths like `./check tests/test_text.py` while iterating).
+  - `TRANSCRIBE_PAGES=<dir> ./check tests/test_text.py` checks HTML-to-Markdown conversion against a local directory of saved OCR pages.
+  - `HISTORIES=200 ./check tests/test_sharing.py` runs deeper history checks after caching or sharing changes.
+  - `scripts/try.py 'transcribe FILE'` tries your local build on real inputs in an isolated home against a stand-in Modal server.
+  - `uv run --locked --extra host pytest -n 4 tests/live.py` checks deployed Modal workers (spends Modal credit, so ask the owner first).
+- Use the global `council` skill for multi-model review when requested or before shipping substantial changes. If review rounds keep expanding the change or repeating similar findings, stop patching and reconsider the assumptions or design before continuing.
+- Keep temporary implementation plans, review logs, and scratch notes out of git, and delete them once the PR merges. During cleanup, remove old tracked plans or notes after moving any owner decisions from them into `requirements.md`, `assumptions.md`, or `AGENTS.md`.
+- The shipping mode defaults to `full-stop`. Under `full-stop`, finish the implementation, checks, and review, then open the PR and wait for the owner before merging. Under `full-send`, squash-merge the reviewed commit once CI `Check` passes, reviewers approve, and there is no pending owner decision (`gh pr merge <number> --squash --match-head-commit <commit>`).
 
-- **A check is worth keeping if it can catch a fault that nobody thought of.** Whoever can name a fault can make it impossible instead. So there are no tests for a single imagined fault, no versions of the program broken on purpose, and no tests of tests.
-- **Check what must hold for every input, on much and varied input.** "Every page comes out once, in order, with its own text" is such a rule. Good input is real documents and recordings, saved OCR pages, generated files, and random orders of commands, kills and lost connections.
-- **Ask each question where the answer comes fastest.** Inside one process, a rule can be tried on thousands of inputs in a second. Start the installed program only for what shows nowhere else: that the parts fit together, two commands at once, a kill, a pipe, another computer.
-- **Two checks of one requirement look at it in different ways,** such as many random orders inside one process and a few with real programs.
-- **Judge what comes out, by something independent.** Not by private names, by calls inside, or by a copy of the program's own rule.
-- **Widen a check before you add one.** A real failure joins the input of the check that should have caught it, as the document itself or as a kind of file that is generated from now on.
-- **Try it yourself.** Before a review, use what you changed as an agent would, on files that the checks do not have. Say in the pull request what you ran and what came out.
+## When to ask the owner
 
-| When | Command | Time |
-|---|---|---|
-| After an edit | `./check tests/test_text.py`, or the tests that fit | A few seconds |
-| Before a review, and in CI | `./check` | Under half a minute |
-| After a change to the text | `TRANSCRIBE_PAGES=~/code/books/.ocr_benchmark/ocr-2026-11-28-b ./check tests/test_text.py`, and `-d` | Under a minute |
-| After a change to the sharing | `HISTORIES=200 ./check tests/test_sharing.py` | A minute or two |
-| To try it yourself | `scripts/try.py 'transcribe FILE; …'` | |
-| After a deployment | `uv run --locked --extra host pytest -n 4 tests/live.py`, with real workers and credit | Minutes |
-
-The times are goals. If a new check makes a command slower than this, make the check faster before you move it to a later row.
-
-In `scripts/try.py`, `transcribe` is your version, with its own home folder and a stand-in for Modal. The checks run on this computer, and CI tries the command on Windows and a Mac too. If something heavier is needed, use the `heaven` skill, and leave logins, recordings, personal documents and saved results here.
-
-## Order of work
-
-1. Write the code and try it. If a requirement has no check yet, write that first.
-2. Clean up. Remove all code that no requirement needs, and every test that another one makes unnecessary.
-3. Get it reviewed, and open a pull request against `main`. [transcribe-ship](.agents/skills/transcribe-ship/SKILL.md) says how.
-
-## Never without the owner's word
-
-- Change a requirement.
-- Deploy workers, use Modal credit, or change `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe` or the installed `transcribe`.
-- Push to `main`, or merge past a failing `Check`.
-
-Stop only processes that you started, by their number, because other agents run `transcribe` on the same computer. Use `uv`, never `pip`. The clients on Windows and the Mac have no other packages, so whatever the helper needs goes in the `host` extra. Fix what Ruff and ty report instead of silencing it.
+- Ask before continuing only if you hit a blocker like missing credentials or an account out of credit, or if the next step is an unrequested action that rejecting the PR would not undo. That includes deploying Modal workers, running `tests/live.py` or anything else that spends Modal credit, editing `~/.config/transcribe`, `~/.modal.toml`, `~/.cache/transcribe`, or the installed `transcribe` binary, pushing directly to `main`, and merging past a failing `Check`.
+- Make routine engineering choices on your own, including adding a runtime dependency, updating check commands, and reorganizing code.
+- Do not pause mid-task when you need to propose an assumption, change `requirements.md` beyond what was asked, edit policy rules in `AGENTS.md`, or settle a major ambiguity in user-visible behavior. Pick the approach that leaves the simplest codebase, and record any choice affecting user-visible behavior in `requirements.md`. Complete checks and review, put the pending owner decision at the top of the PR description with a direct question, and hold the merge for approval even under `full-send`.
