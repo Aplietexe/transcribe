@@ -6,7 +6,9 @@ is {"html": …} for a page, {"sentences": […]} for a recording, or {"error": 
 
 import io
 import tempfile
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import modal
@@ -80,6 +82,24 @@ def worker(image: modal.Image, memory: int, scaledown_window: int):
         enable_memory_snapshot=True,
         experimental_options={"enable_gpu_snapshot": True},
     )
+
+
+async def whole(
+    generate: Callable[[int], Awaitable[Any]],
+    repeats: Callable[[str], bool],
+    tries: int,
+) -> str | None:
+    """A text that the model ended itself, if there is one. This is Chandra's own rule,
+    because the model can go on without end about a simple drawing."""
+    ended: list[str] = []
+    for attempt in range(tries):
+        written = await generate(attempt)
+        if written.finish_reason == "stop":
+            ended.append(written.text)
+            # A row of dots or an empty table also looks like a repetition.
+            if len(ended) == 2 or not repeats(written.text):
+                break
+    return ended[-1] if ended else None
 
 
 @worker(ocr_image, memory=24576, scaledown_window=180)
@@ -159,21 +179,18 @@ class OCR:
         from chandra.settings import settings  # ty: ignore[import-not-found]
 
         page = scale_to_fit(load_image(io.BytesIO(unit["data"])))
-        finished: list[str] = []
-        # Chandra's own rule. The model can go on without end about a simple drawing.
-        for attempt in range(settings.MAX_VLLM_RETRIES + 1):
-            written = await self.generate(page, attempt)
-            if written.finish_reason == "stop":
-                finished.append(written.text)
-                # A row of dots or an empty table also looks like a repetition.
-                ends = [
-                    detect_repeat_token(written.text, cut_from_end=n) for n in (0, 50)
-                ]
-                if not any(ends) or len(finished) == 2:
-                    break
-        if not finished:
+
+        def repeats(text: str) -> bool:
+            return any(detect_repeat_token(text, cut_from_end=n) for n in (0, 50))
+
+        html = await whole(
+            lambda attempt: self.generate(page, attempt),
+            repeats,
+            settings.MAX_VLLM_RETRIES + 1,
+        )
+        if html is None:
             return {"error": "the model went on without end"}
-        return {"html": finished[-1]}
+        return {"html": html}
 
 
 class Ending:

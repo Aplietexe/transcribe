@@ -108,13 +108,13 @@ def test_pages(run):
 
 
 @pytest.mark.parametrize(
-    ("lang", "said"),
+    ("lang", "seconds", "said"),
     [
-        ("en", ["prime number", "even number"]),
-        ("es", ["función es continua", "valor máximo"]),
+        ("en", 6.7, ["prime number", "even number"]),
+        ("es", 4.8, ["función es continua", "valor máximo"]),
     ],
 )
-def test_recording(lang, said, run):
+def test_recording(lang, seconds, said, run):
     """Somebody speaks twice, the first time after more than half a minute."""
     voice = VOICES / f"{lang}.opus"
     starts = [random.uniform(35, 60), random.uniform(80, 120)]
@@ -128,6 +128,16 @@ def test_recording(lang, said, run):
     assert times == sorted(times)
     for start in starts:
         assert any(abs(time - start) < 1 for time in times), (starts, times)
+    # Nothing is made up where nobody speaks.
+    spoken = [(start - 1, start + seconds + 1) for start in starts]
+    for record in records:
+        start, end = record["start"], record["end"]
+        assert any(a < start <= end < b for a, b in spoken), record
+
+
+def test_silence(run):
+    ffmpeg("-f", "lavfi", "-i", "anoisesrc=d=90:a=0.001", "quiet.m4a")
+    assert run("quiet.m4a") == ""
 
 
 def test_killed(run, tmp_path):
