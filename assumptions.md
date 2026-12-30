@@ -1,30 +1,26 @@
 # Assumptions
 
-What Transcribe takes as true about the world, without proof. A case that can only happen when one of these is false gets no code and no check.
+We do not write code or tests for cases that can only happen when one of these assumptions is false. Threat models belong here alongside other operating assumptions.
 
-1. **A clear error in a rare case costs little.** The agent reads it and runs the command again, or tells the owner. Three things do harm: ordinary work that is refused or never ends, text that is wrong or incomplete but looks right, and a charge.
-2. **Modal keeps the $0 spend limit.** When the free credit is used up, Modal stops the work, reports that it has ended, and charges nothing. Transcribe looks at the credit first only to say no early and clearly.
-3. **Modal keeps finished work for some days** and gives it out by its number. When it is gone, Modal says so.
-4. **Running something twice now and then is fine.** It costs a little free credit. Only agents that ask for the same thing at the same time, or again later, must share the work.
-5. **Slow starts, lost connections and killed commands are ordinary. Everything else goes wrong one at a time.** Nothing else fails while Transcribe deals with a fault. A login that worked at the start works to the end.
-6. **What was right once stays right.** Checked data does not change inside Transcribe, and other programs, libraries and models do what they did when they were tried. This requires a check of everything where it comes in: the command, the input file, the configuration and what the workers send back.
-7. **Only the owner's agents use Transcribe, on the owner's three computers.** They make mistakes, but they do not attack. They rely on nothing that [requirements.md](requirements.md) does not say.
-8. **The computers work and are set up as the README says.** The disk has room and the clock is right. No setting changes how Python, FFmpeg, ssh or Modal's library behave, and nobody changes saved results by hand.
-9. **Input is what people really have:** PDFs, scans, photos, screenshots, voice notes, lectures and videos. A file that ordinary programs cannot open may be refused. A file is whole, because whatever downloads or copies one says so when it breaks off. A recording comes from one device, so its kind of sound stays the same from beginning to end.
-10. **The saved OCR pages show what the OCR model writes.** They are thousands of pages from real books, kept outside this repository. What none of them holds is rare.
-11. **Nobody gets around a check on purpose.** Whoever works on Transcribe may forget something, but does not look for a hidden way. So a simple check is enough, and none watches over another.
+## Operating assumptions
 
-## Adding one
+1. Only trusted local users and agents run or modify Transcribe. They may make mistakes, but they do not attack the program or try to evade checks, and they rely only on behavior stated in [requirements.md](requirements.md).
+2. The host and client machines work and are set up as described in [README.md](README.md). Disk space is sufficient, clocks are accurate, environment settings do not alter how Python, FFmpeg, ssh, or Modal behave, and nobody edits cached files by hand.
+3. Modal enforces the $0 monthly spend limit on each configured Starter workspace, stopping work when free credit runs out without charging the account. Transcribe checks remaining credit up front only to fail early with a clear message.
+4. Modal keeps finished call results for several days by call ID and reports clearly when a call is gone.
+5. Slow cold starts, dropped connections, and killed commands happen during normal use. Other failures occur one at a time, and a Modal login that works at the start of a command keeps working until it finishes.
+6. Verified external programs, libraries, and models keep behaving consistently, and validated data does not corrupt inside Transcribe.
+7. Inputs are real PDFs, scans, photos, screenshots, voice notes, lectures, and videos. Files that ordinary tools cannot open may be rejected. Files arrive whole because download or copy tools report truncation, and each recording comes from one device with consistent audio characteristics throughout.
+8. Large samples of saved OCR pages from real documents passed through `TRANSCRIBE_PAGES` represent what the OCR model writes, so HTML quirks absent from those pages are rare.
 
-This list is meant to grow, most of all when new code is reviewed for the first time. A good assumption
+## Adding or changing assumptions
 
-- is a fact about the world, not a decision about the code,
-- closes a whole kind of case, not only the one at hand,
-- is simple to state, because a scope that needs a number or an exception is usually too large or too small,
-- asks nothing of the user, such as staying below a size or coming back within a week,
-- holds in ordinary use, as far as anybody has seen,
-- takes nothing away from a requirement.
+Propose a new or wider assumption when work or review turns up a failure case under conditions this project should not have to handle. New or wider assumptions must follow these rules.
 
-If one here nearly fits, widen it instead. If the code has to do something so that it holds, say so in one sentence, as in 6.
+1. State a fact about the environment, callers, or threat model. Coding shortcuts do not belong here.
+2. Rule out a whole class of cases.
+3. Do not rule out anything required by [requirements.md](requirements.md).
 
-Add it in the pull request where it came up, and put it at the top of the description. It counts from then on. The owner may strike it. When real use shows that one is false, correct or remove it, and then deal with the case.
+Prefer widening an existing assumption over adding a new one. Put the edit in the same PR where the case came up, and list it at the top of the PR description so the owner sees it first. A proposed assumption applies during the remaining review rounds of that PR. Any unrequested edit here needs owner approval before merging.
+
+If a real case breaks an assumption, tell the owner which one broke. When the owner decides to support that case, narrow or remove the assumption first, then change the program.
