@@ -10,6 +10,8 @@ RECOGNIZER = "transcribe-2"
 # more than fit on its GPU, so the model always has work and decides itself what fits. A book
 # took a tenth longer with 32, and four tenths longer with 16.
 AT_ONCE = 64
+# The first thing that the helper writes. When WSL fails, wsl.exe writes why to stdout.
+GREETING = b"transcribe\n"
 
 
 class Failure(Exception):

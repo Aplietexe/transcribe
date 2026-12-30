@@ -11,15 +11,16 @@ import pytest
 from PIL import Image
 
 from tests import marks
+from tests.modal_server import Call
 
 pillow_heif.register_heif_opener()
 CORNERS = ["top left", "top right", "bottom right", "bottom left"]  # Clockwise.
 RED, WHITE = (240, 0, 0), (255, 255, 255)
 
 
-def look(unit: dict) -> dict:
+def look(call: Call) -> dict:
     """A model that says which corner of the picture is marked, and how large it is."""
-    with Image.open(io.BytesIO(unit["data"])) as image:
+    with Image.open(io.BytesIO(call.unit["data"])) as image:
         w, h = image.size
         assert w * h < 178_956_970  # What Pillow opens, unless told otherwise.
         dots = np.asarray(image)
@@ -28,6 +29,11 @@ def look(unit: dict) -> dict:
     marked = [(255 - dots[place]).sum() > 90 for place in places]
     assert marked.count(True) == 1, marked
     return {"html": f"<p>{CORNERS[marked.index(True)]}, {w} by {h}</p>"}
+
+
+@pytest.fixture
+def looking(modal):
+    modal.model = look
 
 
 class Sheet(NamedTuple):
@@ -81,7 +87,7 @@ def write_pdf(pages: list[Sheet]) -> bytes:
 
 
 @pytest.mark.parametrize("seed", range(12))
-def test_pdf(seed, ask, tmp_path):
+def test_pdf(seed, looking, ask, tmp_path):
     chance = random.Random(seed)
     pages = [
         Sheet(
@@ -95,8 +101,8 @@ def test_pdf(seed, ask, tmp_path):
         pages.append(Sheet(size=(7000, 9000), turned=90, form=False))
     file = tmp_path / "some.pdf"
     file.write_bytes(write_pdf(pages))
-    code, text = ask(look, file)
-    assert code == 0, text
+    code, text, why = ask(file)
+    assert code == 0, why
     parts = text.split("## Page ")[1:]
     assert [part.split()[0] for part in parts] == [
         str(n) for n in range(1, len(pages) + 1)
@@ -150,22 +156,22 @@ def photo(chance: random.Random, kind: str) -> tuple[Image.Image, dict]:
 
 
 @pytest.mark.parametrize("kind", [*TURNED, "BMP", "GIF", "HEIF", "JPEG2000", "PPM"])
-def test_image(kind, ask, tmp_path):
+def test_image(kind, looking, ask, tmp_path):
     for seed in range(15):
         image, options = photo(random.Random(seed), kind)
         file = tmp_path / f"{seed}"
         image.save(file, **options)
-        code, text = ask(look, file)
-        assert code == 0, text
+        code, text, why = ask(file)
+        assert code == 0, why
         assert text.startswith("top left"), (seed, text)
 
 
-def test_large_scan(ask, tmp_path):
+def test_large_scan(looking, ask, tmp_path):
     drawing = Image.new("1", (14000, 13000), 1)
     drawing.paste(0, (0, 0, 4000, 4000))
     drawing.save(tmp_path / "drawing.png")
-    code, text = ask(look, tmp_path / "drawing.png")
-    assert code == 0, text
+    code, text, why = ask(tmp_path / "drawing.png")
+    assert code == 0, why
     w, h = (int(side) for side in text.split(", ")[1].split(" by "))
     assert w / h == pytest.approx(14 / 13, rel=0.01) and w * h > 3072 * 2048
 
@@ -200,8 +206,8 @@ def test_recording(name, late, ask, tmp_path):
         early, file = file, tmp_path / f"late-{name}"
         put = ["-i", early, "-itsoffset", str(late), "-i", early, "-map", "0:v", "-map"]
         marks.ffmpeg(*put, "1:a", "-c", "copy", file)
-    code, text = ask(marks.read, file, "--jsonl")
-    assert code == 0, text
+    code, text, why = ask(file, "--jsonl")
+    assert code == 0, why
     heard = [json.loads(line) for line in text.splitlines()]
     assert [line["text"].strip() for line in heard] == [f"beep {p}" for _, p in beeps]
     for line, (start, _) in zip(heard, beeps, strict=True):
@@ -209,7 +215,7 @@ def test_recording(name, late, ask, tmp_path):
 
 
 def test_silence(ask, tmp_path):
-    assert ask(marks.read, marks.recording(tmp_path / "quiet.m4a", [], 3)) == (0, "")
+    assert ask(marks.recording(tmp_path / "quiet.m4a", [], 3)) == (0, "", "")
 
 
 @pytest.mark.parametrize(
@@ -217,7 +223,7 @@ def test_silence(ask, tmp_path):
 )
 def test_other_files(data, ask, tmp_path):
     (tmp_path / "file").write_bytes(data)
-    assert ask(marks.read, tmp_path / "file")[0] == 2
+    assert ask(tmp_path / "file")[0] == 2
 
 
 def test_wrong_options(ask, tmp_path):
@@ -231,4 +237,4 @@ def test_wrong_options(ask, tmp_path):
         (book, ["--pages", "3-2"]),
         (book, ["--pages", "1-3,2-99999999999999"]),
     ]:
-        assert ask(marks.read, file, *options)[0] == 2
+        assert ask(file, *options)[0] == 2

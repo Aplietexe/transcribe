@@ -10,7 +10,7 @@ Everything the program must satisfy belongs in this file. Contributors and tests
 2. For a PDF, output one `## Page N` heading and the text of each requested page once, in ascending order, including blank pages. For an image, output its text. Render pages and photos upright and sharp enough for small print.
 3. For audio or video, transcribe the speech of the default track in English or Spanish with recording timestamps. Silence produces empty output.
 4. Keep headings, lists, tables, formulas, and checked or unchecked boxes in Markdown without dropping text the model read. With `--jsonl`, output the same text along with page numbers or timestamps and the raw model output.
-5. Exit 0 only when every requested page or recording finishes completely. Cut-off output, endless model repetition, or a reply from workers with different settings is an error. Any output written to stdout before an error must be accurate for the pages or segments already emitted.
+5. Exit 0 only when every requested page or recording finishes completely. Cut-off output or endless model repetition is an error. Any output written to stdout before an error must be accurate for the pages or segments already emitted.
 6. Reuse previously recognized results regardless of filename, requested page subset, or output format. Concurrent commands asking for the same unit share one Modal run.
 7. If a command is killed while work is running at Modal, the next command picks up the in-flight call instead of starting a new one.
 8. Send work only to a Modal workspace listed in the config that still has free monthly credit and shows no billed charges.

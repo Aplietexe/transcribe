@@ -1,37 +1,24 @@
 """Where work may go, with the real library of Modal in this process."""
 
-import hashlib
-import io
 import itertools
 import random
 
 import pytest
 
 from tests import marks
-from transcribe import Failure, host, remote
+from transcribe import remote
 
 
 @pytest.fixture
-def try_page(modal, tmp_path, monkeypatch):
-    for name, value in modal.set_up(tmp_path).items():
-        monkeypatch.setenv(name, value)
+def try_page(modal, ask, tmp_path):
     fresh = itertools.count()
 
     def try_page() -> tuple[int, str]:
         """Ask for a page that nobody has asked for. Where did it go?"""
-        number = marks.mark(next(fresh))
-        data = marks.pdf(tmp_path / "page.pdf", [number]).read_bytes()
-        before, output = len(modal.calls), io.BytesIO()
-        arguments = [hashlib.sha256(data).hexdigest()]
-        try:
-            code = host.serve(arguments, io.BytesIO(data), output)
-        except Failure as failure:
-            code = failure.code
-        assert output.getvalue().decode() == (
-            f"## Page 1\n\nmark {number}\n\n" if not code else ""
-        )
-        places = [call.workspace for call in modal.calls[before:]]
-        return code, ",".join(places)
+        number, before = marks.mark(next(fresh)), len(modal.calls)
+        code, text, _ = ask(marks.pdf(tmp_path / "page.pdf", [number]))
+        assert text == ("" if code else f"## Page 1\n\nmark {number}\n\n")
+        return code, ",".join(call.workspace for call in modal.calls[before:])
 
     return try_page
 

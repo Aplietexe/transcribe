@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.cli import GREETING
+from transcribe import GREETING
 
 LINES = bytes(range(11, 256)) * 9 + b"\n"
 HELPER = f"""
