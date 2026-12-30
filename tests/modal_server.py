@@ -29,6 +29,7 @@ class Workspace:
     credit: float = 25.19
     charge: str = "0E-8"
     refuses: bool = False
+    down: bool = False
     belongs_to: str = ""
 
 
@@ -139,6 +140,8 @@ class ModalServer:
             account = self.workspaces[login]
             if account.refuses:
                 raise GRPCError(Status.UNAUTHENTICATED, "wrong token")
+            if account.down:
+                raise GRPCError(Status.UNAVAILABLE, "no answer")
             await stream.send_message(await getattr(self, name)(account, request))
 
         given = getattr(api, f"{name}Request", Empty)

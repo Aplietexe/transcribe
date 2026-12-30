@@ -13,11 +13,11 @@ import pytest
 from transcribe import text
 
 PAGES = Path(os.environ.get("TRANSCRIBE_PAGES", Path(__file__).parent / "pages"))
-PARTS = 8
-# What a table, a sub or a superscript leaves in the Markdown.
-KEPT = re.compile(
-    r"</?(table|t[rdh]|thead|tbody|caption|su[bp]|b|i|br)( \w+=\"\d+\")*/?>"
-)
+PARTS = 16
+# What a table, a superscript or a picture leaves in the Markdown, which is not a word.
+MARKUP = re.compile(r'</?[a-z]\w*( \w+="\d+")*/?>|\[Picture: ')
+# What only the Markdown has: the label of an item.
+ADDED = re.compile(r"\d{0,3}[a-z]{0,2}|[ivxl]+", re.IGNORECASE)
 
 
 def written(page: str) -> str:
@@ -32,12 +32,14 @@ def test_every_word(part):
     assert files
     for file in files[part::PARTS]:
         page = file.read_text()
-        letters = re.sub(r"\W", "", html.unescape(KEPT.sub("", text.markdown(page))))
+        letters = re.sub(r"\W", "", MARKUP.sub("", html.unescape(text.markdown(page))))
         place = 0
-        for word in re.findall(r"\w+", written(page)):
-            # What the page does not have, such as the numbers of a list, is skipped.
-            place = letters.find(word, place) + len(word)
-            assert place >= len(word), (file, word)
+        for word in re.findall(r"\w+", MARKUP.sub("", written(page))):
+            found = letters.find(word, place)
+            assert found >= 0, (file, word)
+            assert ADDED.fullmatch(letters, place, found), (file, word)
+            place = found + len(word)
+        assert ADDED.fullmatch(letters, place), file
 
 
 def test_looks():

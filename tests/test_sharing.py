@@ -1,7 +1,8 @@
 """Saved and shared work, in thousands of random orders.
 
-Several commands run in one process, one at a time. Before any line of the helper, chance may
-let another one go on, lose the connection, or kill the command.
+Several commands run in one process, one at a time. Before any line of the helper, and
+while it writes a file, chance may let another one go on, lose the connection, or kill the
+command.
 """
 
 import contextlib
@@ -12,6 +13,7 @@ import random
 import sys
 import threading
 from collections import Counter
+from pathlib import Path
 from typing import IO
 
 import pytest
@@ -21,6 +23,7 @@ from transcribe import Failure, host
 from transcribe.remote import Lost, Remote
 
 HISTORIES = int(os.environ.get("HISTORIES", "50"))  # in each of the eight parts
+WRITES = [Path.write_text.__code__, Path.write_bytes.__code__]
 
 
 class Killed(BaseException):
@@ -44,7 +47,7 @@ class Turns:
         mine.acquire()
 
     def trace(self, frame, event, argument):
-        if frame.f_code.co_filename != host.__file__:
+        if frame.f_code not in WRITES and frame.f_code.co_filename != host.__file__:
             return None
         if event == "line":
             if self.kills and self.chance.random() < 0.002:
@@ -58,12 +61,14 @@ class Turns:
         def start(job) -> None:
             self.pause()
             sys.settrace(self.trace)
-            with contextlib.suppress(Killed):
-                job()
-            sys.settrace(None)
-            if file := self.locked.pop(threading.get_ident(), None):
-                file.close()  # As the system does for a killed command.
-            self.main.release()
+            try:
+                with contextlib.suppress(Killed):
+                    job()
+            finally:
+                sys.settrace(None)
+                if file := self.locked.pop(threading.get_ident(), None):
+                    file.close()  # As the system does for a killed command.
+                self.main.release()
 
         for job in jobs:
             threading.Thread(target=start, args=(job,), daemon=True).start()
