@@ -28,6 +28,7 @@ testpaths = ["tests"]
 addopts = "--strict-markers --strict-config -ra"
 xfail_strict = true
 timeout = 45
+filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
 
 [tool.ty.src]
 include = ["src", "tests", "workers", "scripts"]

@@ -3,7 +3,6 @@
 import argparse
 import errno
 import hashlib
-import io
 import os
 import re
 import shutil
@@ -13,14 +12,12 @@ import tempfile
 from pathlib import Path
 from typing import IO
 
-from . import Failure, exit_code
+from . import GREETING, Failure, exit_code
 
 HELPER = {
     "win32": ["wsl.exe", "--cd", "~", "--exec", ".local/bin/transcribe-host"],
     "darwin": ["ssh", "wsl", ".local/bin/transcribe-host"],
 }.get(sys.platform, [sys.executable, "-I", "-m", "transcribe.host"])
-# The first thing that the helper writes. When WSL fails, wsl.exe writes why to stdout.
-GREETING = b"transcribe\n"
 
 
 def pages(text: str) -> str:
@@ -69,7 +66,7 @@ def ask(file: IO[bytes], options: list[str]) -> int:
     file.seek(0)  # The helper reads the file from here, if it needs it.
     command = [*HELPER, digest.hexdigest(), *options]
     with subprocess.Popen(command, stdin=file, stdout=subprocess.PIPE) as helper:
-        assert isinstance(helper.stdout, io.BufferedReader)
+        assert helper.stdout
         try:
             first = helper.stdout.readline()
             if first != GREETING:

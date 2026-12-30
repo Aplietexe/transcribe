@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import random
 from typing import NamedTuple
 
@@ -11,23 +12,52 @@ import pytest
 from PIL import Image
 
 from tests import marks
+from tests.modal_server import Call
 
 pillow_heif.register_heif_opener()
 CORNERS = ["top left", "top right", "bottom right", "bottom left"]  # Clockwise.
-RED, WHITE = (240, 0, 0), (255, 255, 255)
+MODEL = 3072 * 2048  # Dots that the model reads.
 
 
-def look(unit: dict) -> dict:
-    """A model that says which corner of the picture is marked, and how large it is."""
-    with Image.open(io.BytesIO(unit["data"])) as image:
+def fine_bars(wide: float, high: float, sharp: float) -> list[tuple[float, float]]:
+    """From where to where bars go in a third of the width. Each is one and a half dots wide,
+    with as many dots per unit as promised, or as the model reads."""
+    bar = 1.5 / min(sharp, math.sqrt(MODEL / (wide * high)))
+    return [(2 * n * bar, (2 * n + 1) * bar) for n in range(int(wide / 3 / bar / 2))]
+
+
+def draw_bars(image: Image.Image) -> int:
+    bars = fine_bars(*image.size, sharp=1)
+    for left, right in bars:
+        image.paste("black", (round(left), 0, round(right), image.height // 3))
+    return len(bars)
+
+
+def count(line: np.ndarray) -> int:
+    return int((np.diff((line < 128).astype(int), prepend=0) == 1).sum())
+
+
+def look(call: Call) -> dict:
+    """A model that says which corner has bars, how large the picture is, and how many bars
+    it can tell apart."""
+    with Image.open(io.BytesIO(call.unit["data"])) as image:
         w, h = image.size
         assert w * h < 178_956_970  # What Pillow opens, unless told otherwise.
-        dots = np.asarray(image)
-    left, right, top, bottom = w // 9, w * 8 // 9, h // 9, h * 8 // 9
-    places = [(top, left), (top, right), (bottom, right), (bottom, left)]
-    marked = [(255 - dots[place]).sum() > 90 for place in places]
+        dots = np.asarray(image.convert("L"))
+    left, right = dots[:, : w // 2], dots[:, w // 2 :]
+    top, bottom = slice(None, h // 2), slice(h // 2, None)
+    corners = [left[top], right[top], right[bottom], left[bottom]]
+    marked = [corner.min() < 128 for corner in corners]
     assert marked.count(True) == 1, marked
-    return {"html": f"<p>{CORNERS[marked.index(True)]}, {w} by {h}</p>"}
+    corner = corners[marked.index(True)]
+    row, column = np.unravel_index(corner.argmin(), corner.shape)
+    bars = max(count(corner[row]), count(corner[:, column]))  # They stand or lie.
+    return {"html": f"<p>{CORNERS[marked.index(True)]}, {w} by {h}, {bars} bars</p>"}
+
+
+@pytest.fixture
+def looking(modal):
+    modal.model = look
 
 
 class Sheet(NamedTuple):
@@ -42,7 +72,8 @@ def write_pdf(pages: list[Sheet]) -> bytes:
     kids, fields = [], []
     for page in pages:
         w, h = page.size
-        draw = b"0.94 0 0 rg 0 0 %f %f re f" % (w / 3, h / 3)
+        bars = fine_bars(w, h, sharp=300 / 72)
+        draw = b"".join(b"%f 0 %f %f re " % (a, b - a, h / 3) for a, b in bars) + b"f"
         stream = b"<< %s /Length %d >> stream\n%s\nendstream"
         number = len(objects) + 1
         box = b"/MediaBox [0 0 %f %f] /Rotate %d" % (w, h, page.turned)
@@ -81,7 +112,7 @@ def write_pdf(pages: list[Sheet]) -> bytes:
 
 
 @pytest.mark.parametrize("seed", range(12))
-def test_pdf(seed, ask, tmp_path):
+def test_pdf(seed, looking, ask, tmp_path):
     chance = random.Random(seed)
     pages = [
         Sheet(
@@ -95,33 +126,34 @@ def test_pdf(seed, ask, tmp_path):
         pages.append(Sheet(size=(7000, 9000), turned=90, form=False))
     file = tmp_path / "some.pdf"
     file.write_bytes(write_pdf(pages))
-    code, text = ask(look, file)
-    assert code == 0, text
+    code, text, why = ask(file)
+    assert code == 0, why
     parts = text.split("## Page ")[1:]
     assert [part.split()[0] for part in parts] == [
         str(n) for n in range(1, len(pages) + 1)
     ]
     for page, part in zip(pages, parts, strict=True):
+        corner, size, bars = part.split("\n\n")[1].split(", ")
         # Page space starts at the bottom left. Turning goes clockwise.
-        corner = CORNERS[(3 + page.turned // 90) % 4]
-        assert corner in part
-        w, h = (int(side) for side in part.split(", ")[1].split(" by "))
+        assert corner == CORNERS[(3 + page.turned // 90) % 4]
+        assert bars == f"{len(fine_bars(*page.size, sharp=300 / 72))} bars"
+        w, h = map(int, size.split(" by "))
         wide, high = page.size
         if page.turned % 180:
             wide, high = high, wide
         assert w / h == pytest.approx(wide / high, rel=0.02)
-        # 300 dots per inch, or at least as many dots as the model can read.
-        assert w * h >= min(wide * high * (300 / 72) ** 2 * 0.98, 3072 * 2048)
+        # 300 dots per inch, or at least as many dots as the model reads.
+        assert w * h >= min(wide * high * (300 / 72) ** 2 * 0.98, MODEL)
 
 
 # The formats that can say in EXIF how a phone or scanner was held.
 TURNED = ["AVIF", "JPEG", "PNG", "TIFF", "WEBP"]
 
 
-def photo(chance: random.Random, kind: str) -> tuple[Image.Image, dict]:
+def photo(chance: random.Random, kind: str) -> tuple[Image.Image, int, dict]:
     size = chance.randint(60, 400), chance.randint(60, 400)
-    image = Image.new("RGB", size, WHITE)
-    image.paste(RED, (0, 0, size[0] // 3, size[1] // 3))
+    image = Image.new("RGB", size, "white")
+    bars = draw_bars(image)
     modes = {"PNG": ["RGB", "RGBA", "P"], "TIFF": ["RGB", "L", "CMYK", "P"]}
     mode = chance.choice(modes.get(kind, ["RGB"]))
     options: dict = {"format": kind}
@@ -146,28 +178,30 @@ def photo(chance: random.Random, kind: str) -> tuple[Image.Image, dict]:
         about = Image.Exif()
         about[274] = orientation
         options["exif"] = about
-    return image, options
+    return image, bars, options
 
 
 @pytest.mark.parametrize("kind", [*TURNED, "BMP", "GIF", "HEIF", "JPEG2000", "PPM"])
-def test_image(kind, ask, tmp_path):
+def test_image(kind, looking, ask, tmp_path):
     for seed in range(15):
-        image, options = photo(random.Random(seed), kind)
+        image, bars, options = photo(random.Random(seed), kind)
         file = tmp_path / f"{seed}"
         image.save(file, **options)
-        code, text = ask(look, file)
-        assert code == 0, text
-        assert text.startswith("top left"), (seed, text)
+        code, text, why = ask(file)
+        assert code == 0, why
+        assert text.startswith("top left, "), (seed, text)
+        assert text.endswith(f", {bars} bars\n\n"), (seed, text)
 
 
-def test_large_scan(ask, tmp_path):
+def test_large_scan(looking, ask, tmp_path):
     drawing = Image.new("1", (14000, 13000), 1)
-    drawing.paste(0, (0, 0, 4000, 4000))
+    bars = draw_bars(drawing)
     drawing.save(tmp_path / "drawing.png")
-    code, text = ask(look, tmp_path / "drawing.png")
-    assert code == 0, text
-    w, h = (int(side) for side in text.split(", ")[1].split(" by "))
-    assert w / h == pytest.approx(14 / 13, rel=0.01) and w * h > 3072 * 2048
+    code, text, why = ask(tmp_path / "drawing.png")
+    assert code == 0, why
+    assert text.startswith("top left, ") and text.endswith(f", {bars} bars\n\n"), text
+    w, h = map(int, text.split(", ")[1].split(" by "))
+    assert w / h == pytest.approx(14 / 13, rel=0.01) and w * h >= MODEL
 
 
 RECORDINGS = {
@@ -200,8 +234,8 @@ def test_recording(name, late, ask, tmp_path):
         early, file = file, tmp_path / f"late-{name}"
         put = ["-i", early, "-itsoffset", str(late), "-i", early, "-map", "0:v", "-map"]
         marks.ffmpeg(*put, "1:a", "-c", "copy", file)
-    code, text = ask(marks.read, file, "--jsonl")
-    assert code == 0, text
+    code, text, why = ask(file, "--jsonl")
+    assert code == 0, why
     heard = [json.loads(line) for line in text.splitlines()]
     assert [line["text"].strip() for line in heard] == [f"beep {p}" for _, p in beeps]
     for line, (start, _) in zip(heard, beeps, strict=True):
@@ -209,7 +243,7 @@ def test_recording(name, late, ask, tmp_path):
 
 
 def test_silence(ask, tmp_path):
-    assert ask(marks.read, marks.recording(tmp_path / "quiet.m4a", [], 3)) == (0, "")
+    assert ask(marks.recording(tmp_path / "quiet.m4a", [], 3)) == (0, "", "")
 
 
 @pytest.mark.parametrize(
@@ -217,7 +251,7 @@ def test_silence(ask, tmp_path):
 )
 def test_other_files(data, ask, tmp_path):
     (tmp_path / "file").write_bytes(data)
-    assert ask(marks.read, tmp_path / "file")[0] == 2
+    assert ask(tmp_path / "file")[0] == 2
 
 
 def test_wrong_options(ask, tmp_path):
@@ -231,4 +265,4 @@ def test_wrong_options(ask, tmp_path):
         (book, ["--pages", "3-2"]),
         (book, ["--pages", "1-3,2-99999999999999"]),
     ]:
-        assert ask(marks.read, file, *options)[0] == 2
+        assert ask(file, *options)[0] == 2

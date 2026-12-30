@@ -16,8 +16,7 @@ from itertools import starmap
 from pathlib import Path
 from typing import IO, NamedTuple
 
-from . import AT_ONCE, RECOGNIZER, Failure, exit_code, media, text
-from .cli import GREETING
+from . import AT_ONCE, GREETING, RECOGNIZER, Failure, exit_code, media, text
 from .remote import Lost, Remote
 
 
@@ -37,11 +36,11 @@ class Call(NamedTuple):
 class Document:
     """One file, known by its digest, with everything that is saved about it."""
 
-    def __init__(self, digest: str, source: IO[bytes], temporary: Path):
+    def __init__(self, digest: str, source: IO[bytes], temporary: Path, remote: Remote):
         self.digest = digest
         self.source = source
         self.temporary = temporary
-        self.remote = Remote()
+        self.remote = remote
         self.folder = Path.home() / ".cache/transcribe" / RECOGNIZER / digest
         self.folder.mkdir(parents=True, exist_ok=True)
 
@@ -72,10 +71,10 @@ class Document:
     def about(self) -> dict:
         return self.saved("about") or self.save("about", media.identify(self.file))
 
-    def start(self, unit: Unit, failed: str = "") -> Call | None:
-        """Get a unit on its way, unless it is saved or already at Modal."""
-        if (self.folder / f"{unit.name}.json").exists():
-            return None
+    def start(self, unit: Unit, failed: str = "") -> Call | dict:
+        """The saved reply, or the call that will give it."""
+        if reply := self.saved(unit.name):
+            return reply
         with (self.folder / f"{unit.name}.call").open("a+") as record:
             # Whoever asks at the same time waits here, and then finds the call.
             fcntl.flock(record, fcntl.LOCK_EX)
@@ -85,18 +84,15 @@ class Document:
                 return Call(known, ours=False)
             data = media.prepare(self.file, self.about["kind"], unit.page)
             if data is None:
-                self.save(unit.name, {"html": ""})
-                return None
+                return self.save(unit.name, {"html": ""})
             number = self.remote.submit(self.about["kind"], data, unit.lang)
             record.truncate(0)
             record.write(number)
             return Call(number, ours=True)
 
-    def finish(self, unit: Unit, call: Call | None) -> tuple[Unit, dict]:
-        if call is None:
-            reply = self.saved(unit.name)
-            assert reply is not None
-            return unit, reply
+    def finish(self, unit: Unit, call: Call | dict) -> tuple[Unit, dict]:
+        if isinstance(call, dict):
+            return unit, call
         try:
             reply = self.remote.fetch(call.number)
         except Lost as lost:
@@ -107,7 +103,7 @@ class Document:
         return unit, self.save(unit.name, reply)
 
     def read(self, units: list[Unit]) -> Iterator[tuple[Unit, dict]]:
-        ahead: deque[tuple[Unit, Call | None]] = deque()
+        ahead: deque[tuple[Unit, Call | dict]] = deque()
         for unit in units:
             if len(ahead) == AT_ONCE:
                 yield self.finish(*ahead.popleft())
@@ -131,7 +127,9 @@ def select(pages: str | None, count: int) -> list[Unit]:
     return [Unit(f"page {page}", page) for page in sorted(chosen)]
 
 
-def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
+def serve(
+    arguments: list[str], source: IO[bytes], output: IO[bytes], remote: Remote
+) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("digest")
     parser.add_argument("--pages")
@@ -139,7 +137,7 @@ def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
     parser.add_argument("--jsonl", action="store_true")
     args = parser.parse_args(arguments)
     with tempfile.TemporaryDirectory() as temporary:
-        document = Document(args.digest, source, Path(temporary))
+        document = Document(args.digest, source, Path(temporary), remote)
         kind = document.about["kind"]
         if args.pages and kind != "pdf":
             raise Failure("--pages is only for PDFs", 2)
@@ -164,7 +162,8 @@ def serve(arguments: list[str], source: IO[bytes], output: IO[bytes]) -> int:
 def main() -> int:
     sys.stdout.buffer.write(GREETING)
     sys.stdout.buffer.flush()
-    return exit_code(lambda: serve(sys.argv[1:], sys.stdin.buffer, sys.stdout.buffer))
+    source, output = sys.stdin.buffer, sys.stdout.buffer
+    return exit_code(lambda: serve(sys.argv[1:], source, output, Remote()))
 
 
 if __name__ == "__main__":
