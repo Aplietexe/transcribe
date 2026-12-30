@@ -39,6 +39,12 @@ uv tool install --python 3.12 <path-to-wheel>
 
 On macOS, the CLI connects with `ssh wsl`, so configure an SSH host alias named `wsl` pointing at the Linux host with passwordless login and `ServerAliveInterval` set to detect dropped connections. On Windows, the CLI invokes `wsl.exe` against the default WSL distribution.
 
+To check an installation, send it a white picture. The date makes it a new one each time. This needs no credit, and it has to exit 0 and print nothing:
+
+```sh
+echo "P1 1 1 0 # $(date)" | transcribe -
+```
+
 Keep the same version installed on the host and all clients, and redeploy the workers whenever `workers/` or `RECOGNIZER` changes.
 
 ## Workspaces at Modal

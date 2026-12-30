@@ -18,7 +18,7 @@ import pytest
 
 from tests import marks
 from transcribe import Failure, host
-from transcribe.remote import Lost
+from transcribe.remote import Lost, Remote
 
 HISTORIES = int(os.environ.get("HISTORIES", "50"))  # in each of the eight parts
 
@@ -74,7 +74,7 @@ class Turns:
             self.main.acquire()
 
 
-class Modal:
+class Modal(Remote):
     """What Modal does, and how it fails."""
 
     def __init__(self, chance: random.Random, turns: Turns, trouble: float):
@@ -114,7 +114,10 @@ class Modal:
 
 
 class Command:
-    def __init__(self, book: bytes, numbers: list[int], pages: list[int] | None):
+    def __init__(
+        self, modal: Modal, book: bytes, numbers: list[int], pages: list[int] | None
+    ):
+        self.modal = modal
         self.arguments = [hashlib.sha256(book).hexdigest()]
         if pages is not None:
             self.arguments += ["--pages", ",".join(map(str, pages))]
@@ -134,7 +137,7 @@ class Command:
     def __call__(self) -> None:
         try:
             source = io.BytesIO(self.book)
-            self.code = host.serve(self.arguments, source, self.output)
+            self.code = host.serve(self.arguments, source, self.output, self.modal)
         except Failure as failure:
             self.code = failure.code
 
@@ -174,7 +177,6 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(home))
         turns = Turns(chance, kills=not calm)
         modal = Modal(chance, turns, 0 if calm else 0.05)
-        monkeypatch.setattr(host, "Remote", lambda modal=modal: modal)
 
         books = []
         for start in (0, 100):
@@ -184,14 +186,18 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
                 numbers[chance.randrange(len(numbers))] = marks.DAMAGED
             books.append((marks.pdf(home / "book.pdf", numbers).read_bytes(), numbers))
 
-        def commands(count: int, books=books, chance=chance) -> list[Command]:
+        def commands(
+            count: int, modal=modal, books=books, chance=chance
+        ) -> list[Command]:
             chosen = []
             for _ in range(count):
                 book, numbers = chance.choice(books)
                 pages = chance.choices(
                     range(1, len(numbers) + 1), k=chance.randint(1, 9)
                 )
-                chosen.append(Command(book, numbers, chance.choice([None, pages])))
+                chosen.append(
+                    Command(modal, book, numbers, chance.choice([None, pages]))
+                )
             return chosen
 
         with monkeypatch.context() as patched:
@@ -212,7 +218,7 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
             modal.dead.clear()
             for again in (False, True):
                 before = len(modal.units)
-                last = [Command(*book, None) for book in books]
+                last = [Command(modal, *book, None) for book in books]
                 turns.run(last)
                 for command in last:
                     command.judge()

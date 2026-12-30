@@ -13,7 +13,9 @@ import pytest
 from tests import marks
 
 ROOT = Path(__file__).parents[1]
-PAGES = [marks.mark(n) for n in range(40, 60)]
+# More than the worker takes in at once.
+PAGES = [marks.mark(n) for n in range(40, 140)]
+ALL = range(1, len(PAGES) + 1)
 
 
 @pytest.fixture(scope="session")
@@ -74,7 +76,7 @@ def computer(tmp_path, modal, programs):
     return Computer(tmp_path, modal, programs)
 
 
-def book(numbers=range(1, 21)) -> str:
+def book(numbers=ALL) -> str:
     return "".join(f"## Page {n}\n\nmark {PAGES[n - 1]}\n\n" for n in numbers)
 
 
@@ -82,14 +84,14 @@ def test_book(computer):
     assert computer.run("transcribe --pages 5,2-3 book.pdf") == (0, book([2, 3, 5]), "")
     assert computer.run("transcribe book.pdf") == (0, book(), "")
     sent = computer.pages_sent()
-    assert len(sent) == len(set(sent)) == 20
+    assert len(sent) == len(set(sent)) == len(PAGES)
     # Saved text needs no Modal, and does not depend on the name or the format.
     before = len(computer.modal.requests)
     assert computer.run("cp book.pdf b; transcribe - < b") == (0, book(), "")
     code, text, _ = computer.run("transcribe --jsonl book.pdf")
     records = [json.loads(line) for line in text.splitlines()]
     assert [r["text"] for r in records] == [f"mark {number}" for number in PAGES]
-    assert [r["page"] for r in records] == list(range(1, 21))
+    assert [r["page"] for r in records] == list(ALL)
     assert (code, len(computer.modal.requests)) == (0, before)
 
 
@@ -133,7 +135,7 @@ def test_killed(computer):
     assert computer.run("transcribe book.pdf") == (0, book(), "")
     sent = computer.pages_sent()
     # At most the page whose number was on its way back is sent again.
-    assert len(set(sent)) == 20 and len(sent) <= 21
+    assert len(set(sent)) == len(PAGES) and len(sent) <= len(PAGES) + 1
 
 
 def test_enough_for_head(computer):
