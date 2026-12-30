@@ -82,14 +82,15 @@ def photo(path: Path) -> Image.Image:
             raise ValueError("it holds several pictures, make a PDF of them")
         if image.mode.startswith(("I", "F")):
             raise ValueError(f"its colour format {image.mode} is unusual")
-        upright = ImageOps.exif_transpose(image)
-    if upright.has_transparency_data:
-        paper = Image.new("RGBA", upright.size, "white")
-        upright = Image.alpha_composite(paper, upright.convert("RGBA"))
-    picture = upright.convert("RGB")
+        picture = ImageOps.exif_transpose(image)
+    if picture.has_transparency_data:
+        paper = Image.new("RGBA", picture.size, "white")
+        picture = Image.alpha_composite(paper, picture.convert("RGBA"))
+    # A large scan is mostly black and white. It takes a third of the time without colours.
+    picture = picture.convert("L" if picture.mode in ("1", "L") else "RGB")
     scale = math.sqrt(LARGE / (picture.width * picture.height))
     picture.thumbnail((picture.width * scale, picture.height * scale))  # Never larger.
-    return picture
+    return picture.convert("RGB")
 
 
 def sound(path: Path) -> bytes:
