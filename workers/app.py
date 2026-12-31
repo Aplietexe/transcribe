@@ -28,7 +28,7 @@ ALIGNERS = {
 MODELS = "/models"
 
 CUDA_DEVEL = "nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266"
-CUDA_RUNTIME = "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
+CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
 HERE = Path(__file__).resolve().parent
 
 
@@ -147,7 +147,7 @@ class OCR:
             limit_mm_per_prompt={"image": 1},
             mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 3072 * 2048},
             quantization="mxfp8",
-            quantization_config={"ignore": ["*lm_head*"]},
+            quantization_config={"ignore": ["visual*", "*lm_head*"]},
             kv_cache_dtype="fp8",
             mamba_ssm_cache_dtype="bfloat16",
             mm_encoder_attn_backend="FLASHINFER",

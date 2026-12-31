@@ -132,11 +132,18 @@ def test_killed(computer):
     os.killpg(running.pid, signal.SIGKILL)
     text, _ = running.communicate()
     assert book().startswith(text.decode())
+    before_kill = len(computer.modal.calls)
+    persisted = sum(
+        1
+        for path in (computer.home / ".cache/transcribe").rglob("*.call")
+        if path.read_text().strip()
+    )
+    assert persisted >= 6
     assert computer.run("transcribe book.pdf") == (0, book(), "")
     sent = computer.pages_sent()
-    assert (
-        len(set(sent)) == len(PAGES) and len(sent) <= len(PAGES) + host.SUBMIT_AT_ONCE
-    )
+    duplicates = len(sent) - len(set(sent))
+    assert len(set(sent)) == len(PAGES)
+    assert duplicates <= min(host.SUBMIT_AT_ONCE, before_kill - persisted)
 
 
 def test_enough_for_head(computer):

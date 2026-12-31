@@ -7,7 +7,6 @@ import threading
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Self
 
 import pillow_heif
 import pypdfium2 as pdfium
@@ -65,12 +64,6 @@ class Sheets:
         with PDFIUM_LOCK:
             self.pdf.close()
 
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
-
 
 @readable()
 def identify(path: Path) -> dict:
@@ -93,37 +86,26 @@ def prepare(
         if kind == "recording":
             return sound(path)
         if page:
-            picture = sheets.render(page) if sheets else sheet(path, page)
+            assert sheets is not None
+            picture = sheets.render(page)
         else:
             picture = photo(path)
     return encode(picture)
 
 
 def encode(picture: Image.Image) -> bytes | None:
-    if picture.mode == "L":
-        if picture.getextrema() == (255, 255):
-            return None
-    else:
+    if picture.mode != "L":
         r, g, b = picture.split()
-        if (
-            r.getextrema() == (255, 255)
-            and g.getextrema() == (255, 255)
-            and b.getextrema() == (255, 255)
-        ):
-            return None
         if (
             ImageChops.difference(r, g).getbbox() is None
             and ImageChops.difference(r, b).getbbox() is None
         ):
             picture = r
+    if picture.getextrema() == (255, 255):
+        return None
     png = io.BytesIO()
     picture.save(png, "PNG", compress_level=1)
     return png.getvalue()
-
-
-def sheet(path: Path, page: int) -> Image.Image:
-    with Sheets(path) as sheets:
-        return sheets.render(page)
 
 
 def photo(path: Path) -> Image.Image:

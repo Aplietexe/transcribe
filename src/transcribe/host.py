@@ -29,8 +29,8 @@ from . import (
 from .remote import Lost, Remote
 
 PREPARE_WORKERS = 8
-PREPARE_BUFFER = PREPARE_WORKERS * 2
 SUBMIT_AT_ONCE = 16
+PREPARE_BUFFER = PREPARE_WORKERS + SUBMIT_AT_ONCE
 
 
 class Unit(NamedTuple):
@@ -136,12 +136,22 @@ class Document:
                 return Call(known, ours=False)
         return Fresh(await self.render(unit))
 
-    async def submit(self, unit: Unit, fresh: Fresh, failed: str = "") -> Call | dict:
+    async def submit(
+        self,
+        unit: Unit,
+        fresh: Fresh,
+        failed: str = "",
+        stopped: Callable[[], bool] | None = None,
+    ) -> Call | dict:
         if fresh.data is None:
             return self.save(unit.name, {"html": ""})
         async with self._submitting:
+            if stopped and stopped():
+                raise asyncio.CancelledError
             with (self.folder / f"{unit.name}.call").open("a+") as record:
                 await self.lock(record)
+                if stopped and stopped():
+                    raise asyncio.CancelledError
                 if reply := self.saved(unit.name):
                     return reply
                 record.seek(0)
@@ -161,48 +171,63 @@ class Document:
         started: asyncio.Event | None = None,
         gate: Gate | None = None,
         ready: Gate | None = None,
+        stopped: Callable[[], bool] | None = None,
         failed: str = "",
     ) -> Call | dict:
         async with self._prepared:
             if started is not None:
                 started.set()
-            try:
-                prepared = await self.prepare(unit, failed=failed)
-                if gate is not None:
-                    await gate.done.wait()
-                    if gate.failed:
-                        raise asyncio.CancelledError
-            except BaseException:
-                if ready is not None:
-                    ready.finish(failed=True)
-                raise
+            if stopped and stopped():
+                raise asyncio.CancelledError
+            prepared = await self.prepare(unit, failed=failed)
+            if gate is not None:
+                await gate.done.wait()
+                if gate.failed:
+                    raise asyncio.CancelledError
+            if stopped and stopped():
+                raise asyncio.CancelledError
             if ready is not None:
                 ready.finish(failed=False)
             if isinstance(prepared, Fresh):
-                return await self.submit(unit, prepared, failed)
+                return await self.submit(unit, prepared, failed, stopped)
             return prepared
 
     async def complete(
-        self, unit: Unit, started: asyncio.Event, gate: Gate | None, ready: Gate
+        self,
+        unit: Unit,
+        index: int,
+        started: asyncio.Event,
+        gate: Gate | None,
+        ready: Gate,
+        fail: Callable[[int], None],
+        stopped: Callable[[int], bool],
     ) -> dict:
         failed = ""
+
+        def is_stopped() -> bool:
+            return stopped(index)
+
         try:
-            call = await self.send(unit, started, gate, ready)
-        finally:
-            started.set()
-            ready.finish(failed=True)
-        while True:
-            if isinstance(call, dict):
-                return call
             try:
-                reply = await self.remote.fetch(call.number)
-            except Lost as lost:
-                if call.ours:
-                    raise Failure(f"{unit.name}: {lost}") from lost
-                failed = call.number
-                call = await self.send(unit, failed=failed)
-                continue
-            return self.save(unit.name, reply)
+                call = await self.send(unit, started, gate, ready, is_stopped)
+            finally:
+                started.set()
+                ready.finish(failed=True)
+            while True:
+                if isinstance(call, dict):
+                    return call
+                try:
+                    reply = await self.remote.fetch(call.number)
+                except Lost as lost:
+                    if call.ours:
+                        raise Failure(f"{unit.name}: {lost}") from lost
+                    failed = call.number
+                    call = await self.send(unit, stopped=is_stopped, failed=failed)
+                    continue
+                return self.save(unit.name, reply)
+        except BaseException:
+            fail(index)
+            raise
 
     async def read(self, units: list[Unit], emit: Callable[[Unit, dict], None]) -> None:
         window = asyncio.Semaphore(OCR_CONCURRENCY * OCR_CONTAINERS)
@@ -210,6 +235,15 @@ class Document:
             asyncio.Queue()
         )
         unconsumed: set[asyncio.Task[Any]] = set()
+        failed_at: int | None = None
+
+        def fail(index: int) -> None:
+            nonlocal failed_at
+            if failed_at is None or index < failed_at:
+                failed_at = index
+
+        def stopped(index: int) -> bool:
+            return failed_at is not None and index > failed_at
 
         def track[T](task: asyncio.Task[T]) -> asyncio.Task[T]:
             unconsumed.add(task)
@@ -226,15 +260,14 @@ class Document:
         async def feed() -> None:
             gate: Gate | None = None
             try:
-                for unit in units:
-                    if gate is not None and gate.failed:
+                for index, unit in enumerate(units):
+                    if failed_at is not None or (gate is not None and gate.failed):
                         break
                     await window.acquire()
                     started = asyncio.Event()
                     ready = Gate()
-                    task = track(
-                        asyncio.create_task(self.complete(unit, started, gate, ready))
-                    )
+                    args = (unit, index, started, gate, ready, fail, stopped)
+                    task = track(asyncio.create_task(self.complete(*args)))
                     in_flight.put_nowait((unit, task))
                     gate = ready
                     await started.wait()
@@ -242,13 +275,14 @@ class Document:
                 in_flight.put_nowait(None)
 
         try:
+            loop = asyncio.get_running_loop()
             with ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as self._pool:
                 feed_runner = track(asyncio.create_task(feed()))
                 try:
                     while item := await in_flight.get():
                         unit, done_task = item
                         reply = await consume(done_task)
-                        emit(unit, reply)
+                        await loop.run_in_executor(self._pool, emit, unit, reply)
                         window.release()
                     await consume(feed_runner)
                 finally:
