@@ -26,7 +26,7 @@ HISTORIES = int(os.environ.get("HISTORIES", "50"))  # in each of the eight parts
 WRITES = [Path.write_text.__code__, Path.write_bytes.__code__]
 
 
-class Killed(BaseException):
+class Killed(SystemExit):
     pass
 
 
@@ -52,6 +52,8 @@ class Turns:
         if event == "line":
             if self.kills and self.chance.random() < 0.002:
                 self.killed += 1
+                sys.settrace(None)
+                frame.f_trace = None
                 raise Killed
             if self.chance.random() < 0.1:
                 self.pause()
@@ -95,7 +97,7 @@ class Modal(Remote):
         self.troubles += failed
         return failed
 
-    def submit(self, kind: str, data: bytes, lang: str | None) -> str:
+    async def submit(self, kind: str, data: bytes, lang: str | None) -> str:
         if self.fails():
             raise Failure("no connection", 75)
         self.units.append(data)
@@ -107,7 +109,7 @@ class Modal(Remote):
             raise Failure("the answer was lost", 75)
         return number
 
-    def fetch(self, number: str) -> dict:
+    async def fetch(self, number: str) -> dict:
         while self.chance.random() < 0.5:
             self.turns.pause()
         if self.fails():
