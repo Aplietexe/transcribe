@@ -6,10 +6,10 @@ from collections.abc import Callable
 # Names the workers at Modal and the folder with their saved text. Raise the number when a
 # change to the workers, or to the pictures and sound they get, can change the text.
 RECOGNIZER = "transcribe-2"
-# How many pages a command keeps with the worker, and how many the worker takes in. These are
-# more than fit on its GPU, so the model always has work and decides itself what fits. A book
-# took a tenth longer with 32, and four tenths longer with 16.
-AT_ONCE = 64
+# Per-container OCR concurrency. Jobs up to 128 pages stay on one saturated container.
+AT_ONCE = 128
+# Maximum OCR containers at Modal so larger books scale out across up to 4 containers.
+OCR_CONTAINERS = 4
 # The first thing that the helper writes. When WSL fails, wsl.exe writes why to stdout.
 GREETING = b"transcribe\n"
 
