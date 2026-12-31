@@ -250,7 +250,7 @@ def test_stalled_output_releases_locks(tmp_path, monkeypatch):
     class BlockingOutput(io.BytesIO):
         def write(self, data):
             stalled.set()
-            resume.wait(timeout=10)
+            assert resume.wait(timeout=10)
             return super().write(data)
 
     class SlowRemote(Remote):
@@ -317,6 +317,7 @@ def test_submit_failure_stops_later_work(tmp_path, monkeypatch):
                 self.first_started.set()
                 return "one fc-1"
             await self.first_started.wait()
+            await asyncio.sleep(0.05)
             raise Failure("out of credit", 75)
 
         async def fetch(self, number: str) -> dict:

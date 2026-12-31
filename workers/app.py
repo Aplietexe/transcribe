@@ -134,22 +134,18 @@ class OCR:
         )
         from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[import-not-found]
 
-        # Cap KV cache at 16 GiB so the GPU snapshot stays small.
+        # Cap KV cache at 20 GiB so the GPU snapshot stays small.
         arguments = AsyncEngineArgs(
             model=MODELS,
             dtype="bfloat16",
             max_model_len=settings.MAX_OUTPUT_TOKENS + 8192,
             max_num_seqs=OCR_CONCURRENCY,
             max_num_batched_tokens=16384,
-            kv_cache_memory_bytes=16 * 1024**3,
+            kv_cache_memory_bytes=20 * 1024**3,
             enable_prefix_caching=False,
             mm_processor_cache_gb=0.0,
             limit_mm_per_prompt={"image": 1},
             mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 3072 * 2048},
-            quantization="mxfp8",
-            quantization_config={"ignore": ["visual*", "*lm_head*"]},
-            kv_cache_dtype="fp8",
-            mamba_ssm_cache_dtype="bfloat16",
             mm_encoder_attn_backend="FLASHINFER",
             compilation_config={
                 "mode": 3,
@@ -159,7 +155,6 @@ class OCR:
             speculative_config={
                 "method": "mtp",
                 "num_speculative_tokens": 2,
-                "draft_lm_head_quantization": "nvfp4",
             },
             seed=0,
         )

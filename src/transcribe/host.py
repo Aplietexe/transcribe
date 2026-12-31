@@ -53,17 +53,6 @@ class Fresh(NamedTuple):
 Prepared = dict | Call | Fresh
 
 
-class Gate:
-    def __init__(self) -> None:
-        self.done = asyncio.Event()
-        self.failed = False
-
-    def finish(self, failed: bool = False) -> None:
-        if not self.done.is_set():
-            self.failed = failed
-            self.done.set()
-
-
 class Document:
     """One file, known by its digest, with everything that is saved about it."""
 
@@ -140,17 +129,17 @@ class Document:
         self,
         unit: Unit,
         fresh: Fresh,
-        failed: str = "",
-        stopped: Callable[[], bool] | None = None,
+        failed: str,
+        stopped: Callable[[], bool],
     ) -> Call | dict:
         if fresh.data is None:
             return self.save(unit.name, {"html": ""})
         async with self._submitting:
-            if stopped and stopped():
+            if stopped():
                 raise asyncio.CancelledError
             with (self.folder / f"{unit.name}.call").open("a+") as record:
                 await self.lock(record)
-                if stopped and stopped():
+                if stopped():
                     raise asyncio.CancelledError
                 if reply := self.saved(unit.name):
                     return reply
@@ -168,26 +157,24 @@ class Document:
     async def send(
         self,
         unit: Unit,
+        stopped: Callable[[], bool],
         started: asyncio.Event | None = None,
-        gate: Gate | None = None,
-        ready: Gate | None = None,
-        stopped: Callable[[], bool] | None = None,
+        gate: asyncio.Event | None = None,
+        ready: asyncio.Event | None = None,
         failed: str = "",
     ) -> Call | dict:
         async with self._prepared:
             if started is not None:
                 started.set()
-            if stopped and stopped():
+            if stopped():
                 raise asyncio.CancelledError
             prepared = await self.prepare(unit, failed=failed)
             if gate is not None:
-                await gate.done.wait()
-                if gate.failed:
-                    raise asyncio.CancelledError
-            if stopped and stopped():
+                await gate.wait()
+            if stopped():
                 raise asyncio.CancelledError
             if ready is not None:
-                ready.finish(failed=False)
+                ready.set()
             if isinstance(prepared, Fresh):
                 return await self.submit(unit, prepared, failed, stopped)
             return prepared
@@ -197,8 +184,8 @@ class Document:
         unit: Unit,
         index: int,
         started: asyncio.Event,
-        gate: Gate | None,
-        ready: Gate,
+        gate: asyncio.Event | None,
+        ready: asyncio.Event,
         fail: Callable[[int], None],
         stopped: Callable[[int], bool],
     ) -> dict:
@@ -209,10 +196,13 @@ class Document:
 
         try:
             try:
-                call = await self.send(unit, started, gate, ready, is_stopped)
+                call = await self.send(unit, is_stopped, started, gate, ready)
+            except BaseException:
+                fail(index)
+                raise
             finally:
                 started.set()
-                ready.finish(failed=True)
+                ready.set()
             while True:
                 if isinstance(call, dict):
                     return call
@@ -222,7 +212,7 @@ class Document:
                     if call.ours:
                         raise Failure(f"{unit.name}: {lost}") from lost
                     failed = call.number
-                    call = await self.send(unit, stopped=is_stopped, failed=failed)
+                    call = await self.send(unit, is_stopped, failed=failed)
                     continue
                 return self.save(unit.name, reply)
         except BaseException:
@@ -258,14 +248,14 @@ class Document:
             return result
 
         async def feed() -> None:
-            gate: Gate | None = None
+            gate: asyncio.Event | None = None
             try:
                 for index, unit in enumerate(units):
-                    if failed_at is not None or (gate is not None and gate.failed):
+                    if failed_at is not None:
                         break
                     await window.acquire()
                     started = asyncio.Event()
-                    ready = Gate()
+                    ready = asyncio.Event()
                     args = (unit, index, started, gate, ready, fail, stopped)
                     task = track(asyncio.create_task(self.complete(*args)))
                     in_flight.put_nowait((unit, task))
