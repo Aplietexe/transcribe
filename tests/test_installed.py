@@ -14,7 +14,6 @@ from tests import marks
 from transcribe import host
 
 ROOT = Path(__file__).parents[1]
-# More than the worker takes in at once.
 PAGES = [marks.mark(n) for n in range(40, 140)]
 ALL = range(1, len(PAGES) + 1)
 
@@ -135,7 +134,6 @@ def test_killed(computer):
     assert book().startswith(text.decode())
     assert computer.run("transcribe book.pdf") == (0, book(), "")
     sent = computer.pages_sent()
-    # At most the pages whose numbers were on their way back are sent again.
     assert (
         len(set(sent)) == len(PAGES) and len(sent) <= len(PAGES) + host.SUBMIT_AT_ONCE
     )

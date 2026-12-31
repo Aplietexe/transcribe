@@ -44,8 +44,6 @@ def readable(what: str = "the file") -> Generator[None]:
 
 
 class Sheets:
-    """One open PDF, rendering pages under a lock so callers can encode them in parallel."""
-
     def __init__(self, path: Path) -> None:
         with PDFIUM_LOCK:
             self.pdf = pdfium.PdfDocument(path)

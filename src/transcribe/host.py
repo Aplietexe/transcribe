@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import IO, Any, NamedTuple
 
 from . import (
-    AT_ONCE,
     GREETING,
+    OCR_CONCURRENCY,
     OCR_CONTAINERS,
     RECOGNIZER,
     Failure,
@@ -51,6 +51,17 @@ class Fresh(NamedTuple):
 
 
 Prepared = dict | Call | Fresh
+
+
+class Gate:
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+        self.failed = False
+
+    def finish(self, failed: bool = False) -> None:
+        if not self.done.is_set():
+            self.failed = failed
+            self.done.set()
 
 
 class Document:
@@ -115,7 +126,6 @@ class Document:
         )
 
     async def prepare(self, unit: Unit, failed: str = "") -> Prepared:
-        """The saved reply, an existing call, or fresh data to submit."""
         if reply := self.saved(unit.name):
             return reply
         with (self.folder / f"{unit.name}.call").open("a+") as record:
@@ -131,7 +141,6 @@ class Document:
             return self.save(unit.name, {"html": ""})
         async with self._submitting:
             with (self.folder / f"{unit.name}.call").open("a+") as record:
-                # Whoever asks at the same time waits here, and then finds the call.
                 await self.lock(record)
                 if reply := self.saved(unit.name):
                     return reply
@@ -146,54 +155,57 @@ class Document:
                 record.write(number)
                 return Call(number, ours=True)
 
-    async def _acquire_prepared(self) -> Callable[[], None]:
-        await self._prepared.acquire()
-        released = False
-
-        def release() -> None:
-            nonlocal released
-            if not released:
-                released = True
-                self._prepared.release()
-
-        return release
+    async def send(
+        self,
+        unit: Unit,
+        started: asyncio.Event | None = None,
+        gate: Gate | None = None,
+        ready: Gate | None = None,
+        failed: str = "",
+    ) -> Call | dict:
+        async with self._prepared:
+            if started is not None:
+                started.set()
+            try:
+                prepared = await self.prepare(unit, failed=failed)
+                if gate is not None:
+                    await gate.done.wait()
+                    if gate.failed:
+                        raise asyncio.CancelledError
+            except BaseException:
+                if ready is not None:
+                    ready.finish(failed=True)
+                raise
+            if ready is not None:
+                ready.finish(failed=False)
+            if isinstance(prepared, Fresh):
+                return await self.submit(unit, prepared, failed)
+            return prepared
 
     async def complete(
-        self, unit: Unit, prepared: Prepared, release: Callable[[], None]
+        self, unit: Unit, started: asyncio.Event, gate: Gate | None, ready: Gate
     ) -> dict:
         failed = ""
         try:
-            while True:
-                try:
-                    call = (
-                        await self.submit(unit, prepared, failed)
-                        if isinstance(prepared, Fresh)
-                        else prepared
-                    )
-                    prepared = call  # Drop prepared bytes before waiting on Modal.
-                finally:
-                    release()
-                if isinstance(call, dict):
-                    return call
-                try:
-                    reply = await self.remote.fetch(call.number)
-                except Lost as lost:
-                    if call.ours:
-                        raise Failure(f"{unit.name}: {lost}") from lost
-                    # Another command sent it, perhaps long ago.
-                    failed = call.number
-                    release = await self._acquire_prepared()
-                    prepared = await self.prepare(unit, failed=failed)
-                    continue
-                return self.save(unit.name, reply)
+            call = await self.send(unit, started, gate, ready)
         finally:
-            release()
+            started.set()
+            ready.finish(failed=True)
+        while True:
+            if isinstance(call, dict):
+                return call
+            try:
+                reply = await self.remote.fetch(call.number)
+            except Lost as lost:
+                if call.ours:
+                    raise Failure(f"{unit.name}: {lost}") from lost
+                failed = call.number
+                call = await self.send(unit, failed=failed)
+                continue
+            return self.save(unit.name, reply)
 
     async def read(self, units: list[Unit], emit: Callable[[Unit, dict], None]) -> None:
-        window = asyncio.Semaphore(AT_ONCE * OCR_CONTAINERS)
-        prepared: asyncio.Queue[
-            tuple[Unit, asyncio.Task[Prepared], Callable[[], None]] | None
-        ] = asyncio.Queue()
+        window = asyncio.Semaphore(OCR_CONCURRENCY * OCR_CONTAINERS)
         in_flight: asyncio.Queue[tuple[Unit, asyncio.Task[dict]] | None] = (
             asyncio.Queue()
         )
@@ -211,62 +223,39 @@ class Document:
             unconsumed.discard(task)
             return result
 
-        async def preparer() -> None:
+        async def feed() -> None:
+            gate: Gate | None = None
             try:
                 for unit in units:
+                    if gate is not None and gate.failed:
+                        break
                     await window.acquire()
-                    release = await self._acquire_prepared()
-                    try:
-                        task = track(asyncio.create_task(self.prepare(unit)))
-                        prepared.put_nowait((unit, task, release))
-                    except BaseException:
-                        release()
-                        raise
-            finally:
-                prepared.put_nowait(None)
-
-        async def submitter() -> None:
-            try:
-                while item := await prepared.get():
-                    unit, prep_task, release = item
-                    try:
-                        value = await consume(prep_task)
-                        task = asyncio.create_task(self.complete(unit, value, release))
-                        track(task)
-                        task.add_done_callback(lambda _, release=release: release())
-                    except BaseException:
-                        release()
-                        raise
+                    started = asyncio.Event()
+                    ready = Gate()
+                    task = track(
+                        asyncio.create_task(self.complete(unit, started, gate, ready))
+                    )
                     in_flight.put_nowait((unit, task))
-                await consume(prep_runner)
+                    gate = ready
+                    await started.wait()
             finally:
-                prep_runner.cancel()
-                while not prepared.empty():
-                    if queued := prepared.get_nowait():
-                        queued[1].cancel()
-                        queued[2]()
                 in_flight.put_nowait(None)
 
         try:
             with ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as self._pool:
-                prep_runner = track(asyncio.create_task(preparer()))
-                sub_runner = track(asyncio.create_task(submitter()))
+                feed_runner = track(asyncio.create_task(feed()))
                 try:
                     while item := await in_flight.get():
                         unit, done_task = item
                         reply = await consume(done_task)
                         emit(unit, reply)
                         window.release()
-                    await consume(sub_runner)
+                    await consume(feed_runner)
                 finally:
                     for task in list(unconsumed):
                         task.cancel()
                     if unconsumed:
                         await asyncio.gather(*list(unconsumed), return_exceptions=True)
-                    while not prepared.empty():
-                        if queued := prepared.get_nowait():
-                            queued[1].cancel()
-                            queued[2]()
         finally:
             self._pool = None
             if self._sheets is not None:

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import modal
 
-from transcribe import AT_ONCE, OCR_CONTAINERS, RECOGNIZER
+from transcribe import OCR_CONCURRENCY, OCR_CONTAINERS, RECOGNIZER
 
 CHANDRA = ("datalab-to/chandra-ocr-2", "af93b47dba1b47b6640c86ccf487ed2260ab9a09")
 WHISPER = (
@@ -27,9 +27,8 @@ ALIGNERS = {
 }
 MODELS = "/models"
 
-# nvidia/cuda:13.0.3-devel-ubuntu24.04 and 12.4.1-cudnn-runtime-ubuntu22.04
-CUDA_DEVEL = "nvidia/cuda@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266"
-CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
+CUDA_DEVEL = "nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266"
+CUDA_RUNTIME = "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
 HERE = Path(__file__).resolve().parent
 
 
@@ -119,7 +118,7 @@ async def whole(
     cpu=2,
     max_containers=OCR_CONTAINERS,
 )
-@modal.concurrent(max_inputs=AT_ONCE)
+@modal.concurrent(max_inputs=OCR_CONCURRENCY)
 class OCR:
     @modal.enter(snap=True)
     async def load(self):
@@ -140,7 +139,7 @@ class OCR:
             model=MODELS,
             dtype="bfloat16",
             max_model_len=settings.MAX_OUTPUT_TOKENS + 8192,
-            max_num_seqs=AT_ONCE,
+            max_num_seqs=OCR_CONCURRENCY,
             max_num_batched_tokens=16384,
             kv_cache_memory_bytes=16 * 1024**3,
             enable_prefix_caching=False,
