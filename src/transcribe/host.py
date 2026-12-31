@@ -1,6 +1,7 @@
 """The helper on WSL. It keeps the saved text and gets the rest recognized."""
 
 import argparse
+import asyncio
 import fcntl
 import hashlib
 import json
@@ -9,15 +10,27 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
-from itertools import starmap
 from pathlib import Path
-from typing import IO, NamedTuple
+from typing import IO, Any, NamedTuple
 
-from . import AT_ONCE, GREETING, RECOGNIZER, Failure, exit_code, media, text
+from . import (
+    GREETING,
+    OCR_CONCURRENCY,
+    OCR_CONTAINERS,
+    RECOGNIZER,
+    Failure,
+    exit_code,
+    media,
+    text,
+)
 from .remote import Lost, Remote
+
+PREPARE_WORKERS = 8
+SUBMIT_AT_ONCE = 16
+PREPARE_BUFFER = PREPARE_WORKERS + SUBMIT_AT_ONCE
 
 
 class Unit(NamedTuple):
@@ -33,6 +46,13 @@ class Call(NamedTuple):
     ours: bool
 
 
+class Fresh(NamedTuple):
+    data: bytes | None
+
+
+Prepared = dict | Call | Fresh
+
+
 class Document:
     """One file, known by its digest, with everything that is saved about it."""
 
@@ -43,6 +63,10 @@ class Document:
         self.remote = remote
         self.folder = Path.home() / ".cache/transcribe" / RECOGNIZER / digest
         self.folder.mkdir(parents=True, exist_ok=True)
+        self._pool: ThreadPoolExecutor | None = None
+        self._sheets: media.Sheets | None = None
+        self._prepared = asyncio.Semaphore(PREPARE_BUFFER)
+        self._submitting = asyncio.Semaphore(SUBMIT_AT_ONCE)
 
     @cached_property
     def file(self) -> Path:
@@ -71,49 +95,196 @@ class Document:
     def about(self) -> dict:
         return self.saved("about") or self.save("about", media.identify(self.file))
 
-    def start(self, unit: Unit, failed: str = "") -> Call | dict:
-        """The saved reply, or the call that will give it."""
+    async def lock(self, record: IO[str]) -> None:
+        while True:
+            try:
+                fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                await asyncio.sleep(0.01)
+
+    async def render(self, unit: Unit) -> bytes | None:
+        path = self.file
+        kind = self.about["kind"]
+        if kind == "pdf" and self._sheets is None:
+            with media.readable():
+                self._sheets = media.Sheets(path)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self._pool, media.prepare, path, kind, unit.page, self._sheets
+        )
+
+    async def prepare(self, unit: Unit, failed: str = "") -> Prepared:
         if reply := self.saved(unit.name):
             return reply
         with (self.folder / f"{unit.name}.call").open("a+") as record:
-            # Whoever asks at the same time waits here, and then finds the call.
-            fcntl.flock(record, fcntl.LOCK_EX)
+            await self.lock(record)
             record.seek(0)
             known = record.read()
             if known and known != failed:
                 return Call(known, ours=False)
-            data = media.prepare(self.file, self.about["kind"], unit.page)
-            if data is None:
-                return self.save(unit.name, {"html": ""})
-            number = self.remote.submit(self.about["kind"], data, unit.lang)
-            record.truncate(0)
-            record.write(number)
-            return Call(number, ours=True)
+        return Fresh(await self.render(unit))
 
-    def finish(self, unit: Unit, call: Call | dict) -> tuple[Unit, dict]:
-        if isinstance(call, dict):
-            return unit, call
+    async def submit(
+        self,
+        unit: Unit,
+        fresh: Fresh,
+        failed: str,
+        stopped: Callable[[], bool],
+    ) -> Call | dict:
+        if fresh.data is None:
+            return self.save(unit.name, {"html": ""})
+        async with self._submitting:
+            if stopped():
+                raise asyncio.CancelledError
+            with (self.folder / f"{unit.name}.call").open("a+") as record:
+                await self.lock(record)
+                if stopped():
+                    raise asyncio.CancelledError
+                if reply := self.saved(unit.name):
+                    return reply
+                record.seek(0)
+                known = record.read()
+                if known and known != failed:
+                    return Call(known, ours=False)
+                number = await self.remote.submit(
+                    self.about["kind"], fresh.data, unit.lang
+                )
+                record.truncate(0)
+                record.write(number)
+                return Call(number, ours=True)
+
+    async def send(
+        self,
+        unit: Unit,
+        stopped: Callable[[], bool],
+        started: asyncio.Event | None = None,
+        gate: asyncio.Event | None = None,
+        ready: asyncio.Event | None = None,
+        failed: str = "",
+    ) -> Call | dict:
+        async with self._prepared:
+            if started is not None:
+                started.set()
+            if stopped():
+                raise asyncio.CancelledError
+            prepared = await self.prepare(unit, failed=failed)
+            if gate is not None:
+                await gate.wait()
+            if stopped():
+                raise asyncio.CancelledError
+            if ready is not None:
+                ready.set()
+            if isinstance(prepared, Fresh):
+                return await self.submit(unit, prepared, failed, stopped)
+            return prepared
+
+    async def complete(
+        self,
+        unit: Unit,
+        index: int,
+        started: asyncio.Event,
+        gate: asyncio.Event | None,
+        ready: asyncio.Event,
+        fail: Callable[[int], None],
+        stopped: Callable[[int], bool],
+    ) -> dict:
+        failed = ""
+
+        def is_stopped() -> bool:
+            return stopped(index)
+
         try:
-            reply = self.remote.fetch(call.number)
-        except Lost as lost:
-            if call.ours:
-                raise Failure(f"{unit.name}: {lost}") from lost
-            # Another command sent it, perhaps long ago.
-            return self.finish(unit, self.start(unit, failed=call.number))
-        return unit, self.save(unit.name, reply)
-
-    def read(self, units: list[Unit]) -> Iterator[tuple[Unit, dict]]:
-        ahead: deque[tuple[Unit, Call | dict]] = deque()
-        for unit in units:
-            if len(ahead) == AT_ONCE:
-                yield self.finish(*ahead.popleft())
             try:
-                ahead.append((unit, self.start(unit)))
-            except Exception:
-                # The pages before it come out first.
-                yield from starmap(self.finish, ahead)
+                call = await self.send(unit, is_stopped, started, gate, ready)
+            except BaseException:
+                fail(index)
                 raise
-        yield from starmap(self.finish, ahead)
+            finally:
+                started.set()
+                ready.set()
+            while True:
+                if isinstance(call, dict):
+                    return call
+                try:
+                    reply = await self.remote.fetch(call.number)
+                except Lost as lost:
+                    if call.ours:
+                        raise Failure(f"{unit.name}: {lost}") from lost
+                    failed = call.number
+                    call = await self.send(unit, is_stopped, failed=failed)
+                    continue
+                return self.save(unit.name, reply)
+        except BaseException:
+            fail(index)
+            raise
+
+    async def read(self, units: list[Unit], emit: Callable[[Unit, dict], None]) -> None:
+        window = asyncio.Semaphore(OCR_CONCURRENCY * OCR_CONTAINERS)
+        in_flight: asyncio.Queue[tuple[Unit, asyncio.Task[dict]] | None] = (
+            asyncio.Queue()
+        )
+        unconsumed: set[asyncio.Task[Any]] = set()
+        failed_at: int | None = None
+
+        def fail(index: int) -> None:
+            nonlocal failed_at
+            if failed_at is None or index < failed_at:
+                failed_at = index
+
+        def stopped(index: int) -> bool:
+            return failed_at is not None and index > failed_at
+
+        def track[T](task: asyncio.Task[T]) -> asyncio.Task[T]:
+            unconsumed.add(task)
+            task.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+            return task
+
+        async def consume[T](task: asyncio.Task[T]) -> T:
+            result = await task
+            unconsumed.discard(task)
+            return result
+
+        async def feed() -> None:
+            gate: asyncio.Event | None = None
+            try:
+                for index, unit in enumerate(units):
+                    if failed_at is not None:
+                        break
+                    await window.acquire()
+                    started = asyncio.Event()
+                    ready = asyncio.Event()
+                    args = (unit, index, started, gate, ready, fail, stopped)
+                    task = track(asyncio.create_task(self.complete(*args)))
+                    in_flight.put_nowait((unit, task))
+                    gate = ready
+                    await started.wait()
+            finally:
+                in_flight.put_nowait(None)
+
+        try:
+            loop = asyncio.get_running_loop()
+            with ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as self._pool:
+                feed_runner = track(asyncio.create_task(feed()))
+                try:
+                    while item := await in_flight.get():
+                        unit, done_task = item
+                        reply = await consume(done_task)
+                        await loop.run_in_executor(self._pool, emit, unit, reply)
+                        window.release()
+                    await consume(feed_runner)
+                finally:
+                    for task in list(unconsumed):
+                        task.cancel()
+                    if unconsumed:
+                        await asyncio.gather(*list(unconsumed), return_exceptions=True)
+        finally:
+            self._pool = None
+            if self._sheets is not None:
+                self._sheets.close()
+                self._sheets = None
 
 
 def select(pages: str | None, count: int) -> list[Unit]:
@@ -149,13 +320,16 @@ def serve(
             units = [Unit("image")]
         else:
             units = [Unit(f"speech {args.lang or 'auto'}", lang=args.lang)]
-        for unit, reply in document.read(units):
+
+        def emit(unit: Unit, reply: dict) -> None:
             if kind == "recording":
                 written = text.speech(reply, args.jsonl)
             else:
                 written = text.document(reply, unit.page, args.jsonl)
             output.write(written.encode())
             output.flush()
+
+        asyncio.run(document.read(units, emit))
     return 0
 
 

@@ -5,13 +5,16 @@ while it writes a file, chance may let another one go on, lose the connection, o
 command.
 """
 
+import asyncio
 import contextlib
+import gc
 import hashlib
 import io
 import os
 import random
 import sys
 import threading
+import weakref
 from collections import Counter
 from pathlib import Path
 from typing import IO
@@ -26,7 +29,7 @@ HISTORIES = int(os.environ.get("HISTORIES", "50"))  # in each of the eight parts
 WRITES = [Path.write_text.__code__, Path.write_bytes.__code__]
 
 
-class Killed(BaseException):
+class Killed(SystemExit):
     pass
 
 
@@ -52,6 +55,8 @@ class Turns:
         if event == "line":
             if self.kills and self.chance.random() < 0.002:
                 self.killed += 1
+                sys.settrace(None)
+                frame.f_trace = None
                 raise Killed
             if self.chance.random() < 0.1:
                 self.pause()
@@ -95,7 +100,7 @@ class Modal(Remote):
         self.troubles += failed
         return failed
 
-    def submit(self, kind: str, data: bytes, lang: str | None) -> str:
+    async def submit(self, kind: str, data: bytes, lang: str | None) -> str:
         if self.fails():
             raise Failure("no connection", 75)
         self.units.append(data)
@@ -107,7 +112,7 @@ class Modal(Remote):
             raise Failure("the answer was lost", 75)
         return number
 
-    def fetch(self, number: str) -> dict:
+    async def fetch(self, number: str) -> dict:
         while self.chance.random() < 0.5:
             self.turns.pause()
         if self.fails():
@@ -207,6 +212,8 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
 
         with monkeypatch.context() as patched:
             patched.setattr(host.fcntl, "flock", yielding_lock(turns))
+            patched.setattr(host, "OCR_CONCURRENCY", 2)
+            patched.setattr(host, "OCR_CONTAINERS", 2)
             for _ in range(chance.randint(1, 3)):
                 together = commands(chance.randint(1, 4))
                 turns.run(together)
@@ -229,3 +236,116 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
                     command.judge()
                     assert command.code == command.end
                 assert not again or len(modal.units) == before
+
+
+def test_stalled_output_releases_locks(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    numbers = [marks.mark(n) for n in range(1, 25)]
+    book = marks.pdf(tmp_path / "book.pdf", numbers).read_bytes()
+    digest = hashlib.sha256(book).hexdigest()
+
+    stalled = threading.Event()
+    resume = threading.Event()
+
+    class BlockingOutput(io.BytesIO):
+        def write(self, data):
+            stalled.set()
+            assert resume.wait(timeout=10)
+            return super().write(data)
+
+    class SlowRemote(Remote):
+        def __init__(self) -> None:
+            super().__init__()
+            self.units: list[bytes] = []
+
+        async def submit(self, kind: str, data: bytes, lang: str | None) -> str:
+            await asyncio.sleep(0.05)
+            self.units.append(data)
+            return f"one fc-{len(self.units)}"
+
+        async def fetch(self, number: str) -> dict:
+            data = self.units[int(number.removeprefix("one fc-")) - 1]
+            return marks.read_page(data)
+
+    remote = SlowRemote()
+    first_out = BlockingOutput()
+    first_done = threading.Event()
+
+    def run_first() -> None:
+        host.serve([digest], io.BytesIO(book), first_out, remote)
+        first_done.set()
+
+    thread = threading.Thread(target=run_first, daemon=True)
+    thread.start()
+    assert stalled.wait(timeout=5)
+    try:
+        second_out = io.BytesIO()
+        code = host.serve(
+            [digest, "--pages", "10"], io.BytesIO(book), second_out, remote
+        )
+        assert code == 0
+        assert second_out.getvalue().decode() == f"## Page 10\n\nmark {numbers[9]}\n\n"
+    finally:
+        resume.set()
+        thread.join(timeout=10)
+    assert first_done.is_set()
+
+
+def test_submit_failure_stops_later_work(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    numbers = [marks.mark(n) for n in range(1, 61)]
+    book = marks.pdf(tmp_path / "book.pdf", numbers).read_bytes()
+    digest = hashlib.sha256(book).hexdigest()
+
+    class TrackedPayload:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+
+    submitted: list[int] = []
+    live_payloads: list[weakref.ref[TrackedPayload]] = []
+    live_during_fetch = 0
+
+    class FailingRemote(Remote):
+        def __init__(self) -> None:
+            super().__init__()
+            self.first_started = asyncio.Event()
+
+        async def submit(self, kind: str, data: bytes, lang: str | None) -> str:
+            page = len(submitted) + 1
+            submitted.append(page)
+            if page == 1:
+                self.first_started.set()
+                return "one fc-1"
+            await self.first_started.wait()
+            await asyncio.sleep(0.05)
+            raise Failure("out of credit", 75)
+
+        async def fetch(self, number: str) -> dict:
+            nonlocal live_during_fetch
+            await asyncio.sleep(0.15)
+            gc.collect()
+            live_during_fetch = sum(1 for ref in live_payloads if ref() is not None)
+            return {"html": "<p>first</p>"}
+
+    original_render = host.Document.render
+
+    async def tracked_render(self, unit):
+        raw = await original_render(self, unit)
+        if raw is None:
+            return None
+        payload = TrackedPayload(raw)
+        live_payloads.append(weakref.ref(payload))
+        return payload
+
+    monkeypatch.setattr(host.Document, "render", tracked_render)
+    output = io.BytesIO()
+    with pytest.raises(Failure) as error:
+        host.serve([digest], io.BytesIO(book), output, FailingRemote())
+    assert error.value.code == 75
+    del error
+    assert output.getvalue().decode() == "## Page 1\n\nfirst\n\n"
+    assert len(submitted) <= host.SUBMIT_AT_ONCE + 1
+    assert len(live_payloads) <= host.PREPARE_BUFFER + 1
+    assert live_during_fetch <= host.PREPARE_BUFFER
+    gc.collect()
+    assert sum(1 for ref in live_payloads if ref() is not None) == 0

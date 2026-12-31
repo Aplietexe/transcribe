@@ -11,9 +11,9 @@ from pathlib import Path
 import pytest
 
 from tests import marks
+from transcribe import host
 
 ROOT = Path(__file__).parents[1]
-# More than the worker takes in at once.
 PAGES = [marks.mark(n) for n in range(40, 140)]
 ALL = range(1, len(PAGES) + 1)
 
@@ -127,15 +127,23 @@ def test_killed(computer):
     """The next command picks up what is at Modal, and what it still said is right."""
     computer.modal.seconds = 1
     running = computer.start("transcribe book.pdf")
-    while len(computer.modal.calls) < 6:
+    while len(computer.modal.calls) < host.SUBMIT_AT_ONCE + 6:
         time.sleep(0.01)
     os.killpg(running.pid, signal.SIGKILL)
     text, _ = running.communicate()
     assert book().startswith(text.decode())
+    before_kill = len(computer.modal.calls)
+    persisted = sum(
+        1
+        for path in (computer.home / ".cache/transcribe").rglob("*.call")
+        if path.read_text().strip()
+    )
+    assert persisted >= 6
     assert computer.run("transcribe book.pdf") == (0, book(), "")
     sent = computer.pages_sent()
-    # At most the page whose number was on its way back is sent again.
-    assert len(set(sent)) == len(PAGES) and len(sent) <= len(PAGES) + 1
+    duplicates = len(sent) - len(set(sent))
+    assert len(set(sent)) == len(PAGES)
+    assert duplicates <= min(host.SUBMIT_AT_ONCE, before_kill - persisted)
 
 
 def test_enough_for_head(computer):

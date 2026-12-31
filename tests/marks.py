@@ -34,7 +34,7 @@ def pdf(path: Path, numbers: list[int]) -> Path:
 
 def read_page(png: bytes) -> dict:
     with Image.open(io.BytesIO(png)) as image:
-        middle = image.getpixel((image.width // 2, image.height // 2))
+        middle = image.convert("RGB").getpixel((image.width // 2, image.height // 2))
     assert isinstance(middle, tuple)
     return {"html": f"<p>mark {nearest(middle)}</p>"}
 

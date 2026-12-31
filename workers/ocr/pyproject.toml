@@ -4,15 +4,15 @@ version = "1.0.0"
 description = "Chandra OCR 2 on vLLM, for pages"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    # Explicit so its CUDA 12.9 source applies; PyPI TorchCodec links CUDA 13.
-    "torchcodec==0.16.0",
+    "torchcodec==0.17.0",
     "chandra-ocr==0.2.0",
-    # vLLM 0.25.1 needs Transformers >= 5.5.3 and pins Torch 2.11.0, TorchVision 0.26.0, TorchAudio 2.11.0.
-    "vllm==0.25.1",
-    # PyPI Torch 2.11.0 is a CUDA 13 build; the cu129 index serves the CUDA 12.9 one.
-    "torch==2.11.0",
-    "torchvision==0.26.0",
+    "vllm==0.34.0",
+    "torch==2.14.0",
+    "torchvision==0.29.0",
     "torchaudio==2.11.0",
+    "flashinfer-cubin==0.7.3",
+    "flashinfer-jit-cache==0.7.3+cu130",
+    "flashinfer-jit-cache-sm120f==0.7.3+cu130",
     "pillow>=10.4",
     "huggingface-hub>=0.34",
 ]
@@ -20,20 +20,42 @@ dependencies = [
 [tool.uv]
 package = false
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+exclude-dependencies = [
+    "flashinfer-jit-cache-sm80",
+    "flashinfer-jit-cache-sm89",
+    "flashinfer-jit-cache-sm90a",
+    "flashinfer-jit-cache-sm100a",
+    "flashinfer-jit-cache-sm103a",
+    "flashinfer-jit-cache-sm110a",
+    "flashinfer-jit-cache-sm121a",
+]
 
 [[tool.uv.index]]
-name = "pytorch-cu129"
-url = "https://download.pytorch.org/whl/cu129"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [[tool.uv.index]]
-name = "vllm-0.25.1-cu129"
-url = "https://wheels.vllm.ai/0.25.1/cu129"
+name = "vllm-0.34.0-cu130"
+url = "https://wheels.vllm.ai/0.34.0/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer"
+url = "https://flashinfer.ai/whl"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer-cu130"
+url = "https://flashinfer.ai/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
-torchcodec = { index = "pytorch-cu129" }
-vllm = { index = "vllm-0.25.1-cu129" }
-torch = { index = "pytorch-cu129" }
-torchvision = { index = "pytorch-cu129" }
-torchaudio = { index = "pytorch-cu129" }
+torchcodec = { index = "pytorch-cu130" }
+vllm = { index = "vllm-0.34.0-cu130" }
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
+torchaudio = { index = "pytorch-cu130" }
+flashinfer-cubin = { index = "flashinfer" }
+flashinfer-jit-cache = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }

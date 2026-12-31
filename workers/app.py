@@ -4,6 +4,7 @@ A unit is {"data": a PNG picture or a FLAC recording, "lang": "en", "es" or None
 is {"html": …} for a page, {"sentences": […]} for a recording, or {"error": why}.
 """
 
+import asyncio
 import io
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 import modal
 
-from transcribe import AT_ONCE, RECOGNIZER
+from transcribe import OCR_CONCURRENCY, OCR_CONTAINERS, RECOGNIZER
 
 CHANDRA = ("datalab-to/chandra-ocr-2", "af93b47dba1b47b6640c86ccf487ed2260ab9a09")
 WHISPER = (
@@ -26,8 +27,7 @@ ALIGNERS = {
 }
 MODELS = "/models"
 
-# nvidia/cuda:12.9.1-devel-ubuntu24.04 and 12.4.1-cudnn-runtime-ubuntu22.04
-CUDA_DEVEL = "nvidia/cuda@sha256:020bc241a628776338f4d4053fed4c38f6f7f3d7eb5919fecb8de313bb8ba47c"
+CUDA_DEVEL = "nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266"
 CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
 HERE = Path(__file__).resolve().parent
 
@@ -41,6 +41,7 @@ VLLM = {
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     "VLLM_NO_USAGE_STATS": "1",
     "VLLM_HOST_IP": "127.0.0.1",
+    "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
 }
 ocr_image = (
     modal.Image.from_registry(CUDA_DEVEL, add_python="3.12")
@@ -70,14 +71,21 @@ speech_image = (
 app = modal.App(RECOGNIZER)
 
 
-def worker(image: modal.Image, memory: int, scaledown_window: int):
+def worker(
+    image: modal.Image,
+    memory: int,
+    scaledown_window: int,
+    gpu: str = "L4",
+    cpu: int = 4,
+    max_containers: int = 1,
+):
     return app.cls(
         image=image,
         memory=memory,
         scaledown_window=scaledown_window,
-        gpu="L4",
-        cpu=4,
-        max_containers=1,
+        gpu=gpu,
+        cpu=cpu,
+        max_containers=max_containers,
         timeout=24 * 60 * 60,  # the longest that Modal allows
         enable_memory_snapshot=True,
         experimental_options={"enable_gpu_snapshot": True},
@@ -102,8 +110,15 @@ async def whole(
     return ended[-1] if ended else None
 
 
-@worker(ocr_image, memory=24576, scaledown_window=180)
-@modal.concurrent(max_inputs=AT_ONCE)
+@worker(
+    ocr_image,
+    memory=12288,
+    scaledown_window=20,
+    gpu="RTX-PRO-6000",
+    cpu=2,
+    max_containers=OCR_CONTAINERS,
+)
+@modal.concurrent(max_inputs=OCR_CONCURRENCY)
 class OCR:
     @modal.enter(snap=True)
     async def load(self):
@@ -119,18 +134,28 @@ class OCR:
         )
         from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[import-not-found]
 
-        # It takes a page in as soon as there is room, so it decides how many it reads at once.
+        # Cap KV cache at 20 GiB so the GPU snapshot stays small.
         arguments = AsyncEngineArgs(
             model=MODELS,
             dtype="bfloat16",
-            gpu_memory_utilization=0.85,
             max_model_len=settings.MAX_OUTPUT_TOKENS + 8192,
-            # vLLM's own value for batch work. A server gets 2048, to answer sooner.
-            max_num_batched_tokens=8192,
+            max_num_seqs=OCR_CONCURRENCY,
+            max_num_batched_tokens=16384,
+            kv_cache_memory_bytes=20 * 1024**3,
+            enable_prefix_caching=False,
+            mm_processor_cache_gb=0.0,
             limit_mm_per_prompt={"image": 1},
-            enforce_eager=True,
             mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 3072 * 2048},
-            gdn_prefill_backend="triton",
+            mm_encoder_attn_backend="FLASHINFER",
+            compilation_config={
+                "mode": 3,
+                "compile_mm_encoder": True,
+                "cudagraph_mm_encoder": False,
+            },
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 2,
+            },
             seed=0,
         )
         engine = AsyncLLM.from_engine_args(arguments)
@@ -166,8 +191,8 @@ class OCR:
             return last.outputs[0]
 
         self.generate = generate
-        # The first page is slow. Read one now, so that it is part of the snapshot.
-        await generate(Image.new("RGB", (512, 512), "white"), 0)
+        # Warm up on a full-page image so ViT/Triton/CuTeDSL kernels compile into the snapshot.
+        await generate(Image.new("RGB", (2048, 2560), "white"), 0)
 
     @modal.method()
     async def recognize(self, unit: dict) -> dict:
@@ -178,7 +203,9 @@ class OCR:
         )
         from chandra.settings import settings  # ty: ignore[import-not-found]
 
-        page = scale_to_fit(load_image(io.BytesIO(unit["data"])))
+        page = await asyncio.to_thread(
+            lambda: scale_to_fit(load_image(io.BytesIO(unit["data"])))
+        )
 
         def repeats(text: str) -> bool:
             return any(detect_repeat_token(text, cut_from_end=n) for n in (0, 50))

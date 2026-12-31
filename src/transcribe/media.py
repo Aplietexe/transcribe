@@ -3,13 +3,14 @@
 import io
 import math
 import subprocess
+import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pillow_heif
 import pypdfium2 as pdfium
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageOps, UnidentifiedImageError
 
 from . import Failure
 
@@ -30,6 +31,7 @@ Image.MAX_IMAGE_PIXELS = None  # A large scan is not an attack.
 SHARP = 300 / 72  # 300 dots per inch
 # Dots in a picture. The model reads fewer, so a poster or a large scan is sent with these.
 LARGE = 2**25
+PDFIUM_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -40,11 +42,35 @@ def readable(what: str = "the file") -> Generator[None]:
         raise Failure(f"cannot read {what}: {error}", 2) from error
 
 
+class Sheets:
+    def __init__(self, path: Path) -> None:
+        with PDFIUM_LOCK:
+            self.pdf = pdfium.PdfDocument(path)
+            try:
+                self.pdf.init_forms()
+            except Exception:
+                self.pdf.close()
+                raise
+
+    def render(self, page: int) -> Image.Image:
+        with PDFIUM_LOCK, closing(self.pdf[page - 1]) as drawn:
+            width, height = drawn.get_size()
+            scale = min(SHARP, math.sqrt(LARGE / (width * height)))
+            with closing(drawn.render(scale=scale)) as bitmap:
+                picture = bitmap.to_pil()
+                return picture if picture.mode == "RGB" else picture.convert("RGB")
+
+    def close(self) -> None:
+        with PDFIUM_LOCK:
+            self.pdf.close()
+
+
 @readable()
 def identify(path: Path) -> dict:
     with path.open("rb") as file:
         if b"%PDF-" in file.read(1024):
-            return {"kind": "pdf", "pages": len(pdfium.PdfDocument(path))}
+            with PDFIUM_LOCK, pdfium.PdfDocument(path) as pdf:
+                return {"kind": "pdf", "pages": len(pdf)}
     try:
         with Image.open(path, formats=IMAGES):
             return {"kind": "image"}
@@ -52,26 +78,34 @@ def identify(path: Path) -> dict:
         return {"kind": "recording"}
 
 
-def prepare(path: Path, kind: str, page: int | None) -> bytes | None:
+def prepare(
+    path: Path, kind: str, page: int | None, sheets: Sheets | None = None
+) -> bytes | None:
     """A PNG picture or FLAC sound, or None for an empty page."""
     with readable(f"page {page}" if page else "the file"):
         if kind == "recording":
             return sound(path)
-        picture = sheet(path, page) if page else photo(path)
-    if picture.getextrema() == ((255, 255),) * 3:
+        if page:
+            assert sheets is not None
+            picture = sheets.render(page)
+        else:
+            picture = photo(path)
+    return encode(picture)
+
+
+def encode(picture: Image.Image) -> bytes | None:
+    if picture.mode != "L":
+        r, g, b = picture.split()
+        if (
+            ImageChops.difference(r, g).getbbox() is None
+            and ImageChops.difference(r, b).getbbox() is None
+        ):
+            picture = r
+    if picture.getextrema() == (255, 255):
         return None
     png = io.BytesIO()
     picture.save(png, "PNG", compress_level=1)
     return png.getvalue()
-
-
-def sheet(path: Path, page: int) -> Image.Image:
-    with pdfium.PdfDocument(path) as pdf:
-        pdf.init_forms()
-        drawn = pdf[page - 1]
-        width, height = drawn.get_size()
-        scale = min(SHARP, math.sqrt(LARGE / (width * height)))
-        return drawn.render(scale=scale).to_pil().convert("RGB")
 
 
 def photo(path: Path) -> Image.Image:
@@ -90,7 +124,7 @@ def photo(path: Path) -> Image.Image:
     picture = picture.convert("L" if picture.mode in ("1", "L") else "RGB")
     scale = math.sqrt(LARGE / (picture.width * picture.height))
     picture.thumbnail((picture.width * scale, picture.height * scale))  # Never larger.
-    return picture.convert("RGB")
+    return picture
 
 
 def sound(path: Path) -> bytes:
