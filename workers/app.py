@@ -1,7 +1,7 @@
 """The models at Modal, each on a GPU of its own: Chandra for pages, WhisperX for speech.
 
-A unit is {"data": a PNG picture or a FLAC recording, "lang": "en", "es" or None}. The reply
-is {"html": …} for a page, {"sentences": […]} for a recording, or {"error": why}.
+A page comes as a Dict and the name of a picture in it, and a recording as {"data": in FLAC,
+"lang": "en", "es" or None}. The reply is {"html": …}, {"sentences": […]} or {"error": why}.
 """
 
 import os
@@ -97,7 +97,7 @@ def worker(
     cpu=4,
     max_containers=OCR_CONTAINERS,
 )
-@modal.concurrent(max_inputs=OCR_CONCURRENCY)
+@modal.concurrent(max_inputs=OCR_CONCURRENCY + 1)  # One is for the empty call.
 class OCR:
     @modal.enter(snap=True)
     async def load(self):
@@ -120,8 +120,16 @@ class OCR:
         os._exit(0)  # All replies are out. vLLM would take another six seconds to end.
 
     @modal.method()
-    async def recognize(self, unit: dict) -> dict:
-        html = await self.read(unit["data"])
+    async def start(self) -> None:
+        """An empty call, so that a worker starts while the first page is on its way."""
+
+    @modal.method()
+    async def recognize(self, pages: modal.Dict, page: str) -> dict:
+        try:
+            html = await self.read(await pages.get.aio(page))
+        except Exception as error:
+            # The client would take one of Modal's own for a failure to ask for the reply.
+            raise RuntimeError(repr(error)) from error
         if html is None:
             return {"error": "the model went on without end"}
         return {"html": html}

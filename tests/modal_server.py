@@ -50,9 +50,11 @@ class ModalServer:
         )
         self.seconds = 0.0  # How long the work takes.
         self.forgets = False  # Whether finished work is gone.
+        self.breaks = False  # Whether the connection will break, full of pages.
         self.calls: list[Call] = []
-        self.requests: list[str] = []
+        self.requests: list[tuple[str, str]] = []  # Who asked for what.
         self.files: dict[str, bytes] = {}
+        self.pages: dict[str, bytes] = {}
         self.ready: Future[asyncio.AbstractEventLoop] = Future()
 
     # What Modal answers.
@@ -83,17 +85,29 @@ class ModalServer:
             "supported_input_formats": [api.DATA_FORMAT_PICKLE],
             "supported_output_formats": [api.DATA_FORMAT_PICKLE],
         }
-        method = api.FunctionHandleMetadata(
-            is_method=True, use_method_name="recognize", **about
-        )
+        methods = {
+            name: api.FunctionHandleMetadata(
+                is_method=True, use_method_name=name, **about
+            )
+            for name in ("recognize", "start")
+        }
         ranked = api.FunctionData.RankedFunction(function=api.Function())
         return api.FunctionGetResponse(
             function=api.FunctionData(ranked_functions=[ranked]),
             function_id=f"fu-{request.object_tag.removesuffix('.*')}",
             handle_metadata=api.FunctionHandleMetadata(
-                method_handle_metadata={"recognize": method}, **about
+                method_handle_metadata=methods, **about
             ),
         )
+
+    async def DictGetOrCreate(self, account: Workspace, request) -> Any:
+        return api.DictGetOrCreateResponse(dict_id=f"di-{account.name}")
+
+    async def DictUpdate(self, account: Workspace, request) -> Any:
+        for entry in request.updates:
+            page = deserialize(entry.key, None)
+            self.pages[page] = deserialize(entry.value, None)
+        return api.DictUpdateResponse(created=True)
 
     async def BlobCreate(self, account: Workspace, request) -> Any:
         name = f"bl-{len(self.files)}-{time.monotonic_ns()}"
@@ -103,9 +117,13 @@ class ModalServer:
     async def FunctionMap(self, account: Workspace, request) -> Any:
         (item,) = request.pipelined_inputs
         given = item.input.args or self.files[item.input.args_blob_id]
-        ((unit,), _) = deserialize(given, None)
         worker = request.function_id.removeprefix("fu-")
-        self.calls.append(Call(account.name, worker, unit))
+        match deserialize(given, None)[0]:
+            case (_, page):
+                unit = {"data": self.pages[page], "lang": None}
+                self.calls.append(Call(account.name, worker, unit))
+            case (unit,):
+                self.calls.append(Call(account.name, worker, unit))
         number = f"fc-{len(self.calls)}"
         done = api.FunctionPutInputsResponseItem(idx=item.idx, input_id=f"in-{number}")
         return api.FunctionMapResponse(function_call_id=number, pipelined_inputs=[done])
@@ -135,14 +153,21 @@ class ModalServer:
     def handler(self, name: str) -> Handler:
         async def answer(stream: Stream[Any, Any]) -> None:
             request = await stream.recv_message()
-            self.requests.append(name)
             login = str((stream.metadata or {}).get("x-modal-token-id"))
             account = self.workspaces[login]
+            self.requests.append((account.name, name))
             if account.refuses:
                 raise GRPCError(Status.UNAUTHENTICATED, "wrong token")
             if account.down:
                 raise GRPCError(Status.UNAVAILABLE, "no answer")
-            await stream.send_message(await getattr(self, name)(account, request))
+            reply = await getattr(self, name)(account, request)
+            if self.breaks and name == "DictUpdate":
+                self.breaks = False
+                line = stream._stream._transport
+                line.pause_reading()
+                await asyncio.sleep(0.3)  # The next pages fill it meanwhile.
+                asyncio.get_running_loop().call_later(0.3, line.abort)
+            await stream.send_message(reply)
 
         given = getattr(api, f"{name}Request", Empty)
         return Handler(
@@ -151,7 +176,7 @@ class ModalServer:
 
     def __mapping__(self) -> dict[str, Handler]:
         names = "WorkspaceNameLookup WorkspaceBillingSummary ClassGet FunctionGet"
-        names += " BlobCreate FunctionMap FunctionGetOutputs"
+        names += " DictGetOrCreate DictUpdate BlobCreate FunctionMap FunctionGetOutputs"
         return {
             f"/modal.client.ModalClient/{name}": self.handler(name)
             for name in names.split()

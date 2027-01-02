@@ -3,10 +3,14 @@
 import itertools
 
 import pytest
+from PIL import Image
 
 from tests import marks
 from tests.modal_server import Workspace
 from transcribe import remote
+
+# What gives Modal something to keep or to do. Everything else only asks.
+GIVING = {"DictGetOrCreate", "DictUpdate", "BlobCreate", "FunctionMap"}
 
 
 @pytest.fixture
@@ -15,10 +19,14 @@ def try_page(modal, ask, tmp_path):
 
     def try_page() -> tuple[int, str]:
         """Ask for a page that nobody has asked for. Where did it go?"""
-        number, before = marks.mark(next(fresh)), len(modal.calls)
+        number = marks.mark(next(fresh))
+        calls, requests = len(modal.calls), len(modal.requests)
         code, text, _ = ask(marks.pdf(tmp_path / "page.pdf", [number]))
         assert text == ("" if code else f"## Page 1\n\nmark {number}\n\n")
-        return code, ",".join(call.workspace for call in modal.calls[before:])
+        went = [call.workspace for call in modal.calls[calls:]]
+        given = {who for who, what in modal.requests[requests:] if what in GIVING}
+        assert given == set(went)  # Not even an empty call goes anywhere else.
+        return code, ",".join(went)
 
     return try_page
 
@@ -56,3 +64,19 @@ def test_long_and_forgotten_work(modal, try_page, monkeypatch):
     assert try_page() == (0, "one")
     modal.seconds, modal.forgets = 0, True
     assert try_page() == (1, "one")
+
+
+def test_broken_connection(modal, ask, tmp_path, monkeypatch):
+    """It breaks while large pages fill it and the call for the first one waits."""
+    numbers, page = [marks.mark(number) for number in range(8)], marks.page
+
+    def large(number: int) -> Image.Image:
+        noise = Image.effect_noise((160, 240), 99).convert("RGB")
+        noise.paste(page(number), (60, 90))
+        return noise
+
+    monkeypatch.setattr(marks, "page", large)
+    modal.breaks = True
+    code, text, _ = ask(marks.pdf(tmp_path / "large.pdf", numbers))
+    assert code == 0
+    assert text.split()[4::5] == [str(number) for number in numbers]

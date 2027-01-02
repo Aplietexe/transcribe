@@ -106,6 +106,7 @@ class Document:
     async def render(self, unit: Unit) -> bytes | None:
         path = self.file
         kind = self.about["kind"]
+        self.remote.worker(kind)  # To find it takes longer than to draw a page.
         if kind == "pdf" and self._sheets is None:
             with media.readable():
                 self._sheets = media.Sheets(path)

@@ -88,6 +88,7 @@ class Modal(Remote):
     """What Modal does, and how it fails."""
 
     def __init__(self, chance: random.Random, turns: Turns, trouble: float):
+        super().__init__()
         self.chance = chance
         self.turns = turns
         self.trouble = trouble
