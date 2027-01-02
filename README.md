@@ -65,7 +65,9 @@ Deploy the workers to each workspace:
 MODAL_PROFILE=my-profile uv run --locked --extra host modal deploy workers/app.py
 ```
 
-The first run after a deploy takes several minutes while Modal captures [a memory snapshot](https://modal.com/docs/guide/memory-snapshots) of the loaded model for faster subsequent starts. See [AGENTS.md](AGENTS.md#verification-reviews-and-shipping) for how to verify a deployment.
+While it builds the image, Modal starts Chandra once on a GPU. That takes three minutes, costs less than a dollar of credit, and keeps the compiled kernels in the image. It only happens again when the image of the worker for pages changes.
+
+The first run after a deploy takes one to three minutes while Modal captures [a memory snapshot](https://modal.com/docs/guide/memory-snapshots) of the loaded model for faster subsequent starts. Modal needs one snapshot per region, so another early run can take that long too. See [AGENTS.md](AGENTS.md#verification-reviews-and-shipping) for how to verify a deployment.
 
 The Spanish word-alignment model is licensed [for non-commercial use](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
 
