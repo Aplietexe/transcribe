@@ -4,13 +4,9 @@ A unit is {"data": a PNG picture or a FLAC recording, "lang": "en", "es" or None
 is {"html": …} for a page, {"sentences": […]} for a recording, or {"error": why}.
 """
 
-import asyncio
-import io
+import os
 import tempfile
-from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
-from uuid import uuid4
 
 import modal
 
@@ -27,7 +23,7 @@ ALIGNERS = {
 }
 MODELS = "/models"
 
-CUDA_DEVEL = "nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266"
+CUDA_DEVEL = "nvidia/cuda:13.2.1-devel-ubuntu24.04@sha256:44a9504c6dfb50b1241464241b02a93871928f373de6f5a644cf5fe9f080aa63"
 CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
 HERE = Path(__file__).resolve().parent
 
@@ -41,7 +37,6 @@ VLLM = {
     "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     "VLLM_NO_USAGE_STATS": "1",
     "VLLM_HOST_IP": "127.0.0.1",
-    "VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
 }
 ocr_image = (
     modal.Image.from_registry(CUDA_DEVEL, add_python="3.12")
@@ -49,6 +44,8 @@ ocr_image = (
     .uv_sync(str(HERE / "ocr"), uv_version="0.11.2")
     .run_commands(download(*CHANDRA))
     .env(OFFLINE | VLLM)
+    .add_local_dir(HERE / "ocr/engine", "/root", copy=True, ignore=["**/__pycache__"])
+    .run_commands(f"python /root/reader.py {MODELS}", gpu="B200")
     .add_local_python_source("transcribe")
 )
 speech_image = (
@@ -92,129 +89,39 @@ def worker(
     )
 
 
-async def whole(
-    generate: Callable[[int], Awaitable[Any]],
-    repeats: Callable[[str], bool],
-    tries: int,
-) -> str | None:
-    """A text that the model ended itself, if there is one. This is Chandra's own rule,
-    because the model can go on without end about a simple drawing."""
-    ended: list[str] = []
-    for attempt in range(tries):
-        written = await generate(attempt)
-        if written.finish_reason == "stop":
-            ended.append(written.text)
-            # A row of dots or an empty table also looks like a repetition.
-            if len(ended) == 2 or not repeats(written.text):
-                break
-    return ended[-1] if ended else None
-
-
 @worker(
     ocr_image,
-    memory=12288,
+    memory=24576,
     scaledown_window=20,
-    gpu="RTX-PRO-6000",
-    cpu=2,
+    gpu="B200",
+    cpu=4,
     max_containers=OCR_CONTAINERS,
 )
 @modal.concurrent(max_inputs=OCR_CONCURRENCY)
 class OCR:
     @modal.enter(snap=True)
     async def load(self):
-        from chandra.prompts import PROMPT_MAPPING  # ty: ignore[import-not-found]
-        from chandra.settings import settings  # ty: ignore[import-not-found]
-        from PIL import Image
-        from transformers import AutoProcessor  # ty: ignore[import-not-found]
-        from vllm import SamplingParams  # ty: ignore[import-not-found]
-        from vllm.engine.arg_utils import AsyncEngineArgs  # ty: ignore[import-not-found]
-        from vllm.sampling_params import (  # ty: ignore[import-not-found]
-            RepetitionDetectionParams,
-            RequestOutputKind,
-        )
-        from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[import-not-found]
+        import reader  # ty: ignore[import-not-found]
 
-        # Cap KV cache at 20 GiB so the GPU snapshot stays small.
-        arguments = AsyncEngineArgs(
-            model=MODELS,
-            dtype="bfloat16",
-            max_model_len=settings.MAX_OUTPUT_TOKENS + 8192,
-            max_num_seqs=OCR_CONCURRENCY,
-            max_num_batched_tokens=16384,
-            kv_cache_memory_bytes=20 * 1024**3,
-            enable_prefix_caching=False,
-            mm_processor_cache_gb=0.0,
-            limit_mm_per_prompt={"image": 1},
-            mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 3072 * 2048},
-            mm_encoder_attn_backend="FLASHINFER",
-            compilation_config={
-                "mode": 3,
-                "compile_mm_encoder": True,
-                "cudagraph_mm_encoder": False,
-            },
-            speculative_config={
-                "method": "mtp",
-                "num_speculative_tokens": 2,
-            },
-            seed=0,
-        )
-        engine = AsyncLLM.from_engine_args(arguments)
-        content = [
-            {"type": "image"},
-            {"type": "text", "text": PROMPT_MAPPING["ocr_layout"]},
-        ]
-        prompt = AutoProcessor.from_pretrained(MODELS).apply_chat_template(
-            [{"role": "user", "content": content}],
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
+        self.engine, self.read = await reader.start(MODELS)
+        # The cache of pages is empty now. Without it the snapshot is small and starts fast.
+        refusal = await self.engine.checkpoint_prepare()
+        state, error = await self.engine.checkpoint_state()
+        if state != "prepared":
+            raise RuntimeError(f"vLLM is not ready for a snapshot: {refusal or error}")
+        await self.engine.collective_rpc("free")
 
-        async def generate(page, attempt: int):
-            sampling = SamplingParams(
-                temperature=min(0.2 * attempt, 0.8),
-                top_p=0.95 if attempt else 1.0,
-                max_tokens=settings.MAX_OUTPUT_TOKENS,
-                seed=attempt,
-                # Ends a try when the model only repeats itself, so that the other pages do not
-                # wait. The last try goes on, for a page that is like that, as an empty form.
-                repetition_detection=RepetitionDetectionParams(
-                    max_pattern_size=128, min_count=20
-                )
-                if attempt < settings.MAX_VLLM_RETRIES
-                else None,
-                output_kind=RequestOutputKind.FINAL_ONLY,
-            )
-            request = {"prompt": prompt, "multi_modal_data": {"image": page}}
-            written = engine.generate(request, sampling, str(uuid4()))
-            [last] = [page async for page in written]
-            return last.outputs[0]
+    @modal.enter(snap=False)
+    async def wake(self):
+        await self.engine.checkpoint_restore()
 
-        self.generate = generate
-        # Warm up on a full-page image so ViT/Triton/CuTeDSL kernels compile into the snapshot.
-        await generate(Image.new("RGB", (2048, 2560), "white"), 0)
+    @modal.exit()
+    def end(self):
+        os._exit(0)  # All replies are out. vLLM would take another six seconds to end.
 
     @modal.method()
     async def recognize(self, unit: dict) -> dict:
-        from chandra.input import load_image  # ty: ignore[import-not-found]
-        from chandra.model.util import (  # ty: ignore[import-not-found]
-            detect_repeat_token,
-            scale_to_fit,
-        )
-        from chandra.settings import settings  # ty: ignore[import-not-found]
-
-        page = await asyncio.to_thread(
-            lambda: scale_to_fit(load_image(io.BytesIO(unit["data"])))
-        )
-
-        def repeats(text: str) -> bool:
-            return any(detect_repeat_token(text, cut_from_end=n) for n in (0, 50))
-
-        html = await whole(
-            lambda attempt: self.generate(page, attempt),
-            repeats,
-            settings.MAX_VLLM_RETRIES + 1,
-        )
+        html = await self.read(unit["data"])
         if html is None:
             return {"error": "the model went on without end"}
         return {"html": html}

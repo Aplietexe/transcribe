@@ -68,3 +68,5 @@ MODAL_PROFILE=my-profile uv run --locked --extra host modal deploy workers/app.p
 The first run after a deploy takes several minutes while Modal captures [a memory snapshot](https://modal.com/docs/guide/memory-snapshots) of the loaded model for faster subsequent starts. See [AGENTS.md](AGENTS.md#verification-reviews-and-shipping) for how to verify a deployment.
 
 The Spanish word-alignment model is licensed [for non-commercial use](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.VOXPOPULI_ASR_BASE_10K_ES.html).
+
+[draft.safetensors](workers/ocr/engine/draft.safetensors) changes the draft head of [Chandra OCR 2](https://huggingface.co/datalab-to/chandra-ocr-2). It was trained on text that Chandra wrote, and is licensed under [Chandra's terms](workers/ocr/engine/draft.LICENSE), which restrict its use.

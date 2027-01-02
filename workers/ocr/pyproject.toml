@@ -6,13 +6,13 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "torchcodec==0.17.0",
     "chandra-ocr==0.2.0",
-    "vllm==0.34.0",
+    "vllm==0.36.0",
     "torch==2.14.0",
-    "torchvision==0.29.0",
-    "torchaudio==2.11.0",
-    "flashinfer-cubin==0.7.3",
-    "flashinfer-jit-cache==0.7.3+cu130",
-    "flashinfer-jit-cache-sm120f==0.7.3+cu130",
+    "torchvision==0.29.2",
+    "torchaudio==2.11.1",
+    "flashinfer-cubin==0.7.6.post1",
+    "flashinfer-jit-cache==0.7.6.post1+cu130",
+    "flashinfer-jit-cache-sm100a==0.7.6.post1+cu130",
     "pillow>=10.4",
     "huggingface-hub>=0.34",
 ]
@@ -24,20 +24,20 @@ exclude-dependencies = [
     "flashinfer-jit-cache-sm80",
     "flashinfer-jit-cache-sm89",
     "flashinfer-jit-cache-sm90a",
-    "flashinfer-jit-cache-sm100a",
     "flashinfer-jit-cache-sm103a",
     "flashinfer-jit-cache-sm110a",
+    "flashinfer-jit-cache-sm120f",
     "flashinfer-jit-cache-sm121a",
 ]
 
 [[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [[tool.uv.index]]
-name = "vllm-0.34.0-cu130"
-url = "https://wheels.vllm.ai/0.34.0/cu130"
+name = "vllm-0.36.0-cu132"
+url = "https://wheels.vllm.ai/0.36.0/cu132"
 explicit = true
 
 [[tool.uv.index]]
@@ -51,11 +51,11 @@ url = "https://flashinfer.ai/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
-torchcodec = { index = "pytorch-cu130" }
-vllm = { index = "vllm-0.34.0-cu130" }
-torch = { index = "pytorch-cu130" }
-torchvision = { index = "pytorch-cu130" }
-torchaudio = { index = "pytorch-cu130" }
+torchcodec = { index = "pytorch-cu132" }
+vllm = { index = "vllm-0.36.0-cu132" }
+torch = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+torchaudio = { index = "pytorch-cu132" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
-flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm100a = { index = "flashinfer-cu130" }
