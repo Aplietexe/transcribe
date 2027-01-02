@@ -109,6 +109,15 @@ def test_photo_and_recording(computer):
     assert [call.worker for call in computer.modal.calls] == ["OCR", "Speech", "Speech"]
 
 
+def test_nothing_to_read(computer):
+    """The README checks an installation this way. Each of these pictures is a new one."""
+    check = (
+        'for n in 1 2 3 4 5 6 7 8; do echo "P1 1 1 0 # $n" | transcribe - & done; wait'
+    )
+    assert computer.run(check) == (0, "", "")
+    assert not computer.modal.calls
+
+
 def test_together(computer):
     computer.modal.seconds = 0.5
     ranges = ["1-12", "8-20", "1-20", "8-20"]
