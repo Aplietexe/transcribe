@@ -213,8 +213,7 @@ def test_random_orders(part, calm, tmp_path, monkeypatch):
 
         with monkeypatch.context() as patched:
             patched.setattr(host.fcntl, "flock", yielding_lock(turns))
-            patched.setattr(host, "OCR_CONCURRENCY", 2)
-            patched.setattr(host, "OCR_CONTAINERS", 2)
+            patched.setattr(host, "OCR_CONCURRENCY", 4)
             for _ in range(chance.randint(1, 3)):
                 together = commands(chance.randint(1, 4))
                 turns.run(together)

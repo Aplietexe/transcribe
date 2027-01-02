@@ -31,6 +31,9 @@ from .remote import Lost, Remote
 PREPARE_WORKERS = 8
 SUBMIT_AT_ONCE = 16
 PREPARE_BUFFER = PREPARE_WORKERS + SUBMIT_AT_ONCE
+# Starting and ending one more worker costs as much as reading 110 pages. For 458 pages, two
+# workers took 52 seconds instead of 79 and cost a fifth more.
+PAGES_PER_WORKER = 384
 
 
 class Unit(NamedTuple):
@@ -221,7 +224,10 @@ class Document:
             raise
 
     async def read(self, units: list[Unit], emit: Callable[[Unit, dict], None]) -> None:
-        window = asyncio.Semaphore(OCR_CONCURRENCY * OCR_CONTAINERS)
+        saved = {path.stem for path in self.folder.glob("*.json")}
+        unread = sum(unit.name not in saved for unit in units)
+        workers = min(1 + unread // PAGES_PER_WORKER, OCR_CONTAINERS)
+        places = asyncio.Semaphore(OCR_CONCURRENCY * workers)
         in_flight: asyncio.Queue[tuple[Unit, asyncio.Task[dict]] | None] = (
             asyncio.Queue()
         )
@@ -254,11 +260,12 @@ class Document:
                 for index, unit in enumerate(units):
                     if failed_at is not None:
                         break
-                    await window.acquire()
+                    await places.acquire()
                     started = asyncio.Event()
                     ready = asyncio.Event()
                     args = (unit, index, started, gate, ready, fail, stopped)
                     task = track(asyncio.create_task(self.complete(*args)))
+                    task.add_done_callback(lambda _: places.release())
                     in_flight.put_nowait((unit, task))
                     gate = ready
                     await started.wait()
@@ -274,7 +281,6 @@ class Document:
                         unit, done_task = item
                         reply = await consume(done_task)
                         await loop.run_in_executor(self._pool, emit, unit, reply)
-                        window.release()
                     await consume(feed_runner)
                 finally:
                     for task in list(unconsumed):
