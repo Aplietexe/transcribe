@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from workers.app import Ending, whole
+from workers.app import Ending
+from workers.ocr.engine.reader import whole
 
 # How a try of a page can end, and what vLLM calls it.
 ENDS = {"cut off": "length", "loop": "repetition", "text": "stop", "dots": "stop"}

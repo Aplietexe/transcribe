@@ -6,10 +6,12 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from uuid import uuid4
 
 import aiohttp
 import modal
+from grpclib import protocol
 from grpclib.exceptions import StreamTerminatedError
 from modal import exception
 
@@ -17,6 +19,18 @@ from . import RECOGNIZER, Failure
 
 MONTHLY_CREDIT = 30  # dollars, on Modal's Starter plan
 ASK_AGAIN = 5  # seconds after which to ask whether the work still runs
+
+
+end = protocol.H2Protocol.connection_lost
+
+
+def end_all(self: protocol.H2Protocol, exc: BaseException | None) -> None:
+    """Grpclib ends the requests it has begun to send. Those behind them would wait forever."""
+    end(self, exc)
+    self.connection.write_ready.set()
+
+
+protocol.H2Protocol.connection_lost = end_all
 
 
 class Lost(Exception):
@@ -40,13 +54,18 @@ def explained() -> Generator[None]:
         raise Failure(f"Modal is not available: {error!r}", 75) from error
 
 
+class Worker(NamedTuple):
+    workspace: str
+    reader: Any
+    pages: modal.Dict  # Where a page waits for its reader.
+
+
 class Remote:
     def __init__(self) -> None:
         self.clients: dict[str, modal.Client] = {}
-        self.workers: dict[str, tuple[str, Any]] = {}
-        self._chosen: str | Failure | None = None
         self._client_lock = asyncio.Lock()
-        self._worker_lock = asyncio.Lock()
+        self._worker: asyncio.Task[Worker] | None = None
+        self._started = False
 
     @cached_property
     def profiles(self) -> dict[str, str]:
@@ -66,24 +85,34 @@ class Remote:
                     )
         return self.clients[name]
 
-    async def choose(self) -> str:
-        """The first workspace where work costs nothing."""
-        if self._chosen is None:
-            refusals = []
-            for name in self.profiles:
-                try:
-                    await self.check_free(name)
-                    self._chosen = name
-                    break
-                except Failure as refusal:
-                    refusals.append(refusal)
+    def worker(self, kind: str) -> asyncio.Task[Worker]:
+        """Who reads the file. The look-up starts with the first question."""
+        if self._worker is None:
+            self._worker = asyncio.create_task(self.choose(kind))
+            # Nobody needs the answer, good or bad, when every page is empty.
+            self._worker.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+        return self._worker
+
+    async def choose(self, kind: str) -> Worker:
+        """The worker in the first workspace where work costs nothing."""
+        refusals = []
+        for name in self.profiles:
+            refusal, worker = await asyncio.gather(
+                self.check_free(name), self.find(name, kind), return_exceptions=True
+            )
+            if isinstance(refusal, Failure):
+                refusals.append(refusal)
+            elif isinstance(refusal, BaseException):
+                raise refusal
+            elif isinstance(worker, BaseException):
+                raise worker
             else:
-                later = any(refusal.code == 75 for refusal in refusals)
-                why = "; ".join(map(str, refusals)) or "no workspace is listed"
-                self._chosen = Failure(why, 75 if later else 77)
-        if isinstance(self._chosen, Failure):
-            raise self._chosen
-        return self._chosen
+                return worker
+        later = any(refusal.code == 75 for refusal in refusals)
+        why = "; ".join(map(str, refusals)) or "no workspace is listed"
+        raise Failure(why, 75 if later else 77)
 
     async def check_free(self, name: str) -> None:
         with explained():
@@ -97,27 +126,39 @@ class Remote:
         if MONTHLY_CREDIT + bill.adjustments.get("Credits", 0) <= 0:
             raise Failure(f"{name} has no free credit left", 75)
 
-    async def worker(self, kind: str) -> tuple[str, Any]:
-        if kind not in self.workers:
-            async with self._worker_lock:
-                if kind not in self.workers:
-                    name = await self.choose()
-                    with explained():
-                        cls_name = "Speech" if kind == "recording" else "OCR"
-                        found = modal.Cls.from_name(
-                            RECOGNIZER, cls_name, client=await self.client(name)
-                        )
-                        await found.hydrate.aio()
-                        self.workers[kind] = (name, found().recognize)
-        return self.workers[kind]
+    async def find(self, name: str, kind: str) -> Worker:
+        with explained():
+            client = await self.client(name)
+            reader = modal.Cls.from_name(
+                RECOGNIZER, "Speech" if kind == "recording" else "OCR", client=client
+            )
+            await reader.hydrate.aio()
+            # Modal makes it with the first page, so only where work is free.
+            pages = modal.Dict.from_name(
+                RECOGNIZER, create_if_missing=True, client=client
+            )
+            return Worker(name, reader(), pages)
 
     async def submit(self, kind: str, data: bytes, lang: str | None) -> str:
         """Hand over one unit. The answer is how to ask for it, today or tomorrow."""
-        name, recognize = await self.worker(kind)
+        worker = await self.worker(kind)
         with explained():
-            unit = {"data": data, "lang": lang}
-            call = await recognize.spawn.aio(unit)
-            return f"{name} {call.object_id}"
+            if kind == "recording":
+                unit = {"data": data, "lang": lang}
+                call = await worker.reader.recognize.spawn.aio(unit)
+            else:
+                # Modal keeps large arguments of calls in files, and a worker fetches those one
+                # after the other. Far away that takes longer than reading a page.
+                page = str(uuid4())
+                put = worker.pages.put.aio(page, data)
+                await asyncio.gather(self.start(worker), put)
+                call = await worker.reader.recognize.spawn.aio(worker.pages, page)
+            return f"{worker.workspace} {call.object_id}"
+
+    async def start(self, worker: Worker) -> None:
+        if not self._started:
+            self._started = True
+            await worker.reader.start.spawn.aio()
 
     async def fetch(self, number: str) -> dict:
         name, call_id = number.split()
