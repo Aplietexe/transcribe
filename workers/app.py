@@ -4,11 +4,13 @@ A page comes as a Dict and the name of a picture in it, and a recording as {"dat
 "lang": "en", "es" or None}. The reply is {"html": …}, {"sentences": […]} or {"error": why}.
 """
 
+import asyncio
 import os
 import tempfile
 from pathlib import Path
 
 import modal
+from modal.experimental import stop_fetching_inputs
 
 from transcribe import OCR_CONCURRENCY, OCR_CONTAINERS, RECOGNIZER
 
@@ -22,6 +24,7 @@ ALIGNERS = {
     "es": "VOXPOPULI_ASR_BASE_10K_ES",
 }
 MODELS = "/models"
+IDLE = 5  # Seconds without a page, after which a worker for pages leaves.
 
 CUDA_DEVEL = "nvidia/cuda:13.2.1-devel-ubuntu24.04@sha256:44a9504c6dfb50b1241464241b02a93871928f373de6f5a644cf5fe9f080aa63"
 CUDA_RUNTIME = "nvidia/cuda@sha256:2fcc4280646484290cc50dce5e65f388dd04352b07cbe89a635703bd1f9aedb6"
@@ -71,7 +74,6 @@ app = modal.App(RECOGNIZER)
 def worker(
     image: modal.Image,
     memory: int,
-    scaledown_window: int,
     gpu: str = "L4",
     cpu: int = 4,
     max_containers: int = 1,
@@ -79,7 +81,6 @@ def worker(
     return app.cls(
         image=image,
         memory=memory,
-        scaledown_window=scaledown_window,
         gpu=gpu,
         cpu=cpu,
         max_containers=max_containers,
@@ -92,7 +93,6 @@ def worker(
 @worker(
     ocr_image,
     memory=24576,
-    scaledown_window=20,
     gpu="B200",
     cpu=4,
     max_containers=OCR_CONTAINERS,
@@ -114,6 +114,19 @@ class OCR:
     @modal.enter(snap=False)
     async def wake(self):
         await self.engine.checkpoint_restore()
+        self.reading = 0
+        self.leaving = asyncio.create_task(self.leave())
+
+    async def leave(self) -> None:
+        """Modal itself ends an idle worker after 23 to 59 seconds, which cost more than the
+        page that came before them."""
+        await asyncio.sleep(IDLE)
+        if not self.reading:
+            await stop_fetching_inputs.aio()
+
+    def stay(self) -> None:
+        self.leaving.cancel()
+        self.leaving = asyncio.create_task(self.leave())
 
     @modal.exit()
     def end(self):
@@ -122,14 +135,19 @@ class OCR:
     @modal.method()
     async def start(self) -> None:
         """An empty call, so that a worker starts while the first page is on its way."""
+        self.stay()
 
     @modal.method()
     async def recognize(self, pages: modal.Dict, page: str) -> dict:
+        self.reading += 1
         try:
             html = await self.read(await pages.get.aio(page))
         except Exception as error:
             # The client would take one of Modal's own for a failure to ask for the reply.
             raise RuntimeError(repr(error)) from error
+        finally:
+            self.reading -= 1
+            self.stay()
         if html is None:
             return {"error": "the model went on without end"}
         return {"html": html}
@@ -159,7 +177,7 @@ class Ending:
         return said
 
 
-@worker(speech_image, memory=12288, scaledown_window=60)
+@worker(speech_image, memory=12288)
 class Speech:
     @modal.enter(snap=True)
     def load(self):
