@@ -2,6 +2,7 @@
 
 import asyncio
 import tomllib
+import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
 from functools import cached_property
@@ -89,10 +90,12 @@ class Remote:
         """Who reads the file. The look-up starts with the first question."""
         if self._worker is None:
             self._worker = asyncio.create_task(self.choose(kind))
-            # Nobody needs the answer, good or bad, when every page is empty.
+            # Nobody needs the answer, good or bad, when every page is empty. The run can then
+            # end before Modal's library begins to look, and Python would warn about that.
             self._worker.add_done_callback(
                 lambda done: None if done.cancelled() else done.exception()
             )
+            warnings.filterwarnings("ignore", "coroutine .* was never awaited")
         return self._worker
 
     async def choose(self, kind: str) -> Worker:
